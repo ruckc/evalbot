@@ -401,3 +401,57 @@ export type LiveEvent =
 	| { type: 'chat-delta'; messageId: string; delta: string }
 	| { type: 'chat-message'; message: ChatMessage }
 	| { type: 'proposal'; proposal: EditProposal };
+
+/** Global (not per-rubric) live events: GET /api/activity/events */
+export type ActivityEvent = { type: 'request'; request: LlmRequestLog };
+
+// ---------- LLM request log (Activity tab) ----------
+
+export type LlmPurpose = 'grade' | 'compile' | 'chat' | 'provider-test';
+
+/** Token usage as reported by the provider; null where the provider doesn't report that figure. */
+export interface TokenUsage {
+	inputTokens: number | null; // total prompt/input tokens, INCLUDING cached ones
+	outputTokens: number | null; // completion/output tokens, including reasoning
+	cachedInputTokens: number | null; // input tokens served from the provider's prompt cache
+	cacheWriteTokens: number | null; // input tokens written to cache (Anthropic cache_creation)
+	reasoningTokens: number | null; // thinking/reasoning tokens when reported separately
+}
+
+/** One logical LLM request (one structured call or one chat round), including any retries. */
+export interface LlmRequestLog {
+	id: string;
+	startedAt: string;
+	finishedAt: string | null;
+	durationMs: number | null;
+	purpose: LlmPurpose;
+	providerId: string | null;
+	providerLabel: string; // snapshot at request time
+	providerKind: ProviderKind;
+	model: string;
+	/** Judge that made the call (grade), or null for assistant/provider calls. */
+	judgeId: string | null;
+	judgeLabel: string | null; // snapshot
+	rubricId: string | null;
+	documentId: string | null;
+	criterionId: string | null;
+	status: 'running' | 'ok' | 'error' | 'cancelled';
+	/** HTTP status of the final attempt when known. */
+	httpStatus: number | null;
+	error: string | null;
+	/** Number of retries performed (0 = first attempt succeeded/failed). */
+	retries: number;
+	/** Total time spent waiting between retries. */
+	retryWaitMs: number;
+	usage: TokenUsage;
+}
+
+export interface UsageTotals {
+	requests: number;
+	errors: number;
+	inputTokens: number;
+	outputTokens: number;
+	cachedInputTokens: number;
+	reasoningTokens: number;
+	durationMs: number;
+}
