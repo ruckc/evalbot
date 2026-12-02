@@ -221,7 +221,7 @@
 		<EmptyState
 			icon="file"
 			title="No submissions to grade"
-			description="Upload PDFs, or a .zip containing one submission's PDFs, on the Submissions tab."
+			description="Upload PDFs or Word (.docx) files, or a .zip containing one submission's files, on the Submissions tab."
 		>
 			{#snippet actions()}
 				<Button

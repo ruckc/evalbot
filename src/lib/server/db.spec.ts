@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { closeDb, db, migrate, MIGRATIONS } from './db';
-import { judgeConfigHash } from './hash';
+import { documentContentHash, judgeConfigHash } from './hash';
 import { DEFAULT_PERSONA } from '#lib/personas';
 import { DEFAULT_ASSISTANT } from '#lib/assistant';
 import { buildMatrix } from './scoring';
@@ -180,6 +180,7 @@ describe('migration v2 → v3 (judge personas, per-provider concurrency)', () =>
 					judgeId: j.id,
 					criterionHash: c.hash,
 					judgeHash: 'ignored',
+					documentHash: doc.contentHash,
 					rubricVersion: 1,
 					status: 'done',
 					measureResults: [],
@@ -193,8 +194,11 @@ describe('migration v2 → v3 (judge personas, per-provider concurrency)', () =>
 					updatedAt: t
 				});
 			const d = db();
-			// rewind to the v2 schema (undo v9, v8, v7, v6, v5, then v3)
+			// rewind to the v2 schema (undo v10, v9, v8, v7, v6, v5, then v3)
 			d.exec(`
+			ALTER TABLE documents DROP COLUMN content_hash;
+			ALTER TABLE documents DROP COLUMN source_path;
+			ALTER TABLE grades DROP COLUMN document_hash;
 			DROP TABLE llm_payloads;
 			ALTER TABLE rubrics DROP COLUMN default_levels;
 			ALTER TABLE criteria DROP COLUMN levels_mode;
@@ -363,6 +367,8 @@ describe('migration v4 → v5 (multi-file submissions)', () => {
 					filename: 'proposal.pdf',
 					archivePath: null,
 					order: 0,
+					kind: 'pdf',
+					pageBasis: 'pdf',
 					sizeBytes: 123,
 					pageCount: 2,
 					sha256: 'sha1',
@@ -567,5 +573,58 @@ describe('migration v8 → v9 (structured-output mode)', () => {
 		const j = repo.createJudge({ label: 'SOJ', providerId: p.id, model: 'm' });
 		expect(repo.getJudge(j.id)!.structuredOutput).toBe('json_schema');
 		expect(repo.toPublicProvider(repo.getProvider(p.id)!).structuredOutput).toBe('json_schema');
+	});
+});
+
+describe('migration v9 → v10 (.docx files, retained sources, content hash)', () => {
+	it('backfills kind/pageBasis, content hashes and grade document hashes (nothing goes stale)', () => {
+		closeDb();
+		const dir10 = mkdtempSync(join(tmpdir(), 'evalbot-mig10-'));
+		process.env.EVALBOT_DATA_DIR = dir10;
+		try {
+			const old = new DatabaseSync(join(dir10, 'evalbot.db'));
+			old.exec('PRAGMA foreign_keys = ON');
+			migrate(old, 9);
+			const t = '2026-01-01T00:00:00.000Z';
+			old.exec(`
+			INSERT INTO providers (id,label,kind,exposed_models,created_at) VALUES ('p','A','anthropic','["m"]','${t}');
+			INSERT INTO judges (id,label,provider_id,model,enabled,temperature,created_at) VALUES ('j','J','p','m',1,0,'${t}');
+			INSERT INTO rubrics (id,name,created_at,updated_at) VALUES ('r','R','${t}','${t}');
+			INSERT INTO criteria (id,rubric_id,title,updated_at) VALUES ('c','r','C','${t}');
+			INSERT INTO documents (id,rubric_id,filename,source,size_bytes,page_count,sha256,status,error,uploaded_at)
+			  VALUES ('d1','r','bundle','zip',9,2,'zipsha','ready',NULL,'${t}'),
+			         ('d2','r','empty','zip',1,0,'x','error','corrupt','${t}');
+			INSERT INTO document_files (id,document_id,filename,archive_path,ord,size_bytes,page_count,sha256,status,error,storage_path)
+			  VALUES ('f2','d1','b.pdf','b.pdf',1,1,1,'shaB','ready',NULL,'uploads/d1/f2.pdf'),
+			         ('f1','d1','a.pdf','a.pdf',0,1,1,'shaA','ready',NULL,'uploads/d1/f1.pdf');
+			INSERT INTO grades (id,rubric_id,document_id,criterion_id,judge_id,criterion_hash,judge_hash,rubric_version,status,measure_results,created_at,updated_at)
+			  VALUES ('g','r','d1','c','j','h','jh',1,'done','[]','${t}','${t}');
+			`);
+			old.close();
+
+			const d = db();
+			expect(
+				Number((d.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)
+			).toBe(MIGRATIONS.length);
+			const doc = repo.getDocument('d1')!;
+			const expected = documentContentHash(['shaA', 'shaB']);
+			expect(doc.contentHash).toBe(expected);
+			expect(doc.hasSource).toBe(false);
+			expect(doc.files.map((f) => [f.id, f.kind, f.pageBasis])).toEqual([
+				['f1', 'pdf', 'pdf'],
+				['f2', 'pdf', 'pdf']
+			]);
+			expect(repo.getDocument('d2')!.contentHash).toBe(documentContentHash([]));
+			expect(repo.listGrades('r')[0].documentHash).toBe(expected);
+			expect(d.prepare("SELECT source_path FROM documents WHERE id = 'd1'").get()).toEqual(
+				expect.objectContaining({ source_path: null })
+			);
+			// the backfilled hash is the one the repo computes, so grades stay fresh
+			expect(repo.refreshContentHash('d1')).toBe(expected);
+			expect(d.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+		} finally {
+			closeDb();
+			rmSync(dir10, { recursive: true, force: true });
+		}
 	});
 });

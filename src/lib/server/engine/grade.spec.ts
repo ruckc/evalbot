@@ -102,6 +102,8 @@ const doc = {
 	pageCount: 2,
 	sha256: '',
 	files: [],
+	contentHash: '',
+	hasSource: false,
 	skipped: [],
 	status: 'ready' as const,
 	error: null,
@@ -318,6 +320,23 @@ describe('multi-file submissions', () => {
 		{ ...cost, page: 1, text: 'Total cost is fixed.' }
 	];
 	const multiDoc = { ...doc, filename: 'Bundle', source: 'zip' as const, pageCount: 3 };
+
+	it('marks pages of a .docx without recorded page breaks as approximate', () => {
+		const files = [
+			{ id: 'a', pageBasis: 'pdf' as const },
+			{ id: 'b', pageBasis: 'estimated' as const }
+		];
+		const t = buildDocumentPrefix(rubric, { ...multiDoc, files }, multiPages, 1e6).text;
+		expect(t).toContain('=== Technical.pdf — Page 2 ===');
+		expect(t).toContain('=== Cost.pdf — Page ~1 (approximate) ===');
+		const single = buildDocumentPrefix(
+			rubric,
+			{ ...doc, files: [{ id: 'a', pageBasis: 'estimated' as const }] },
+			multiPages.slice(0, 2),
+			1e6
+		).text;
+		expect(single).toContain('=== Page ~2 (approximate) ===');
+	});
 
 	it('marks files and per-file pages in order', () => {
 		const p = buildDocumentPrefix(rubric, multiDoc, multiPages, 1e6);

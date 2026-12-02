@@ -1,5 +1,6 @@
-// Helpers for submissions (EvalDocument) made of one or more PDF files.
+// Helpers for submissions (EvalDocument) made of one or more PDF / Word (.docx) files.
 
+import { resolve } from '$app/paths';
 import { api } from '#lib/client/api';
 import type { DocumentFile, DocumentPage, EvalDocument, Evidence } from '#lib/types';
 
@@ -33,22 +34,83 @@ export function evidenceFile(
 	return files[0];
 }
 
-/** URL opening the cited file at the cited page, in the browser's PDF viewer. */
+/** True when the file's page numbers are approximate (a .docx without recorded page breaks). */
+export function approxPages(f: DocumentFile | undefined | null): boolean {
+	return f?.pageBasis === 'estimated';
+}
+
+/** Short page reference: "p. 3", or "p. ~3" when the file's pages are approximate. */
+export function pageRef(page: number | null, f?: DocumentFile | null): string {
+	if (page === null) return 'page ?';
+	return approxPages(f) ? `p. ~${page}` : `p. ${page}`;
+}
+
+/** Heading for one page in the text viewer: "Page 3", or "Page ~3 (approximate)". */
+export function pageHeading(page: number, f?: DocumentFile | null): string {
+	return approxPages(f) ? `Page ~${page} (approximate)` : `Page ${page}`;
+}
+
+/** Short file-type label shown next to a file. */
+export function kindLabel(f: DocumentFile): string {
+	return f.kind === 'docx' ? 'DOCX' : 'PDF';
+}
+
+/** For Word files: how page numbers were derived, as a tag label + tooltip. Null for PDFs. */
+export function pageBasisHint(f: DocumentFile): { label: string; tip: string } | null {
+	if (f.kind !== 'docx') return null;
+	if (f.pageBasis === 'rendered')
+		return {
+			label: 'Pages from Word layout',
+			tip: 'Page numbers follow the page breaks Word recorded when the file was last saved, so they should match the document as opened in Word.'
+		};
+	return {
+		label: 'Approximate pages',
+		tip: 'This file has no recorded page layout, so its text was split into roughly page-sized chunks. Page numbers are approximate (shown as “p. ~N”).'
+	};
+}
+
+/**
+ * In-app link to the extracted-text viewer on the Submissions tab, opened at a file (and page).
+ * Used for Word files, which the browser can't display.
+ */
+export function textViewerHref(d: EvalDocument, fileId?: string, page?: number | null): string {
+	const q = new URLSearchParams({ view: d.id });
+	if (fileId) q.set('file', fileId);
+	if (page) q.set('page', String(page));
+	return `${resolve('/rubrics/[id]/documents', { id: d.rubricId })}?${q}`;
+}
+
+/**
+ * URL for the cited file at the cited page: a PDF opens in the browser's viewer at `#page=N`; a Word
+ * file opens the in-app text viewer at that page (the browser can't display .docx).
+ */
 export function evidenceHref(d: EvalDocument | undefined | null, ev: Evidence): string | undefined {
 	if (!d) return undefined;
 	const f = evidenceFile(d, ev.file);
 	if (!f)
 		return ev.page ? `${api.documentFileUrl(d.id)}#page=${ev.page}` : api.documentFileUrl(d.id);
+	if (f.kind === 'docx') return textViewerHref(d, f.id, ev.page);
 	return api.documentFilePageUrl(d.id, f.id, ev.page);
 }
 
-/** Short label for evidence: "`file` · p. N" (file shown only for multi-file submissions or when cited). */
+/**
+ * Short label for evidence: "`file` · p. N" (file shown only for multi-file submissions or when cited;
+ * "p. ~N" when the file's pages are approximate).
+ */
 export function evidenceLabel(d: EvalDocument | undefined | null, ev: Evidence): string {
-	const pg = ev.page === null ? 'page ?' : `p. ${ev.page}`;
+	const pg = pageRef(ev.page, evidenceFile(d, ev.file));
 	const multi = filesOf(d).length > 1;
 	if (!multi && !ev.file) return pg;
 	const name = ev.file ?? evidenceFile(d, null)?.filename;
 	return name ? `${name} · ${pg}` : pg;
+}
+
+/** True when a grade was made on different submission content (files added, removed or reprocessed). */
+export function gradeContentOutdated(
+	g: { documentHash?: string | null },
+	d: EvalDocument | undefined | null
+): boolean {
+	return !!d?.contentHash && !!g.documentHash && g.documentHash !== d.contentHash;
 }
 
 export interface FilePages {

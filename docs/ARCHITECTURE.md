@@ -1,6 +1,6 @@
 # EvalBot architecture & build contract
 
-Local-only (WSL2) SvelteKit 3 app: design a rubric, upload submissions (PDFs, or .zip archives of several PDFs), grade them with one or more
+Local-only (WSL2) SvelteKit 3 app: design a rubric, upload submissions (PDFs, Word .docx files, or .zip archives of several of them), grade them with one or more
 LLM judges (Anthropic, OpenAI, Gemini, OpenAI-compatible local), refine the rubric through an agentic
 chat, and regrade only what changed.
 
@@ -11,11 +11,13 @@ chat, and regrade only what changed.
   Server-only modules live under `src/lib/server/` and are imported as `#lib/server/...`.
 - `@sveltejs/adapter-node`. No auth.
 - **Persistence: `node:sqlite` (`DatabaseSync`)**, built into Node 26 — no native deps, no ORM.
-  DB file `data/evalbot.db`; uploaded PDFs in `data/uploads/<docId>/<fileId>.pdf` (pre-v5 uploads stay at
-  `data/uploads/<docId>.pdf`; each file row stores its `storage_path`). `data/` is gitignored.
+  DB file `data/evalbot.db`; uploaded files in `data/uploads/<docId>/<fileId>.pdf|.docx` (pre-v5 uploads stay at
+  `data/uploads/<docId>.pdf`; each file row stores its `storage_path`); uploaded zips are retained at
+  `data/uploads/<docId>/source.zip` (v10+; `documents.source_path`). `data/` is gitignored.
   Override dir with env `EVALBOT_DATA_DIR`.
 - PDF text: `unpdf` (`extractText(pdf, { mergePages: false })`) → per-page text. Zip: `fflate` (`unzipSync`
-  with a `filter` that checks each entry's declared size before inflating).
+  with a `filter` that checks each entry's declared size before inflating). Word: `#lib/server/docx.ts`
+  (fflate + `saxes` XML parser; no DTD support → no entity expansion/XXE).
 - LLM SDKs: `@anthropic-ai/sdk`, `openai` (also used for openai-compatible via `baseURL`), `@google/genai`.
 - Validation: `zod` v4.
 - UI: `@ruckc/truss-ui`, `@ruckc/truss-chat`, `@ruckc/truss-markdown`. Read their READMEs in
@@ -87,6 +89,11 @@ to the signature and note it.
   (auto | json_schema | json_object | prompt); judges denormalize it as `JudgeConfig.structuredOutput`
   (optional field; the assistant's JudgeConfig carries it too). Part of the client cache fingerprint, not
   of `judgeConfigHash` (no grade goes stale).
+- **v10 (.docx, retained sources, content hash)**, one step: `document_files.kind` ('pdf'|'docx', backfilled 'pdf'),
+  `document_files.page_basis` ('pdf'|'rendered'|'estimated', backfilled 'pdf'), `documents.source_path` (NULL:
+  no archive kept for earlier uploads → `hasSource` false), `documents.content_hash` = sha256 of the file sha256s in
+  file order (ord, id) joined with '\n' (frozen copy of `hash.documentContentHash`), `grades.document_hash`
+  backfilled with its document's content hash (no grade goes stale).
 
 ### `#lib/server/repo.ts` (server agent) — all synchronous, returns domain types from `#lib/types`
 
@@ -125,7 +132,12 @@ listDocuments(rubricId): EvalDocument[]; getDocument(id): EvalDocument | undefin
 getDocumentPages(id): DocumentPage[]   // fileId/fileName; ordered by file order, then page (per file)
 listDocumentFiles(docId): DocumentFile[]; getDocumentFile(docId, fileId): { file, path } | undefined
 createDocument({..., source?, skipped?}); updateDocument(id, patch); addDocumentFile(...); updateDocumentFile(...)
-setFilePages(docId, fileId, pages); deleteDocument(id)   // deletes grades, files, pages + uploads/<docId>/ and legacy file
+setFilePages(docId, fileId, pages); deleteDocument(id)   // deletes grades, files, pages + uploads/<docId>/ and legacy file;
+//   a retained archive in uploads/<id>/ still referenced by split siblings moves to uploads/<firstSibling>/source.zip
+deleteDocumentFile(docId, fileId)   // 409 for the last file; removes row (pages cascade) + stored file
+refreshContentHash(docId); documentTextChars(docId); getDocumentSourcePath(docId); setDocumentSource(docId, path)
+documentsSharingSource(docId)       // other submissions referencing the same source_path
+// addDocumentFile refreshes contentHash; EvalDocument.hasSource = source_path set and the file exists
 // grades
 listGrades(rubricId): Grade[]
 getGrade(documentId, criterionId, judgeId): Grade | undefined   // latest
@@ -176,8 +188,9 @@ scoreFromMeasures(c: Criterion, results: MeasureResult[]): { score: number; norm
 // criteria with no measures: judge returns a direct score; normalized = (score-scaleMin)/(scaleMax-scaleMin)
 computeMatrix({..., judges: PublicJudgeConfig[], ...}): ResultsMatrix   // pure
 buildMatrix(rubricId): ResultsMatrix   // aggregates, stale/pending/disagreement, weighted totals 0..100
-isGradeStale(g, criterionHash, judgeConfigHash): boolean
-// a done grade is stale iff criterionHash ≠ criterion.hash OR judgeHash ≠ judge.configHash.
+isGradeStale(g, criterionHash, judgeConfigHash, documentContentHash?): boolean
+// a done grade is stale iff criterionHash ≠ criterion.hash OR judgeHash ≠ judge.configHash
+// OR documentHash ≠ document.contentHash (files added/removed/reprocessed). Also used by chat get_grades.
 // Used by computeMatrix AND by enqueueGrading({onlyStale}) so "Regrade stale" re-runs exactly the stale cells
 // (e.g. only the judge whose persona/model/temperature changed).
 ```
@@ -241,34 +254,75 @@ Wired in: `engine/grading.ts` (purpose grade: judge, rubric, document, criterion
 `runChatTurn({client})`) are not logged. Vitest's setup file (`src/lib/server/testing/setup.ts`) points
 `EVALBOT_DATA_DIR` at a temp dir so no test can touch `./data`.
 
-### `#lib/server/pdf.ts` (server agent)
+### `#lib/server/pdf.ts` — submission ingest (server agent)
 
 ```ts
 prepareUpload(filename, bytes, { zipMode?: 'single' | 'split' }): PreparedSubmission[]  // sync, no side effects;
-//   throws UploadRejected(400, skipped) for non-PDF/non-zip or a zip with no PDFs
-ingestPrepared(rubricId, s): Promise<EvalDocument>   // writes files, extracts text, publishes `document` events
+//   throws UploadRejected(400, skipped) for non-PDF/.docx/zip, rejected Word files, or a zip with no PDF/.docx
+ingestPrepared(rubricId, s): Promise<EvalDocument>   // writes files + retained zip, extracts text, publishes `document`
 ingestUpload(rubricId, filename, bytes, opts): Promise<EvalDocument[]>   // both; ingestPdf kept for one PDF
+reprocessDocument(id): Promise<{document, added, stillSkipped}>          // 409 without a retained archive
+prepareAddition(filename, bytes) + addFilesToDocument(id, additions): Promise<{document, added, skipped}>
+deleteFileFromDocument(id, fileId): Promise<EvalDocument>               // 409 for the last file
+// one change at a time per submission (409 "already being updated"); grades are never deleted —
+// they go stale through the content hash
 ```
 
-- Detection: zip magic (`PK\x03\x04` / empty `PK\x05\x06`) or `.zip` extension first; then `%PDF-` at offset 0
-  (only a BOM/whitespace may precede it). A stored (uncompressed) zip must never be taken for a PDF.
-- PDF → one submission, one file. ZIP 'single' (default) → one submission named after the zip (minus
-  `.zip`) with every PDF, natural-sorted by path; 'split' → one submission per PDF (named by its basename;
-  the zip's `skipped` list goes on the first; size/sha are the PDF's own). Duplicate basenames fall back
-  to the archive path as the display name.
+- Detection (`classifyUpload`): Word sniffing first (`zip.sniffWord`): an OOXML zip whose `[Content_Types].xml`
+  declares a wordprocessingml document/template main part → .docx (a plain zip, even with `word/…` paths, is a
+  zip); macro-enabled main part → rejected "macro-enabled documents aren't accepted; save as .docx"; an OLE
+  compound file with an `EncryptedPackage` stream → "password-protected .docx"; other OLE files → "legacy .doc —
+  save as .docx or PDF". Then zip magic (`PK\x03\x04` / empty `PK\x05\x06`) or `.zip` extension; then `%PDF-`
+  at offset 0 (only a BOM/whitespace may precede it). A stored (uncompressed) zip is never taken for a PDF.
+- PDF or .docx → one submission (source 'pdf' = single direct upload), one file. ZIP 'single' (default) → one
+  submission named after the zip (minus `.zip`) with every PDF/.docx, natural-sorted by path; 'split' → one
+  submission per file (named by its basename; the zip's `skipped` list goes on the first; size/sha are the
+  file's own). Duplicate basenames fall back to the archive path as the display name.
+- The zip is retained at `uploads/<docId>/source.zip` (`source_path`); in split mode it is stored once (first
+  submission's dir) and every split submission references it. Archive-level errors keep it too (reprocess after
+  raising a limit).
 - Skipped with a reason (`#lib/server/zip.ts`): `__MACOSX/`, hidden/system files (dot-segments,
-  Thumbs.db, desktop.ini, `~$` lock files), nested archives, other extensions (".docx files aren't
-  supported yet; export to PDF"), no extension, encrypted entries (central-directory flag), duplicate
-  names, unsupported compression, entries over the per-file limit, bytes not starting with `%PDF-`.
+  Thumbs.db, desktop.ini, `~$` lock files), nested archives, `.docm`/`.dotm` (macro-enabled), `.doc` (legacy),
+  other extensions (".xlsx files aren't supported; export to PDF"), no extension, encrypted entries
+  (central-directory flag), duplicate names, unsupported compression, entries over the per-file limit, `.pdf`
+  bytes not starting with `%PDF-`, `.docx` bytes that aren't a Word package (or are encrypted/macro-enabled).
   Directory entries are ignored (not listed).
-- Limits (env): entries 500 `EVALBOT_MAX_ZIP_ENTRIES`, PDFs 200 `EVALBOT_MAX_ZIP_PDFS`, total
+- Limits (env): entries 500 `EVALBOT_MAX_ZIP_ENTRIES`, PDF/.docx files 200 `EVALBOT_MAX_ZIP_PDFS`, total
   uncompressed 2 GiB `EVALBOT_MAX_ZIP_BYTES`, per entry 512 MiB `EVALBOT_MAX_ZIP_ENTRY_BYTES` (skipped),
   ratio > 200:1 `EVALBOT_MAX_ZIP_RATIO` on entries > 10 MiB `EVALBOT_ZIP_RATIO_MIN_BYTES` (rejected as a
-  possible bomb). Inflation is bounded by the declared size. Entry names are never used as paths.
-  Archive-level problems (corrupt, limits) → a submission with status 'error', no files, clear message.
+  possible bomb). Inflation is bounded by the declared size. Entry names are never used as paths. The same
+  guards apply to the parts of a .docx (`zip.unzipParts`). Archive-level problems (corrupt, limits) → a
+  submission with status 'error', no files, clear message.
 - Per file: extract text, store pages with file_id; a parse failure → that file 'error'. Submission is
-  'ready' if any file parsed (error null), else 'error'. No text layer → file error note, and the
-  submission's `error` too when no file has text. pageCount = sum; sizeBytes/sha256 = uploaded bytes.
+  'ready' if any file parsed (error null), else 'error' (`finalizeDocument` recomputes pageCount/status/error
+  and the content hash after every change). No text → file error note, and the submission's `error` too when
+  no file has text. pageCount = sum; sizeBytes/sha256 = uploaded bytes.
+- `contentHash` = `documentContentHash(file sha256s in order)`; grades store it as `documentHash`.
+- **Reprocess**: re-scan the retained zip; candidates = supported entries whose archive path is not present
+  (in this submission, or in any sibling sharing the archive). A split-mode submission (its sha256 ≠ the
+  archive's, or siblings share the archive) only takes entries from its own `skipped` list. Duplicates (same
+  sha256 as a file already present) stay skipped. Added files are appended (order after the existing ones);
+  `skipped` is rewritten with current reasons (single mode: the archive's current skipped list).
+- **Add files**: PDFs/.docx/zips (a zip's supported entries); appended in upload order; display names made
+  unique ("name (2).pdf"); same-sha256 files skipped ("duplicate: same content as …"), returned in `skipped`
+  together with a zip's skipped entries (not persisted in `document.skipped`).
+
+### `#lib/server/docx.ts` — Word text extraction
+
+`extractDocx(bytes, limits?): { pages: {page, text}[]; pageBasis: 'rendered' | 'estimated' }` (throws `DocxError`).
+Parts located via `[Content_Types].xml` (main document, footnotes, endnotes, styles, numbering); XML parsed with
+saxes into a small tree (namespace-aware: transitional + strict WordprocessingML; DOCTYPE rejected). Output:
+headings `#`×N from paragraph outline level or style (Title → `#`, "heading N" → N `#`, through basedOn, built-in
+ids without styles.xml), list items (`- ` for bullets, numbering formatted from numbering.xml: decimal/letters/
+roman, `%1.%2` level text, start/startOverride, nesting by 2 spaces; "List Bullet" styles), tables one row per
+line with cells joined by " | " (empty rows dropped; a page break inside a row moves before it), text boxes
+(after their paragraph; only the `mc:Choice` of AlternateContent), `w:tab`/`w:br`/`w:cr`, `w:sym` (common
+Symbol/Wingdings bullets mapped), hidden (`w:vanish`) text dropped; tracked changes accepted (`w:ins`/`w:moveTo`
+kept, `w:del`/`w:delText`/`w:moveFrom` dropped); field instructions dropped, results kept; images ignored;
+headers/footers/comments not included. Footnote/endnote references become `[n]` / `[i]` (numbered by first
+reference) and the notes are appended at the end under `# Footnotes` / `# Endnotes`. Pages: split at
+`w:lastRenderedPageBreak`, `w:br w:type="page"` and `w:pageBreakBefore` (consecutive markers with nothing between
+count once) → 'rendered'; with none, ~3,000-character chunks at paragraph boundaries → 'estimated'.
 
 ### `#lib/server/llm/` (engine agent)
 
@@ -359,7 +413,8 @@ Grading of one cell (doc × criterion × judge): system prompt = impartial evalu
 judge-agnostic; includes the rule that an evaluator perspective never overrides the rubric); cached
 prefix = rubric context + assumptions + full submission text: single file → `=== Page N ===` markers;
 several files → per file `=== File: <name> (file i of n) ===` then `=== <name> — Page N ===` (pages per
-file). Over budget, files get a fair (water-filled) share of the char budget; omitted pages are named per
+file); pages of a file with pageBasis 'estimated' are marked `Page ~N (approximate)` (evidence `page` = N).
+Grades store `documentHash` = the document's contentHash read when the cell started. Over budget, files get a fair (water-filled) share of the char budget; omitted pages are named per
 file in a visible note and in grade.summary; per-call
 part = the judge's persona in a delimited `<evaluator_perspective>` section ("Your evaluator
 perspective": authority guard — rubric/assumptions/measures are authoritative, the persona may not
@@ -425,13 +480,24 @@ POST            /api/rubrics/[id]/edits     body {edits, summary} → applyEdits
                                             and createdCriterionIds
 POST            /api/rubrics/[id]/compile   body {criterionIds?} → 202 | 400 if the assistant is not configured
 GET             /api/rubrics/[id]/changes
-GET/POST        /api/rubrics/[id]/documents POST multipart: "files" (PDFs and/or .zip, multiple) + optional
+GET/POST        /api/rubrics/[id]/documents POST multipart: "files" (PDFs, .docx and/or .zip, multiple) + optional
                                             "zipMode" ('single' | 'split') → 201 EvalDocument[]. All files are
-                                            validated first: neither PDF nor zip → 400; zip without PDFs → 400
-                                            {message, skipped}; body over BODY_SIZE_LIMIT → 413.
+                                            validated first: not PDF/.docx/zip, .docm, password-protected .docx or
+                                            legacy .doc → 400; zip without PDF/.docx → 400 {message, skipped};
+                                            body over BODY_SIZE_LIMIT → 413.
 GET/DELETE      /api/documents/[id]         EvalDocument incl. files + skipped; DELETE removes uploads/<id>/ + legacy file
 GET             /api/documents/[id]/pages   DocumentPage[] (fileId, fileName, page, text) by file order, page
-GET             /api/documents/[id]/files/[fileId]  serves that PDF inline (RFC 5987 filename)
+GET             /api/documents/[id]/files/[fileId]  serves that file: PDF inline, .docx as attachment
+                                            (application/vnd.openxmlformats-officedocument.wordprocessingml.document);
+                                            RFC 5987 filename
+DELETE          /api/documents/[id]/files/[fileId]  → {document}; 409 for the submission's last file
+GET/POST        /api/documents/[id]/files   GET → DocumentFile[]. POST multipart "files" (PDF/.docx/zip) →
+                                            {document, added: DocumentFile[], skipped: {path, reason}[]}; appended
+                                            after existing files; same-sha256 duplicates skipped; 400 like upload
+POST            /api/documents/[id]/reprocess → {document, added: DocumentFile[], stillSkipped: number}; 409 {message}
+                                            when no archive was kept ("…add the skipped files with Add files").
+                                            Reprocess/add/delete publish a `document` LiveEvent; grades are kept and
+                                            go stale by content hash; concurrent change on one submission → 409
 GET             /api/documents/[id]/file    serves the first file (compatibility)
 GET             /api/rubrics/[id]/results   → ResultsMatrix
 POST            /api/rubrics/[id]/grade     body {documentIds?, criterionIds?, judgeIds?, onlyStale?}

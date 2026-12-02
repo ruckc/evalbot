@@ -209,7 +209,9 @@ export function searchDocuments(rubricId: string, query: string, maxResults = 10
 
 export function gradesFor(rubricId: string, criterionId?: string) {
 	const criteria = new Map(repo.listCriteria(rubricId).map((c) => [c.id, c]));
-	const docs = new Map(repo.listDocuments(rubricId).map((d) => [d.id, d.filename]));
+	const docList = repo.listDocuments(rubricId);
+	const docs = new Map(docList.map((d) => [d.id, d.filename]));
+	const docHash = new Map(docList.map((d) => [d.id, d.contentHash]));
 	const judgeList = repo.listJudges();
 	const judges = new Map(judgeList.map((j) => [j.id, j]));
 	const grades = repo
@@ -237,7 +239,9 @@ export function gradesFor(rubricId: string, criterionId?: string) {
 				judge: judges.get(g.judgeId)?.label ?? g.judgeId,
 				judgeStance: judges.get(g.judgeId)?.persona.stance,
 				status: g.status,
-				stale: !!c && isGradeStale(g, c.hash, judges.get(g.judgeId)?.configHash),
+				stale:
+					!!c &&
+					isGradeStale(g, c.hash, judges.get(g.judgeId)?.configHash, docHash.get(g.documentId)),
 				score: g.score,
 				normalized: g.normalized,
 				confidence: g.confidence,

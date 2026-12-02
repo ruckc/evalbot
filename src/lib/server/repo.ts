@@ -1,6 +1,7 @@
 // Synchronous data-access layer. All rubric-structure mutations go through applyEdits().
 import { randomUUID } from 'node:crypto';
-import { rmSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, rmSync } from 'node:fs';
+import { dirname } from 'node:path';
 import type { SQLInputValue, SQLOutputValue } from 'node:sqlite';
 import type {
 	DiagnosticsSettings,
@@ -28,8 +29,22 @@ import type {
 	RubricEdit,
 	ScoreLevel
 } from '#lib/types';
-import { db, documentUploadDir, fileStoragePath, resolveStoragePath, tx, uploadPath } from './db';
-import { authoredHash, criterionHash, judgeConfigHash, measureId } from './hash';
+import {
+	db,
+	documentUploadDir,
+	fileStoragePath,
+	resolveStoragePath,
+	sourceStoragePath,
+	tx,
+	uploadPath
+} from './db';
+import {
+	authoredHash,
+	criterionHash,
+	documentContentHash,
+	judgeConfigHash,
+	measureId
+} from './hash';
 import { DEFAULT_PERSONA, STANCES } from '#lib/personas';
 import { DEFAULT_ASSISTANT } from '#lib/assistant';
 import { publish } from './events';
@@ -826,12 +841,23 @@ function rowToFile(r: Row): DocumentFile {
 		filename: txt(r.filename),
 		archivePath: str(r.archive_path),
 		order: Number(r.ord),
+		kind: r.kind === 'docx' ? 'docx' : 'pdf',
+		pageBasis: r.page_basis === 'rendered' || r.page_basis === 'estimated' ? r.page_basis : 'pdf',
 		sizeBytes: Number(r.size_bytes),
 		pageCount: Number(r.page_count),
 		sha256: txt(r.sha256),
 		status: r.status === 'ready' ? 'ready' : 'error',
 		error: str(r.error)
 	};
+}
+
+function sourceExists(sourcePath: string | null): boolean {
+	if (!sourcePath) return false;
+	try {
+		return existsSync(resolveStoragePath(sourcePath));
+	} catch {
+		return false;
+	}
 }
 
 function rowToDocument(r: Row, files: DocumentFile[]): EvalDocument {
@@ -844,6 +870,8 @@ function rowToDocument(r: Row, files: DocumentFile[]): EvalDocument {
 		pageCount: Number(r.page_count),
 		sha256: txt(r.sha256),
 		files,
+		contentHash: txt(r.content_hash),
+		hasSource: sourceExists(str(r.source_path)),
 		skipped: j<EvalDocument['skipped']>(r.skipped, []),
 		status: r.status as EvalDocument['status'],
 		error: str(r.error),
@@ -855,7 +883,7 @@ export function listDocuments(rubricId: string): EvalDocument[] {
 	const byDoc = new Map<string, DocumentFile[]>();
 	for (const f of all(
 		`SELECT f.* FROM document_files f JOIN documents d ON d.id = f.document_id
-		 WHERE d.rubric_id = ? ORDER BY f.ord`,
+		 WHERE d.rubric_id = ? ORDER BY f.ord, f.id`,
 		rubricId
 	).map(rowToFile)) {
 		const list = byDoc.get(f.documentId);
@@ -875,12 +903,12 @@ export function getDocument(id: string): EvalDocument | undefined {
 
 /** A submission's files in reading order. */
 export function listDocumentFiles(documentId: string): DocumentFile[] {
-	return all('SELECT * FROM document_files WHERE document_id = ? ORDER BY ord', documentId).map(
+	return all('SELECT * FROM document_files WHERE document_id = ? ORDER BY ord, id', documentId).map(
 		rowToFile
 	);
 }
 
-/** A file of a submission plus the absolute path of its stored PDF. */
+/** A file of a submission plus the absolute path of its stored PDF/.docx. */
 export function getDocumentFile(
 	documentId: string,
 	fileId: string
@@ -898,7 +926,7 @@ export function getDocumentPages(id: string): DocumentPage[] {
 	return all(
 		`SELECT p.file_id, f.filename, p.page, p.text FROM document_pages p
 		 JOIN document_files f ON f.id = p.file_id
-		 WHERE p.document_id = ? ORDER BY f.ord, p.page`,
+		 WHERE p.document_id = ? ORDER BY f.ord, f.id, p.page`,
 		id
 	).map((r) => ({
 		fileId: txt(r.file_id),
@@ -917,6 +945,8 @@ export function createDocument(input: {
 	source?: EvalDocument['source'];
 	skipped?: EvalDocument['skipped'];
 	status?: EvalDocument['status'];
+	/** Retained original archive, relative to the data dir (see setDocumentSource). */
+	sourcePath?: string | null;
 }): EvalDocument {
 	requireRubric(input.rubricId);
 	const d: EvalDocument = {
@@ -928,14 +958,16 @@ export function createDocument(input: {
 		pageCount: 0,
 		sha256: input.sha256,
 		files: [],
+		contentHash: documentContentHash([]),
+		hasSource: sourceExists(input.sourcePath ?? null),
 		skipped: input.skipped ?? [],
 		status: input.status ?? 'processing',
 		error: null,
 		uploadedAt: now()
 	};
 	run(
-		`INSERT INTO documents (id,rubric_id,filename,source,size_bytes,page_count,sha256,skipped,status,error,uploaded_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO documents (id,rubric_id,filename,source,size_bytes,page_count,sha256,skipped,status,error,uploaded_at,content_hash,source_path)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		d.id,
 		d.rubricId,
 		d.filename,
@@ -946,14 +978,16 @@ export function createDocument(input: {
 		JSON.stringify(d.skipped),
 		d.status,
 		d.error,
-		d.uploadedAt
+		d.uploadedAt,
+		d.contentHash,
+		input.sourcePath ?? null
 	);
 	return d;
 }
 
 export function updateDocument(
 	id: string,
-	patch: Partial<Pick<EvalDocument, 'filename' | 'pageCount' | 'status' | 'error'>>
+	patch: Partial<Pick<EvalDocument, 'filename' | 'pageCount' | 'status' | 'error' | 'skipped'>>
 ): EvalDocument {
 	const cur = getDocument(id);
 	if (!cur) throw new RepoError('Document not found', 404);
@@ -962,14 +996,62 @@ export function updateDocument(
 		if (v !== undefined) (d as unknown as Record<string, unknown>)[k] = v;
 	}
 	run(
-		'UPDATE documents SET filename=?, page_count=?, status=?, error=? WHERE id=?',
+		'UPDATE documents SET filename=?, page_count=?, status=?, error=?, skipped=? WHERE id=?',
 		d.filename,
 		d.pageCount,
 		d.status,
 		d.error,
+		JSON.stringify(d.skipped),
 		id
 	);
 	return d;
+}
+
+/**
+ * Recompute and store a submission's contentHash (sha256 over its files' sha256s in file order).
+ * Called whenever files are added or removed; grades whose documentHash differs become stale.
+ */
+export function refreshContentHash(documentId: string): string {
+	const shas = all(
+		'SELECT sha256 FROM document_files WHERE document_id = ? ORDER BY ord, id',
+		documentId
+	).map((r) => txt(r.sha256));
+	const hash = documentContentHash(shas);
+	run('UPDATE documents SET content_hash = ? WHERE id = ?', hash, documentId);
+	return hash;
+}
+
+/** Total non-blank characters of a submission's page text (0 → no text layer). */
+export function documentTextChars(documentId: string): number {
+	const r = one(
+		'SELECT COALESCE(SUM(LENGTH(TRIM(text))), 0) AS n FROM document_pages WHERE document_id = ?',
+		documentId
+	);
+	return Number(r?.n ?? 0);
+}
+
+/** Absolute path of the retained original archive, if one is recorded and still on disk. */
+export function getDocumentSourcePath(documentId: string): string | undefined {
+	const r = one('SELECT source_path FROM documents WHERE id = ?', documentId);
+	const sp = str(r?.source_path);
+	return sp && sourceExists(sp) ? resolveStoragePath(sp) : undefined;
+}
+
+/** Record the retained original archive (relative to the data dir; null forgets it). */
+export function setDocumentSource(documentId: string, sourcePath: string | null): void {
+	run('UPDATE documents SET source_path = ? WHERE id = ?', sourcePath, documentId);
+}
+
+/** Other submissions that reference the same retained archive (zip uploaded in 'split' mode). */
+export function documentsSharingSource(documentId: string): string[] {
+	const r = one('SELECT source_path FROM documents WHERE id = ?', documentId);
+	const sp = str(r?.source_path);
+	if (!sp) return [];
+	return all(
+		'SELECT id FROM documents WHERE source_path = ? AND id != ? ORDER BY uploaded_at, id',
+		sp,
+		documentId
+	).map((x) => txt(x.id));
 }
 
 /**
@@ -982,6 +1064,8 @@ export function addDocumentFile(input: {
 	filename: string;
 	archivePath?: string | null;
 	order: number;
+	kind?: DocumentFile['kind'];
+	pageBasis?: DocumentFile['pageBasis'];
 	sizeBytes: number;
 	sha256: string;
 	storagePath?: string;
@@ -995,6 +1079,8 @@ export function addDocumentFile(input: {
 		filename: input.filename,
 		archivePath: input.archivePath ?? null,
 		order: input.order,
+		kind: input.kind ?? 'pdf',
+		pageBasis: input.pageBasis ?? (input.kind === 'docx' ? 'estimated' : 'pdf'),
 		sizeBytes: input.sizeBytes,
 		pageCount: 0,
 		sha256: input.sha256,
@@ -1002,8 +1088,8 @@ export function addDocumentFile(input: {
 		error: input.error ?? null
 	};
 	run(
-		`INSERT INTO document_files (id,document_id,filename,archive_path,ord,size_bytes,page_count,sha256,status,error,storage_path)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO document_files (id,document_id,filename,archive_path,ord,size_bytes,page_count,sha256,status,error,storage_path,kind,page_basis)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		f.id,
 		f.documentId,
 		f.filename,
@@ -1014,14 +1100,49 @@ export function addDocumentFile(input: {
 		f.sha256,
 		f.status,
 		f.error,
-		input.storagePath ?? fileStoragePath(input.documentId, id)
+		input.storagePath ?? fileStoragePath(input.documentId, id, f.kind),
+		f.kind,
+		f.pageBasis
 	);
+	refreshContentHash(f.documentId);
 	return f;
+}
+
+/**
+ * Remove one file of a submission: its row (pages cascade) and its stored upload. Refuses (409) to
+ * remove the last file. Recomputes the content hash; grades are kept (they become stale by hash).
+ */
+export function deleteDocumentFile(documentId: string, fileId: string): void {
+	const r = one(
+		'SELECT storage_path FROM document_files WHERE document_id = ? AND id = ?',
+		documentId,
+		fileId
+	);
+	if (!r) throw new RepoError('File not found', 404);
+	const n = Number(
+		one('SELECT COUNT(*) AS n FROM document_files WHERE document_id = ?', documentId)?.n ?? 0
+	);
+	if (n <= 1)
+		throw new RepoError(
+			'A submission needs at least one file; delete the submission instead of its last file',
+			409
+		);
+	tx(() => {
+		run('DELETE FROM document_files WHERE id = ?', fileId);
+		refreshContentHash(documentId);
+	});
+	const sp = txt(r.storage_path);
+	// Only files inside this submission's own upload dir (never a legacy path shared with nothing else).
+	if (
+		(sp.startsWith(`uploads/${documentId}/`) && sp !== sourceStoragePath(documentId)) ||
+		sp === `uploads/${documentId}.pdf`
+	)
+		rmSync(resolveStoragePath(sp), { force: true });
 }
 
 export function updateDocumentFile(
 	id: string,
-	patch: Partial<Pick<DocumentFile, 'pageCount' | 'status' | 'error'>>
+	patch: Partial<Pick<DocumentFile, 'pageCount' | 'status' | 'error' | 'pageBasis'>>
 ): void {
 	const r = one('SELECT * FROM document_files WHERE id = ?', id);
 	if (!r) throw new RepoError('File not found', 404);
@@ -1030,10 +1151,11 @@ export function updateDocumentFile(
 		...Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined))
 	};
 	run(
-		'UPDATE document_files SET page_count=?, status=?, error=? WHERE id=?',
+		'UPDATE document_files SET page_count=?, status=?, error=?, page_basis=? WHERE id=?',
 		f.pageCount,
 		f.status,
 		f.error,
+		f.pageBasis,
 		id
 	);
 }
@@ -1059,8 +1181,28 @@ function removeUploads(documentId: string): void {
 	rmSync(uploadPath(documentId), { force: true });
 }
 
-/** Deletes the document, its files, pages and grades (FK cascade) and its uploaded files. */
+/**
+ * Deletes the document, its files, pages and grades (FK cascade) and its uploaded files. A retained
+ * archive stored in this submission's directory but still referenced by other submissions (zip split
+ * mode) is moved to the first of those (`uploads/<otherId>/source.zip`) instead of being deleted.
+ */
 export function deleteDocument(id: string): void {
+	const sp = str(one('SELECT source_path FROM documents WHERE id = ?', id)?.source_path);
+	const others = documentsSharingSource(id);
+	if (sp && others.length && sp.startsWith(`uploads/${id}/`)) {
+		const target = sourceStoragePath(others[0]);
+		try {
+			const from = resolveStoragePath(sp);
+			if (existsSync(from)) {
+				const to = resolveStoragePath(target);
+				mkdirSync(dirname(to), { recursive: true });
+				renameSync(from, to);
+			}
+			run('UPDATE documents SET source_path = ? WHERE source_path = ?', target, sp);
+		} catch (e) {
+			console.error('[repo] could not keep a shared source archive', e);
+		}
+	}
 	run('DELETE FROM documents WHERE id = ?', id);
 	removeUploads(id);
 }
@@ -1085,6 +1227,7 @@ function rowToGrade(r: Row): Grade {
 		judgeId: txt(r.judge_id),
 		criterionHash: txt(r.criterion_hash),
 		judgeHash: txt(r.judge_hash),
+		documentHash: txt(r.document_hash),
 		rubricVersion: Number(r.rubric_version),
 		status: r.status as Grade['status'],
 		measureResults: normalizeMeasureResults(j<MeasureResult[]>(r.measure_results, [])),
@@ -1123,10 +1266,11 @@ export function getGrade(
  */
 export function upsertGrade(g: Grade): Grade {
 	run(
-		`INSERT INTO grades (id,rubric_id,document_id,criterion_id,judge_id,criterion_hash,judge_hash,rubric_version,status,measure_results,score,normalized,confidence,summary,error,duration_ms,created_at,updated_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		`INSERT INTO grades (id,rubric_id,document_id,criterion_id,judge_id,criterion_hash,judge_hash,rubric_version,status,measure_results,score,normalized,confidence,summary,error,duration_ms,created_at,updated_at,document_hash)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(document_id, criterion_id, judge_id) DO UPDATE SET id=excluded.id, rubric_id=excluded.rubric_id,
-		   criterion_hash=excluded.criterion_hash, judge_hash=excluded.judge_hash, rubric_version=excluded.rubric_version, status=excluded.status,
+		   criterion_hash=excluded.criterion_hash, judge_hash=excluded.judge_hash, document_hash=excluded.document_hash,
+		   rubric_version=excluded.rubric_version, status=excluded.status,
 		   measure_results=excluded.measure_results, score=excluded.score, normalized=excluded.normalized,
 		   confidence=excluded.confidence, summary=excluded.summary, error=excluded.error, duration_ms=excluded.duration_ms,
 		   created_at=excluded.created_at, updated_at=excluded.updated_at`,
@@ -1147,7 +1291,8 @@ export function upsertGrade(g: Grade): Grade {
 		g.error,
 		g.durationMs,
 		g.createdAt,
-		g.updatedAt
+		g.updatedAt,
+		g.documentHash ?? ''
 	);
 	return g;
 }

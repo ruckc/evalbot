@@ -28,6 +28,35 @@ export async function body<T>(request: Request, schema: z.ZodType<T>): Promise<T
 	return r.data;
 }
 
+/** adapter-node errors the body stream with a SvelteKitError(413) when BODY_SIZE_LIMIT is exceeded. */
+function isTooLarge(e: unknown): boolean {
+	for (let x: unknown = e, i = 0; x && i < 3; i++) {
+		if (typeof x === 'object' && (x as { status?: unknown }).status === 413) return true;
+		x = (x as { cause?: unknown }).cause;
+	}
+	return false;
+}
+
+/**
+ * Read a multipart/form-data body. 413 when BODY_SIZE_LIMIT is exceeded; 400 when it isn't multipart.
+ * Returns the form and its non-empty list of File values of `field`.
+ */
+export async function readUploads(
+	request: Request,
+	field = 'files'
+): Promise<{ form: FormData; files: File[] }> {
+	let form: FormData;
+	try {
+		form = await request.formData();
+	} catch (e) {
+		if (isTooLarge(e)) throw new HttpError(413, 'File too large: raise BODY_SIZE_LIMIT');
+		throw new HttpError(400, `Expected multipart/form-data with field "${field}"`);
+	}
+	const files = form.getAll(field).filter((f): f is File => f instanceof File);
+	if (!files.length) throw new HttpError(400, `No files uploaded (field "${field}")`);
+	return { form, files };
+}
+
 export function notFound(what: string): never {
 	throw new HttpError(404, `${what} not found`);
 }

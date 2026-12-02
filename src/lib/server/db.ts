@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
@@ -27,8 +27,17 @@ export function documentUploadDir(documentId: string): string {
 }
 
 /** Storage path (relative to the data dir, '/'-separated) for a new file of a submission. */
-export function fileStoragePath(documentId: string, fileId: string): string {
-	return `uploads/${documentId}/${fileId}.pdf`;
+export function fileStoragePath(
+	documentId: string,
+	fileId: string,
+	ext: 'pdf' | 'docx' = 'pdf'
+): string {
+	return `uploads/${documentId}/${fileId}.${ext}`;
+}
+
+/** Storage path (relative to the data dir) of the retained original archive of a submission. */
+export function sourceStoragePath(documentId: string): string {
+	return `uploads/${documentId}/source.zip`;
 }
 
 /** Absolute path for a stored `storage_path`; refuses anything that escapes the data dir. */
@@ -503,8 +512,42 @@ export const MIGRATIONS: Migration[] = [
 	`,
 	// v9: per-provider structured-output mode (auto | json_schema | json_object | prompt); only used by
 	// openai-compatible providers. Every existing provider keeps today's behaviour ('auto').
-	`ALTER TABLE providers ADD COLUMN structured_output TEXT NOT NULL DEFAULT 'auto';`
+	`ALTER TABLE providers ADD COLUMN structured_output TEXT NOT NULL DEFAULT 'auto';`,
+	// v10: .docx files + retained sources + document content hash
+	migrateV10
 ];
+
+/**
+ * v10 (.docx support, reprocessing):
+ * - `document_files.kind` ('pdf' | 'docx', backfilled 'pdf') and `document_files.page_basis`
+ *   ('pdf' | 'rendered' | 'estimated', backfilled 'pdf').
+ * - `documents.source_path` (retained original archive, relative to the data dir; NULL = not kept, as
+ *   for every upload made before v10).
+ * - `documents.content_hash` = sha256 over the document's file sha256s in file order (ord, then id),
+ *   joined with '\n' (a frozen copy of hash.documentContentHash); computed here for every document.
+ * - `grades.document_hash` = the document's content hash, so existing grades are NOT stale.
+ */
+function migrateV10(d: DatabaseSync): void {
+	d.exec(`
+	ALTER TABLE document_files ADD COLUMN kind TEXT NOT NULL DEFAULT 'pdf';
+	ALTER TABLE document_files ADD COLUMN page_basis TEXT NOT NULL DEFAULT 'pdf';
+	ALTER TABLE documents ADD COLUMN content_hash TEXT NOT NULL DEFAULT '';
+	ALTER TABLE documents ADD COLUMN source_path TEXT;
+	ALTER TABLE grades ADD COLUMN document_hash TEXT NOT NULL DEFAULT '';
+	`);
+	const shas = new Map<string, string[]>();
+	for (const r of d.prepare('SELECT id FROM documents').all()) shas.set(String(r.id), []);
+	for (const r of d
+		.prepare('SELECT document_id, sha256 FROM document_files ORDER BY document_id, ord, id')
+		.all()) {
+		shas.get(String(r.document_id))?.push(String(r.sha256 ?? ''));
+	}
+	const setDoc = d.prepare('UPDATE documents SET content_hash = ? WHERE id = ?');
+	for (const [id, list] of shas)
+		setDoc.run(createHash('sha256').update(list.join('\n')).digest('hex'), id);
+	d.exec(`UPDATE grades SET document_hash = COALESCE(
+		(SELECT content_hash FROM documents WHERE documents.id = grades.document_id), '')`);
+}
 
 /**
  * The generic 0–4 levels as they were when v7 was written. A frozen copy (not imported) so this

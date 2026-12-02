@@ -6,7 +6,8 @@
 //   the `done` grades of ENABLED judges (disabled judges' grades are still listed in `cell.grades`).
 //   std-dev is the population std-dev of normalized scores; with < 2 grades it is 0.
 // - cell.stale: any done grade (enabled judge) whose criterionHash ≠ criterion.hash or whose
-//   judgeHash ≠ that judge's configHash (model/temperature/persona changed), or an enabled judge
+//   judgeHash ≠ that judge's configHash (model/temperature/persona changed), or whose documentHash ≠
+//   the document's contentHash (files added/removed/reprocessed), or an enabled judge
 //   with no usable grade (missing or errored) that is not currently queued/running.
 // - cell.pending: any grade queued/running.
 // - cell.disagreement: stdDevNormalized > settings.disagreementThreshold.
@@ -126,17 +127,21 @@ export interface MatrixInput {
 }
 
 /**
- * A done grade is stale when the criterion changed (criterionHash) or the judge's grading-relevant
- * config changed (judgeHash vs configHash). Shared by buildMatrix and the queue's onlyStale filter.
+ * A done grade is stale when the criterion changed (criterionHash), the judge's grading-relevant
+ * config changed (judgeHash vs configHash) or the submission's files changed (documentHash vs
+ * document.contentHash). Shared by buildMatrix, the queue's onlyStale filter and the chat agent.
+ * An undefined judge/document hash is not compared (unknown judge, or a caller without documents).
  */
 export function isGradeStale(
-	g: Pick<Grade, 'criterionHash' | 'judgeHash'>,
+	g: Pick<Grade, 'criterionHash' | 'judgeHash'> & { documentHash?: string },
 	criterionHash: string,
-	judgeConfigHash: string | undefined
+	judgeConfigHash: string | undefined,
+	documentContentHash?: string
 ): boolean {
 	return (
 		g.criterionHash !== criterionHash ||
-		(judgeConfigHash != null && g.judgeHash !== judgeConfigHash)
+		(judgeConfigHash != null && g.judgeHash !== judgeConfigHash) ||
+		(documentContentHash != null && (g.documentHash ?? '') !== documentContentHash)
 	);
 }
 
@@ -182,7 +187,9 @@ export function computeMatrix(input: MatrixInput): ResultsMatrix {
 								normals.reduce((a, x) => a + (x - meanNormalized) ** 2, 0) / normals.length
 							);
 			}
-			let stale = done.some((g) => isGradeStale(g, c.hash, judgeHash.get(g.judgeId)));
+			let stale = done.some((g) =>
+				isGradeStale(g, c.hash, judgeHash.get(g.judgeId), d.contentHash)
+			);
 			for (const jid of enabledIds) {
 				const g = enabledGrades.find((x) => x.judgeId === jid);
 				if (!g || g.status === 'error' || (g.status === 'done' && g.normalized == null))

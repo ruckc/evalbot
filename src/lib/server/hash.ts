@@ -16,6 +16,14 @@ export function sha256(input: string | Uint8Array): string {
 	return createHash('sha256').update(input).digest('hex');
 }
 
+/**
+ * A submission's content hash: sha256 over its files' sha256s in file order, joined with '\n'
+ * (EvalDocument.contentHash; migration v10 holds a frozen copy of this formula).
+ */
+export function documentContentHash(fileShas: string[]): string {
+	return sha256(fileShas.join('\n'));
+}
+
 // Assumption ids/sources/timestamps are bookkeeping; only the text affects grading.
 const assumptionTexts = (as: { text: string }[]) => as.map((a) => a.text);
 

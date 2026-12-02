@@ -56,7 +56,8 @@ export async function runCellPersisted(cell: Cell, signal: AbortSignal): Promise
 	}
 	const existing = repo.getGrade(cell.documentId, cell.criterionId, cell.judgeId);
 	save({
-		...(existing ?? newGrade(cell, criterion, rubric, 'running', judge.configHash)),
+		...(existing ??
+			newGrade(cell, criterion, rubric, 'running', judge.configHash, document.contentHash)),
 		status: 'running',
 		error: null,
 		updatedAt: new Date().toISOString()
@@ -77,7 +78,8 @@ export async function runCellPersisted(cell: Cell, signal: AbortSignal): Promise
 		const out = await gradeCell({ rubric, criterion, document, pages, judge, signal, client });
 		previous.delete(key);
 		save({
-			...newGrade(cell, criterion, rubric, 'done', judge.configHash),
+			// The hash of the content as read at the start: a file change meanwhile leaves this stale.
+			...newGrade(cell, criterion, rubric, 'done', judge.configHash, document.contentHash),
 			measureResults: out.measureResults,
 			score: out.score,
 			normalized: out.normalized,
@@ -93,7 +95,7 @@ export async function runCellPersisted(cell: Cell, signal: AbortSignal): Promise
 		}
 		previous.delete(key);
 		save({
-			...newGrade(cell, criterion, rubric, 'error', judge.configHash),
+			...newGrade(cell, criterion, rubric, 'error', judge.configHash, document.contentHash),
 			error: errorMessage(err),
 			durationMs: Date.now() - t0
 		});
@@ -126,7 +128,8 @@ export interface EnqueueOptions {
 	judgeIds?: string[];
 	/**
 	 * Only cells with no grade, an errored grade, or a done grade that is stale: its criterionHash differs
-	 * from the criterion's or its judgeHash differs from the judge's configHash (same rule as buildMatrix).
+	 * from the criterion's, its judgeHash differs from the judge's configHash or its documentHash differs
+	 * from the document's contentHash (same rule as buildMatrix).
 	 */
 	onlyStale?: boolean;
 }
@@ -157,7 +160,8 @@ export function enqueueGrading(rubricId: string, opts: EnqueueOptions = {}): { q
 				if (opts.onlyStale) {
 					if (q.isRunning(cell)) continue;
 					const g = repo.getGrade(d.id, c.id, j.id);
-					if (g && g.status === 'done' && !isGradeStale(g, c.hash, j.configHash)) continue;
+					if (g && g.status === 'done' && !isGradeStale(g, c.hash, j.configHash, d.contentHash))
+						continue;
 				}
 				cells.push(cell);
 			}

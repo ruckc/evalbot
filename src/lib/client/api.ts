@@ -8,6 +8,7 @@ import type {
 	ChatMessage,
 	Criterion,
 	DiagnosticsSettings,
+	DocumentFile,
 	DocumentPage,
 	EditProposal,
 	EvalDocument,
@@ -52,7 +53,7 @@ async function readError(res: Response): Promise<string> {
 	return `${res.status} ${res.statusText || 'Request failed'}`;
 }
 
-/** How an uploaded .zip becomes submissions: one submission for the whole archive, or one per PDF inside it. */
+/** How an uploaded .zip becomes submissions: one submission for the whole archive, or one per file inside it. */
 export type ZipMode = 'single' | 'split';
 
 /** `PATCH /api/settings` body: `assistant` is merged field by field; `providerId: null` clears provider + model. */
@@ -62,6 +63,44 @@ export type SettingsPatch = {
 	disagreementThreshold?: number;
 	diagnostics?: Partial<DiagnosticsSettings>;
 };
+
+/** Multipart POST with upload progress (XHR); resolves to the parsed JSON body. */
+function uploadForm(
+	url: string,
+	fd: FormData,
+	onProgress?: (pct: number) => void,
+	signal?: AbortSignal
+): Promise<unknown> {
+	return new Promise((resolve, reject) => {
+		const xhr = new XMLHttpRequest();
+		xhr.open('POST', url);
+		xhr.upload.onprogress = (e) => {
+			if (e.lengthComputable) onProgress?.(Math.round((e.loaded / e.total) * 100));
+		};
+		xhr.onload = () => {
+			if (xhr.status >= 200 && xhr.status < 300) {
+				try {
+					resolve(xhr.responseText ? JSON.parse(xhr.responseText) : undefined);
+				} catch {
+					resolve(undefined);
+				}
+			} else {
+				let msg = `${xhr.status} ${xhr.statusText || 'Upload failed'}`;
+				try {
+					const j = JSON.parse(xhr.responseText) as { message?: string; error?: string };
+					msg = j.message ?? j.error ?? msg;
+				} catch {
+					/* keep status text */
+				}
+				reject(new ApiError(msg, xhr.status));
+			}
+		};
+		xhr.onerror = () => reject(new ApiError('Network error during upload', 0));
+		xhr.onabort = () => reject(new ApiError('Upload cancelled', 0));
+		signal?.addEventListener('abort', () => xhr.abort());
+		xhr.send(fd);
+	});
+}
 
 async function request<T>(
 	method: string,
@@ -348,49 +387,79 @@ export const api = {
 		);
 	},
 	/**
-	 * Multipart upload (field "files": PDFs and/or .zip archives) with upload progress. Resolves to the
-	 * submissions created: one per PDF, and per zip one (`zipMode: 'single'`, default) or one per PDF
-	 * inside it (`'split'`).
+	 * Multipart upload (field "files": PDFs, Word .docx files and/or .zip archives) with upload progress.
+	 * Resolves to the submissions created: one per PDF/DOCX, and per zip one (`zipMode: 'single'`,
+	 * default) or one per file inside it (`'split'`).
 	 */
-	uploadDocuments(
+	async uploadDocuments(
 		rubricId: string,
 		files: File[],
 		onProgress?: (pct: number) => void,
 		signal?: AbortSignal,
 		zipMode: ZipMode = 'single'
 	): Promise<EvalDocument[]> {
-		return new Promise((resolve, reject) => {
-			const fd = new FormData();
-			for (const file of files) fd.append('files', file, file.name);
-			fd.append('zipMode', zipMode);
-			const xhr = new XMLHttpRequest();
-			xhr.open('POST', `/api/rubrics/${encodeURIComponent(rubricId)}/documents`);
-			xhr.upload.onprogress = (e) => {
-				if (e.lengthComputable) onProgress?.(Math.round((e.loaded / e.total) * 100));
-			};
-			xhr.onload = () => {
-				if (xhr.status >= 200 && xhr.status < 300) {
-					try {
-						resolve(list<EvalDocument>(JSON.parse(xhr.responseText || '[]'), 'documents'));
-					} catch {
-						resolve([]);
-					}
-				} else {
-					let msg = `${xhr.status} ${xhr.statusText || 'Upload failed'}`;
-					try {
-						const j = JSON.parse(xhr.responseText) as { message?: string; error?: string };
-						msg = j.message ?? j.error ?? msg;
-					} catch {
-						/* keep status text */
-					}
-					reject(new ApiError(msg, xhr.status));
-				}
-			};
-			xhr.onerror = () => reject(new ApiError('Network error during upload', 0));
-			xhr.onabort = () => reject(new ApiError('Upload cancelled', 0));
-			signal?.addEventListener('abort', () => xhr.abort());
-			xhr.send(fd);
-		});
+		const fd = new FormData();
+		for (const file of files) fd.append('files', file, file.name);
+		fd.append('zipMode', zipMode);
+		const json = await uploadForm(
+			`/api/rubrics/${encodeURIComponent(rubricId)}/documents`,
+			fd,
+			onProgress,
+			signal
+		);
+		return list<EvalDocument>(json ?? [], 'documents');
+	},
+	/**
+	 * `POST /api/documents/[id]/files`: adds PDF/DOCX files (or the files inside a .zip) to an existing
+	 * submission. Duplicates and unsupported entries come back in `document.skipped`.
+	 */
+	async addDocumentFiles(
+		id: string,
+		files: File[],
+		onProgress?: (pct: number) => void,
+		signal?: AbortSignal
+	): Promise<{
+		document: EvalDocument;
+		added: DocumentFile[];
+		/** Entries of this upload that were skipped (duplicates, unsupported…), when the server reports them. */
+		skipped?: { path: string; reason: string }[];
+	}> {
+		const fd = new FormData();
+		for (const file of files) fd.append('files', file, file.name);
+		const json = (await uploadForm(
+			`/api/documents/${encodeURIComponent(id)}/files`,
+			fd,
+			onProgress,
+			signal
+		)) as {
+			document: EvalDocument;
+			added?: DocumentFile[];
+			skipped?: { path: string; reason: string }[];
+		};
+		return { document: json.document, added: json.added ?? [], skipped: json.skipped };
+	},
+	/** Re-runs ingest of the skipped entries of the kept original archive (409 when it wasn't kept). */
+	async reprocessDocument(id: string) {
+		const r = await request<{
+			document: EvalDocument;
+			added?: DocumentFile[];
+			stillSkipped?: number;
+		}>('POST', `/api/documents/${encodeURIComponent(id)}/reprocess`);
+		return {
+			document: r.document,
+			added: r.added ?? [],
+			stillSkipped: r.stillSkipped ?? r.document.skipped?.length ?? 0
+		};
+	},
+	/** Removes one file from a submission (409 if it's the last one). */
+	async deleteDocumentFile(id: string, fileId: string) {
+		return one<EvalDocument>(
+			await request(
+				'DELETE',
+				`/api/documents/${encodeURIComponent(id)}/files/${encodeURIComponent(fileId)}`
+			),
+			'document'
+		);
 	},
 	async deleteDocument(id: string) {
 		await request('DELETE', `/api/documents/${encodeURIComponent(id)}`);
@@ -405,7 +474,10 @@ export const api = {
 	documentFileUrl(id: string) {
 		return `/api/documents/${encodeURIComponent(id)}/file`;
 	},
-	/** One file of a submission, served inline; `page` (1-based, within the file) adds `#page=N`. */
+	/**
+	 * One file of a submission: PDFs are served inline (`page`, 1-based within the file, adds
+	 * `#page=N`); DOCX files are served as a download (no page anchor).
+	 */
 	documentFilePageUrl(id: string, fileId: string, page?: number | null) {
 		const base = `/api/documents/${encodeURIComponent(id)}/files/${encodeURIComponent(fileId)}`;
 		return page ? `${base}#page=${page}` : base;

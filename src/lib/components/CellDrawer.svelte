@@ -16,7 +16,14 @@
 	import { Markdown } from '@ruckc/truss-markdown';
 	import { api, errorMessage } from '#lib/client/api';
 	import { fmtScore } from '#lib/client/criteria';
-	import { evidenceHref, evidenceLabel, filesOf } from '#lib/client/documents';
+	import {
+		evidenceFile,
+		evidenceHref,
+		evidenceLabel,
+		filesOf,
+		gradeContentOutdated,
+		textViewerHref
+	} from '#lib/client/documents';
 	import type { RubricLive } from '#lib/client/live.svelte';
 	import { personaName, stanceIntent, stanceLabel } from '#lib/client/personas';
 	import type { Criterion, EvalDocument, Grade } from '#lib/types';
@@ -82,6 +89,8 @@
 		const j = judgeOf(g.judgeId);
 		if (j && g.judgeHash !== j.configHash)
 			return "The judge's model, temperature or persona changed since grading";
+		if (gradeContentOutdated(g, doc))
+			return "The submission's files changed since grading (files added, removed or reprocessed)";
 		return null;
 	}
 
@@ -210,6 +219,7 @@
 										{#each mr.evidence as ev, i (i)}
 											{@const href = evidenceHref(doc, ev)}
 											{@const where = evidenceLabel(doc, ev)}
+											{@const isDocx = evidenceFile(doc, ev.file)?.kind === 'docx'}
 											<li>
 												<blockquote>{ev.quote}</blockquote>
 												<div class="evmeta">
@@ -220,7 +230,9 @@
 															{href}
 															target="_blank"
 															rel="noopener"
-															title={`Open ${where} in a new tab`}
+															title={isDocx
+																? `Show the extracted text at ${where} (Word files can't be opened in the browser)`
+																: `Open ${where} in a new tab`}
 														>
 															<Icon name="file" size={12} />
 															<span>{where}</span>
@@ -255,17 +267,36 @@
 			{@const files = filesOf(doc)}
 			{#if files.length > 1}
 				<MenuButton
-					label="Open PDF"
+					label="Open file"
 					icon="external-link"
 					variant="minimal"
-					items={files.map((f) => ({
-						label: f.filename,
-						description: f.archivePath ?? undefined,
-						meta: `${f.pageCount} p.`,
-						href: api.documentFilePageUrl(doc.id, f.id),
-						target: '_blank'
-					}))}
+					items={files.map((f) =>
+						f.kind === 'docx'
+							? {
+									label: f.filename,
+									description: 'Word file: opens the extracted text',
+									meta: `${f.pageBasis === 'estimated' ? '~' : ''}${f.pageCount} p.`,
+									href: textViewerHref(doc, f.id),
+									target: '_blank'
+								}
+							: {
+									label: f.filename,
+									description: f.archivePath ?? undefined,
+									meta: `${f.pageCount} p.`,
+									href: api.documentFilePageUrl(doc.id, f.id),
+									target: '_blank'
+								}
+					)}
 				/>
+			{:else if files[0]?.kind === 'docx'}
+				<Button
+					variant="minimal"
+					icon="download"
+					href={api.documentFilePageUrl(doc.id, files[0].id)}
+					download={files[0].filename}
+				>
+					Download
+				</Button>
 			{:else}
 				<Button
 					variant="minimal"

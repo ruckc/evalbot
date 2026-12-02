@@ -1,24 +1,43 @@
 import { readFile } from 'node:fs/promises';
+import type { DocumentFile } from '#lib/types';
 import { HttpError } from './http';
 
-/** Serve a stored PDF inline with a safe content-disposition filename. */
-export async function pdfResponse(path: string, filename: string): Promise<Response> {
+export const DOCX_CONTENT_TYPE =
+	'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+
+/**
+ * Serve a stored submission file with a safe content-disposition filename: PDFs inline, .docx as an
+ * attachment (browsers can't display it).
+ */
+export async function fileResponse(
+	path: string,
+	filename: string,
+	kind: DocumentFile['kind'] = 'pdf'
+): Promise<Response> {
 	let bytes: Buffer;
 	try {
 		bytes = await readFile(path);
 	} catch {
 		throw new HttpError(404, 'File missing on disk');
 	}
+	const docx = kind === 'docx';
 	// ASCII fallback (no quotes/backslashes/control chars/non-ASCII) + RFC 5987 UTF-8 form.
-	// eslint-disable-next-line no-control-regex
-	const ascii = filename.replace(/["\\\u0000-\u001f\u007f-￿]/g, '_') || 'document.pdf';
+	const ascii =
+		// eslint-disable-next-line no-control-regex
+		filename.replace(/["\\\u0000-\u001f\u007f-￿]/g, '_') ||
+		(docx ? 'document.docx' : 'document.pdf');
 	return new Response(new Uint8Array(bytes), {
 		headers: {
-			'content-type': 'application/pdf',
+			'content-type': docx ? DOCX_CONTENT_TYPE : 'application/pdf',
 			'content-length': String(bytes.byteLength),
-			'content-disposition': `inline; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+			'content-disposition': `${docx ? 'attachment' : 'inline'}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
 			'cache-control': 'private, max-age=3600',
 			'x-content-type-options': 'nosniff'
 		}
 	});
+}
+
+/** Serve a stored PDF inline (compatibility wrapper). */
+export function pdfResponse(path: string, filename: string): Promise<Response> {
+	return fileResponse(path, filename, 'pdf');
 }

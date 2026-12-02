@@ -1,6 +1,7 @@
 import { strToU8, zipSync, type Zippable } from 'fflate';
 import { afterEach, describe, expect, it } from 'vitest';
 import { makePdf } from './testing/pdfFixture';
+import { makeDocx, makeEncryptedDocx, p } from './testing/docxFixture';
 import {
 	centralDirectoryFlags,
 	isPdfBytes,
@@ -33,12 +34,17 @@ function markEncrypted(zip: Uint8Array, name: string): Uint8Array {
 }
 
 describe('readZip', () => {
-	it('keeps PDFs in natural path order and explains every skipped entry', () => {
+	it('keeps PDFs and .docx files in natural path order and explains every skipped entry', () => {
 		const zip = zipSync({
 			'Volume 10.pdf': makePdf(['ten']),
 			'Volume 2.pdf': makePdf(['two']),
 			'vol/Appendix 1.PDF': makePdf(['appendix']),
 			'notes.docx': strToU8('word'),
+			'Volume 3.docx': makeDocx(p('three')),
+			'locked.docx': makeEncryptedDocx(),
+			'macro.docm': makeDocx(p('m')),
+			'old.doc': strToU8('x'),
+			'sheet.xlsx': strToU8('x'),
 			'__MACOSX/._Volume 2.pdf': strToU8('meta'),
 			'.DS_Store': strToU8('x'),
 			'Thumbs.db': strToU8('x'),
@@ -49,13 +55,18 @@ describe('readZip', () => {
 			'empty-dir/': new Uint8Array(0)
 		});
 		const r = readZip(zip, limits());
-		expect(r.pdfs.map((p) => p.path)).toEqual([
-			'vol/Appendix 1.PDF',
-			'Volume 2.pdf',
-			'Volume 10.pdf'
+		expect(r.pdfs.map((p) => [p.path, p.kind])).toEqual([
+			['vol/Appendix 1.PDF', 'pdf'],
+			['Volume 2.pdf', 'pdf'],
+			['Volume 3.docx', 'docx'],
+			['Volume 10.pdf', 'pdf']
 		]);
 		const reasons = Object.fromEntries(r.skipped.map((s) => [s.path, s.reason]));
-		expect(reasons['notes.docx']).toBe(".docx files aren't supported yet; export to PDF");
+		expect(reasons['notes.docx']).toBe('not a valid .docx (not a Word document package)');
+		expect(reasons['locked.docx']).toMatch(/password-protected \.docx/);
+		expect(reasons['macro.docm']).toBe("macro-enabled documents aren't accepted; save as .docx");
+		expect(reasons['old.doc']).toBe('legacy .doc — save as .docx or PDF');
+		expect(reasons['sheet.xlsx']).toBe(".xlsx files aren't supported; export to PDF");
 		expect(reasons['__MACOSX/._Volume 2.pdf']).toMatch(/__MACOSX/);
 		expect(reasons['.DS_Store']).toMatch(/hidden or system/);
 		expect(reasons['Thumbs.db']).toMatch(/hidden or system/);
@@ -64,7 +75,7 @@ describe('readZip', () => {
 		expect(reasons['README']).toMatch(/no file extension/);
 		expect(reasons['fake.pdf']).toMatch(/%PDF-/);
 		expect(reasons['empty-dir/']).toBeUndefined(); // directories are ignored, not listed
-		expect(r.skipped).toHaveLength(8);
+		expect(r.skipped).toHaveLength(12);
 	});
 
 	it('skips encrypted entries without inflating them', () => {
@@ -93,7 +104,7 @@ describe('readZip', () => {
 		for (let i = 0; i < 5; i++) files[`f${i}.pdf`] = makePdf([`p${i}`]);
 		const zip = zipSync(files);
 		expect(() => readZip(zip, limits({ maxEntries: 4 }))).toThrow(/5 entries; the limit is 4/);
-		expect(() => readZip(zip, limits({ maxPdfs: 3 }))).toThrow(/more than 3 PDFs/);
+		expect(() => readZip(zip, limits({ maxPdfs: 3 }))).toThrow(/more than 3 PDF\/\.docx files/);
 		expect(() => readZip(zip, limits({ maxTotalBytes: 1000 }))).toThrow(ZipError);
 		expect(readZip(zip, limits()).pdfs).toHaveLength(5);
 	});
@@ -101,7 +112,7 @@ describe('readZip', () => {
 	it('honours env overrides', () => {
 		process.env.EVALBOT_MAX_ZIP_PDFS = '1';
 		const zip = zipSync({ 'a.pdf': makePdf(['a']), 'b.pdf': makePdf(['b']) });
-		expect(() => readZip(zip)).toThrow(/more than 1 PDFs/);
+		expect(() => readZip(zip)).toThrow(/more than 1 PDF\/\.docx files/);
 	});
 	afterEach(() => {
 		delete process.env.EVALBOT_MAX_ZIP_PDFS;

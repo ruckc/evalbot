@@ -94,9 +94,7 @@ describe('ingestUpload (.zip)', () => {
 			'__MACOSX/response/._1 - Technical.pdf',
 			'response/notes.docx'
 		]);
-		expect(doc.skipped.find((x) => x.path.endsWith('.docx'))?.reason).toMatch(
-			/\.docx files aren't supported yet; export to PDF/
-		);
+		expect(doc.skipped.find((x) => x.path.endsWith('.docx'))?.reason).toMatch(/not a valid \.docx/);
 		const pages = repo.getDocumentPages(doc.id);
 		expect(pages.map((p) => `${p.fileName}#${p.page}`)).toEqual([
 			'1 - Technical.pdf#1',
@@ -152,13 +150,17 @@ describe('ingestUpload (.zip)', () => {
 			expect.unreachable();
 		} catch (e) {
 			expect(e).toBeInstanceOf(UploadRejected);
-			expect((e as UploadRejected).message).toBe('nothing.zip contains no PDF files');
+			expect((e as UploadRejected).message).toBe(
+				'nothing.zip contains no PDF or Word (.docx) files'
+			);
 			expect((e as UploadRejected).skipped).toHaveLength(2);
 		}
 	});
 
 	it('rejects files that are neither PDF nor zip', () => {
-		expect(() => prepareUpload('a.txt', strToU8('hello'))).toThrow(/not a PDF or \.zip/);
+		expect(() => prepareUpload('a.txt', strToU8('hello'))).toThrow(
+			/not a PDF, Word \(\.docx\) or \.zip/
+		);
 	});
 
 	it('stores an error submission for a corrupt or over-limit zip', async () => {
