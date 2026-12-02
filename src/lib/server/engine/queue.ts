@@ -1,4 +1,6 @@
-// In-process grading queue: global + per-provider concurrency, dedupe, cancel, live status.
+// Grading scheduler: global + per-provider concurrency, dedupe, cancel, pause, live status. Persistence
+// (queue_items) is done by the deps (`onStarted` / `onSettled` / `onDropped`, see grading.ts); the queue
+// itself only keeps the in-memory mirror and decides what starts when.
 import { ProviderSlots } from './slots';
 
 export interface Cell {
@@ -8,7 +10,19 @@ export interface Cell {
 	judgeId: string;
 }
 
-export type CellOutcome = 'done' | 'failed' | 'cancelled';
+/** 'interrupted': aborted because the server is shutting down (the item stays queued for recovery). */
+export type CellOutcome = 'done' | 'failed' | 'cancelled' | 'interrupted';
+
+/** Abort reason used when the server shuts down: work is left queued, not recorded as cancelled/failed. */
+export class QueueShutdown extends Error {
+	constructor() {
+		super('Server shutting down');
+		this.name = 'QueueShutdown';
+	}
+}
+
+export const isShutdownAbort = (signal: AbortSignal) =>
+	signal.aborted && signal.reason instanceof QueueShutdown;
 
 export interface QueueStatus {
 	queued: number;
@@ -40,10 +54,21 @@ export interface QueueDeps {
 	onDropped?(cell: Cell): void;
 	/** Called whenever cells are added, started, finished or cancelled (any rubric). */
 	onChange?(): void;
+	/** While true, nothing new starts (running cells finish normally). */
+	isPaused?(): boolean;
+	/** A cell is about to run (before `run`). */
+	onStarted?(cell: Cell): void;
+	/**
+	 * A run settled (after `run` resolved/rejected, before the next pump). `requeued`: the same cell is
+	 * pending again (it was queued while running) and will run once more.
+	 */
+	onSettled?(cell: Cell, outcome: CellOutcome, requeued: boolean): void;
 }
 
 /** What keeps a pending cell from starting right now (null: it starts on the next pump). */
 export type QueueBlocker =
+	/** The queue is paused. */
+	| { kind: 'paused' }
 	| { kind: 'global'; used: number; limit: number }
 	/** The same cell is still running (it was re-queued meanwhile). */
 	| { kind: 'same-cell' }
@@ -85,6 +110,8 @@ export class GradingQueue {
 	private stats = new Map<string, { done: number; failed: number }>();
 	private waiters: (() => void)[] = [];
 	private pumpScheduled = false;
+	/** Set by shutdown(): nothing starts any more. */
+	private stopped = false;
 
 	private slots: ProviderSlots;
 
@@ -118,6 +145,51 @@ export class GradingQueue {
 			this.schedulePump();
 		}
 		return accepted;
+	}
+
+	/**
+	 * Load persisted pending cells (startup recovery), in order, behind anything already pending. No
+	 * callbacks besides status/change events; work starts on the next microtask unless paused.
+	 */
+	restore(items: { cell: Cell; enqueuedAt: string }[]): number {
+		let n = 0;
+		const touched = new Set<string>();
+		for (const { cell: c, enqueuedAt } of items) {
+			const key = cellKey(c);
+			if (this.pendingKeys.has(key)) continue;
+			this.pendingKeys.add(key);
+			this.enqueuedAt.set(key, enqueuedAt);
+			this.pending.push(c);
+			touched.add(c.rubricId);
+			n++;
+		}
+		for (const r of touched) this.emit(r);
+		if (n) {
+			this.changed();
+			this.schedulePump();
+		}
+		return n;
+	}
+
+	/** Re-check what can start (e.g. after resume). */
+	kick(): void {
+		this.changed();
+		this.schedulePump();
+	}
+
+	/**
+	 * Server shutdown: start nothing more and abort running cells with a QueueShutdown reason (their run
+	 * resolves 'interrupted' and their items stay persisted). Returns how many were aborted.
+	 */
+	shutdown(): number {
+		this.stopped = true;
+		let n = 0;
+		for (const r of this.running.values()) {
+			if (r.controller.signal.aborted) continue;
+			r.controller.abort(new QueueShutdown());
+			n++;
+		}
+		return n;
 	}
 
 	/** Drop pending cells of a rubric and abort its running ones. */
@@ -171,6 +243,7 @@ export class GradingQueue {
 		const used = new Map<string, number>();
 		const limits = new Map<string, number>();
 		const out: PendingCell[] = [];
+		const paused = this.isPaused();
 		for (const c of this.pending) {
 			const key = cellKey(c);
 			const pid = this.deps.providerOf(c.judgeId) ?? `judge:${c.judgeId}`;
@@ -179,7 +252,9 @@ export class GradingQueue {
 			const limit = limits.get(pid)!;
 			const waiting = this.slots.waiting(pid);
 			let blocker: QueueBlocker | null = null;
-			if (globalUsed >= globalMax) blocker = { kind: 'global', used: globalUsed, limit: globalMax };
+			if (paused) blocker = { kind: 'paused' };
+			else if (globalUsed >= globalMax)
+				blocker = { kind: 'global', used: globalUsed, limit: globalMax };
 			else if (this.running.has(key)) blocker = { kind: 'same-cell' };
 			else if (used.get(pid)! >= limit || waiting > 0)
 				blocker = { kind: 'provider', providerId: pid, used: used.get(pid)!, limit, waiting };
@@ -238,6 +313,25 @@ export class GradingQueue {
 		return new Promise((r) => this.waiters.push(r));
 	}
 
+	/** Resolves when nothing is running (pending cells may remain, e.g. while paused). */
+	async settled(): Promise<void> {
+		while (this.running.size) {
+			await new Promise<void>((r) => this.settleWaiters.push(r));
+		}
+	}
+
+	private settleWaiters: (() => void)[] = [];
+
+	private isPaused(): boolean {
+		if (this.stopped) return true;
+		try {
+			return Boolean(this.deps.isPaused?.());
+		} catch (err) {
+			console.error('[queue] isPaused failed', err);
+			return false;
+		}
+	}
+
 	private isActive(rubricId: string): boolean {
 		return (
 			this.pending.some((c) => c.rubricId === rubricId) ||
@@ -279,6 +373,10 @@ export class GradingQueue {
 	}
 
 	private pump() {
+		if (this.isPaused()) {
+			this.checkIdle();
+			return;
+		}
 		const globalMax = this.globalMax();
 		const providerOf = new Map<string, string>();
 		const providerMax = new Map<string, number>();
@@ -316,6 +414,11 @@ export class GradingQueue {
 			requestId: null
 		};
 		this.running.set(key, entry);
+		try {
+			this.deps.onStarted?.(cell);
+		} catch (err) {
+			console.error('[queue] onStarted failed', err);
+		}
 		this.emit(cell.rubricId);
 		this.changed();
 		const onRequest = (id: string) => {
@@ -331,11 +434,21 @@ export class GradingQueue {
 		void p
 			.catch((err): CellOutcome => {
 				if (!controller.signal.aborted) console.error('[queue] cell failed', err);
+				if (isShutdownAbort(controller.signal)) return 'interrupted';
 				return controller.signal.aborted ? 'cancelled' : 'failed';
 			})
 			.then((outcome) => {
 				this.running.delete(key);
-				if (!this.pendingKeys.has(key)) this.enqueuedAt.delete(key);
+				const requeued = this.pendingKeys.has(key);
+				if (!requeued) this.enqueuedAt.delete(key);
+				try {
+					this.deps.onSettled?.(cell, outcome, requeued);
+				} catch (err) {
+					console.error('[queue] onSettled failed', err);
+				}
+				const sw = this.settleWaiters;
+				this.settleWaiters = [];
+				for (const r of sw) r();
 				this.slots.release(providerId); // notifies onRelease → schedulePump
 				const s = this.stats.get(cell.rubricId) ?? { done: 0, failed: 0 };
 				if (outcome === 'done') s.done++;

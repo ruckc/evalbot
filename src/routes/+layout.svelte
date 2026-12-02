@@ -1,6 +1,6 @@
 <script lang="ts">
 	import '@ruckc/truss-ui/styles.css';
-	import { DialogHost, Navbar, NavLink, NavList, Toaster } from '@ruckc/truss-ui';
+	import { DialogHost, Icon, Navbar, NavLink, NavList, Toaster } from '@ruckc/truss-ui';
 	import { onDestroy, onMount } from 'svelte';
 	import { queue } from '#lib/client/queue.svelte';
 	import { page } from '$app/state';
@@ -31,6 +31,7 @@
 	});
 	onDestroy(() => release?.());
 	const pendingCount = $derived(queue.available ? queue.total : 0);
+	const paused = $derived(queue.available && queue.paused);
 </script>
 
 <svelte:head>
@@ -47,9 +48,19 @@
 					<li>
 						<NavLink href={it.href} current={it.current}>
 							{it.label}
-							{#if it.label === 'Activity' && pendingCount > 0}
-								<span class="count" title={`${pendingCount} pending`}>
-									{pendingCount}<span class="sr-only"> pending</span>
+							{#if it.label === 'Activity' && (pendingCount > 0 || paused)}
+								<span
+									class="count"
+									class:paused
+									title={paused
+										? `Work queue paused${pendingCount ? ` — ${pendingCount} pending` : ''}`
+										: `${pendingCount} pending`}
+								>
+									{#if paused}<Icon name="pause" size={10} /><span class="sr-only">
+											Work queue paused{pendingCount ? ',' : ''}
+										</span>{/if}{#if pendingCount > 0}{pendingCount}<span class="sr-only">
+											pending
+										</span>{/if}
 								</span>
 							{/if}
 						</NavLink>
@@ -92,6 +103,14 @@
 		line-height: 1.25rem;
 		text-align: center;
 		font-variant-numeric: tabular-nums;
+	}
+	.count.paused {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		gap: 2px;
+		background: var(--tr-warning);
+		color: var(--tr-on-warning, #000);
 	}
 	.sr-only {
 		position: absolute;

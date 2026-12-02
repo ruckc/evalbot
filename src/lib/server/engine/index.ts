@@ -8,6 +8,15 @@ export {
 	type QueueCancelFilter
 } from './pending';
 export { enqueueGrading, cancelGrading, queueStatus, type EnqueueOptions } from './grading';
+export {
+	pauseQueue,
+	resumeQueue,
+	isQueuePaused,
+	initQueue,
+	recoverQueue,
+	shutdownQueue,
+	type RecoveryResult
+} from './queueControl';
 export { runChatTurn, startChatTurn, isChatBusy, type ChatTurnOptions } from './chat';
 export { applyProposal, rejectProposal } from './proposals';
 export { assistantClient, resolveAssistant, ASSISTANT_NOT_CONFIGURED } from './common';

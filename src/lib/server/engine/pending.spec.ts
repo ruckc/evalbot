@@ -142,7 +142,7 @@ describe('pending work', () => {
 		expect(running.key).toBe(
 			gradeItemKey({ documentId: docs[0].id, criterionId: crits[0].id, judgeId: j1.id })
 		);
-		expect(queueItemCounts()).toEqual({ queued: 7, running: 1 });
+		expect(queueItemCounts()).toEqual({ queued: 7, running: 1, paused: false });
 	});
 
 	it('reports the global limit when it is the blocker', async () => {
@@ -264,7 +264,9 @@ describe('pending work', () => {
 			cancelQueueItems({ documentId: docs[1].id });
 			await sleep(QUEUE_EVENT_DELAY_MS + 50);
 			const changed = events.filter((e) => e.type === 'queue-changed');
-			expect(changed).toEqual([{ type: 'queue-changed', counts: { queued: 3, running: 1 } }]);
+			expect(changed).toEqual([
+				{ type: 'queue-changed', counts: { queued: 3, running: 1, paused: false } }
+			]);
 		} finally {
 			off();
 		}

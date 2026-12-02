@@ -1,6 +1,7 @@
-// Wires the generic queue to the repo, grader and live events.
+// Wires the generic queue to the repo, grader, live events and the persisted queue (queue_items).
 import type { Grade } from '#lib/types';
 import * as repo from '#lib/server/repo';
+import { tx } from '#lib/server/db';
 import { publish } from '#lib/server/events';
 import { isGradeStale, leafCriteria } from '#lib/server/scoring';
 import { clientFor } from '#lib/server/llm';
@@ -8,11 +9,18 @@ import { judgeContext, withRequestLog } from '#lib/server/requestLog';
 import { errorMessage } from './common';
 import { gradeCell, newGrade } from './grade';
 import { providerSlots } from './slots';
-import { GradingQueue, cellKey, type Cell, type CellOutcome, type QueueStatus } from './queue';
+import {
+	GradingQueue,
+	isShutdownAbort,
+	type Cell,
+	type CellOutcome,
+	type QueueStatus
+} from './queue';
 import { notifyQueueChanged, registerQueueSource } from './queueEvents';
+import * as store from './queueStore';
 
-/** Grade rows as they were before being re-queued; restored if the cell is cancelled. */
-const previous = new Map<string, Grade | undefined>();
+export const gradeItemKey = (c: Pick<Cell, 'documentId' | 'criterionId' | 'judgeId'>) =>
+	`grade:${c.documentId}:${c.criterionId}:${c.judgeId}`;
 
 function save(g: Grade): Grade {
 	repo.upsertGrade(g);
@@ -20,10 +28,9 @@ function save(g: Grade): Grade {
 	return g;
 }
 
+/** A cancelled cell gets its previous done grade back (from its item's snapshot), else 'error' "Cancelled". */
 function restoreOrCancel(cell: Cell): void {
-	const key = cellKey(cell);
-	const prev = previous.get(key);
-	previous.delete(key);
+	const prev = store.getQueueItem(gradeItemKey(cell))?.prevGrade;
 	const cur = repo.getGrade(cell.documentId, cell.criterionId, cell.judgeId);
 	if (!cur) return; // criterion/document deleted meanwhile
 	if (prev && prev.status === 'done') {
@@ -33,18 +40,22 @@ function restoreOrCancel(cell: Cell): void {
 	}
 }
 
+/**
+ * Grade one cell and record the result on its grade row. The queue item itself is handled by the
+ * queue callbacks (onSettled). Aborted by a server shutdown → 'interrupted': nothing is recorded, the
+ * item stays persisted and startup recovery runs it again.
+ */
 export async function runCellPersisted(
 	cell: Cell,
 	signal: AbortSignal,
 	onRequest?: (requestId: string) => void
 ): Promise<CellOutcome> {
-	const key = cellKey(cell);
+	if (isShutdownAbort(signal)) return 'interrupted';
 	const rubric = repo.getRubric(cell.rubricId);
 	const criterion = repo.getCriterion(cell.criterionId);
 	const document = repo.getDocument(cell.documentId);
 	const judge = repo.getJudge(cell.judgeId);
 	if (!rubric || !criterion || !document || !judge) {
-		previous.delete(key);
 		const cur = repo.getGrade(cell.documentId, cell.criterionId, cell.judgeId);
 		if (cur)
 			save({
@@ -82,7 +93,6 @@ export async function runCellPersisted(
 			{ onStart: onRequest }
 		);
 		const out = await gradeCell({ rubric, criterion, document, pages, judge, signal, client });
-		previous.delete(key);
 		save({
 			// The hash of the content as read at the start: a file change meanwhile leaves this stale.
 			...newGrade(cell, criterion, rubric, 'done', judge.configHash, document.contentHash),
@@ -95,11 +105,11 @@ export async function runCellPersisted(
 		});
 		return 'done';
 	} catch (err) {
+		if (isShutdownAbort(signal)) return 'interrupted';
 		if (signal.aborted) {
 			restoreOrCancel(cell);
 			return 'cancelled';
 		}
-		previous.delete(key);
 		save({
 			...newGrade(cell, criterion, rubric, 'error', judge.configHash, document.contentHash),
 			error: errorMessage(err),
@@ -109,26 +119,72 @@ export async function runCellPersisted(
 	}
 }
 
-const KEY = Symbol.for('evalbot.gradingQueue');
+/** Queue callback: a run settled → drop its item, or (queued again meanwhile) put it back to 'queued'. */
+function onSettled(cell: Cell, outcome: CellOutcome, requeued: boolean): void {
+	if (outcome === 'interrupted') return; // shutdown: the item stays for startup recovery
+	const key = gradeItemKey(cell);
+	if (!requeued) {
+		store.deleteQueueItem(key);
+		return;
+	}
+	const cur = repo.getGrade(cell.documentId, cell.criterionId, cell.judgeId);
+	tx(() => {
+		// The run that just finished is now the grade to restore if the next run is cancelled.
+		store.markQueueItemQueued(key, cur?.status === 'done' ? cur : undefined);
+		if (cur) repo.upsertGrade({ ...cur, status: 'queued', error: null });
+	});
+	if (cur)
+		publish(cur.rubricId, { type: 'grade', grade: { ...cur, status: 'queued', error: null } });
+}
+
+const KEY = Symbol.for('evalbot.gradingQueue.v2');
 type G = typeof globalThis & { [KEY]?: GradingQueue };
 
 export function gradingQueue(): GradingQueue {
 	const g = globalThis as G;
 	if (!g[KEY]) {
-		const q = new GradingQueue({
+		const q: GradingQueue = new GradingQueue({
 			run: runCellPersisted,
 			globalConcurrency: () => repo.getSettings().globalConcurrency,
 			providerOf: (id) => repo.getJudge(id)?.providerId,
 			providerConcurrency: (id) => repo.getProvider(id)?.maxConcurrency ?? 1,
 			slots: providerSlots(),
 			onStatus: (rubricId, s) => publish(rubricId, { type: 'queue', ...s }),
-			onDropped: restoreOrCancel,
-			onChange: notifyQueueChanged
+			onDropped: (cell) => {
+				const key = gradeItemKey(cell);
+				// Queued again while running: the running item keeps its row (it is aborted too).
+				if (q.isRunning(cell)) return store.markQueueItemRequeued(key, false);
+				restoreOrCancel(cell);
+				store.deleteQueueItem(key);
+			},
+			onChange: notifyQueueChanged,
+			isPaused: store.isQueuePaused,
+			onStarted: (cell) => store.markQueueItemRunning(gradeItemKey(cell)),
+			onSettled
 		});
 		g[KEY] = q;
 		registerQueueSource('grade', () => q.counts());
 	}
 	return g[KEY];
+}
+
+/** Startup: load persisted grading items (seq order) into the scheduler. Returns how many. */
+export function restoreGrading(): number {
+	const items = store.listStoredQueueItems('grade').map((it) => ({
+		cell: {
+			rubricId: it.rubricId,
+			documentId: it.documentId!,
+			criterionId: it.criterionId,
+			judgeId: it.judgeId!
+		},
+		enqueuedAt: it.enqueuedAt
+	}));
+	return gradingQueue().restore(items);
+}
+
+/** Test helper: forget the in-memory scheduler (a "restart" re-creates it from the database). */
+export function resetGradingQueueForTests(): void {
+	delete (globalThis as G)[KEY];
 }
 
 export interface EnqueueOptions {
@@ -176,14 +232,34 @@ export function enqueueGrading(rubricId: string, opts: EnqueueOptions = {}): { q
 			}
 		}
 	}
-	const accepted = q.enqueue(cells); // work starts on a microtask, after the rows below are written
+	// Persist first (items + grade rows in one transaction), then hand the cells to the scheduler.
 	const critById = new Map(criteria.map((c) => [c.id, c]));
-	for (const cell of accepted) {
-		const prev = repo.getGrade(cell.documentId, cell.criterionId, cell.judgeId);
-		previous.set(cellKey(cell), prev);
-		const base = prev ?? newGrade(cell, critById.get(cell.criterionId)!, rubric, 'queued');
-		save({ ...base, status: 'queued', error: null, updatedAt: new Date().toISOString() });
-	}
+	const t = new Date().toISOString();
+	const queuedGrades = tx(() =>
+		cells.map((cell) => {
+			const key = gradeItemKey(cell);
+			const cur = repo.getGrade(cell.documentId, cell.criterionId, cell.judgeId);
+			if (q.isRunning(cell) && store.getQueueItem(key)) {
+				store.markQueueItemRequeued(key, true);
+			} else {
+				store.insertQueueItem({
+					key,
+					kind: 'grade',
+					rubricId,
+					documentId: cell.documentId,
+					criterionId: cell.criterionId,
+					judgeId: cell.judgeId,
+					enqueuedAt: t,
+					prevGrade: cur?.status === 'done' ? cur : null,
+					options: opts.onlyStale ? { onlyStale: true } : {}
+				});
+			}
+			const base = cur ?? newGrade(cell, critById.get(cell.criterionId)!, rubric, 'queued');
+			return repo.upsertGrade({ ...base, status: 'queued', error: null, updatedAt: t });
+		})
+	);
+	for (const g of queuedGrades) publish(g.rubricId, { type: 'grade', grade: g });
+	const accepted = q.enqueue(cells); // work starts on a microtask (unless paused)
 	return { queued: accepted.length };
 }
 

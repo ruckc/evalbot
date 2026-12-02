@@ -277,3 +277,57 @@ describe('GradingQueue', () => {
 		});
 	});
 });
+
+describe('GradingQueue pause / persistence hooks / shutdown', () => {
+	it('starts nothing while paused, reports the paused blocker and resumes on kick()', async () => {
+		let paused = true;
+		const events: string[] = [];
+		const q = new GradingQueue({
+			globalConcurrency: () => 2,
+			providerOf: () => 'p',
+			providerConcurrency: () => 2,
+			isPaused: () => paused,
+			onStarted: (c) => events.push(`start ${c.documentId}`),
+			onSettled: (c, outcome, requeued) =>
+				events.push(`settle ${c.documentId} ${outcome} ${requeued}`),
+			run: () => Promise.resolve('done')
+		});
+		q.restore([
+			{ cell: cell('j', 0), enqueuedAt: 't0' },
+			{ cell: cell('j', 1), enqueuedAt: 't1' }
+		]);
+		await new Promise((r) => setTimeout(r, 5));
+		expect(events).toEqual([]);
+		expect(q.pendingCells().map((p) => [p.enqueuedAt, p.blocker])).toEqual([
+			['t0', { kind: 'paused' }],
+			['t1', { kind: 'paused' }]
+		]);
+		paused = false;
+		q.kick();
+		await q.idle();
+		expect(events).toEqual([
+			'start d0',
+			'start d1',
+			'settle d0 done false',
+			'settle d1 done false'
+		]);
+	});
+
+	it('shutdown() aborts running cells as interrupted and starts nothing more', async () => {
+		const outcomes: CellOutcome[] = [];
+		const q = new GradingQueue({
+			globalConcurrency: () => 1,
+			providerOf: () => 'p',
+			providerConcurrency: () => 1,
+			onSettled: (_c, o) => outcomes.push(o),
+			run: (_c, signal) =>
+				new Promise((_r, reject) => signal.addEventListener('abort', () => reject(new Error('x'))))
+		});
+		q.enqueue([cell('j', 0), cell('j', 1)]);
+		await new Promise((r) => setTimeout(r, 0));
+		expect(q.shutdown()).toBe(1);
+		await q.settled();
+		expect(outcomes).toEqual(['interrupted']);
+		expect(q.counts()).toEqual({ queued: 1, running: 0 });
+	});
+});

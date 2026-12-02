@@ -2,12 +2,15 @@
 // counter; any change schedules one event carrying the summed counts at send time.
 import type { QueueCounts } from '#lib/types';
 import { publishGlobal } from '#lib/server/events';
+import { isQueuePaused } from './queueStore';
+
+type SourceCounts = Pick<QueueCounts, 'queued' | 'running'>;
 
 /** At most one `queue-changed` event per window (the first change opens it; counts are read at its end). */
 export const QUEUE_EVENT_DELAY_MS = 250;
 
 interface State {
-	sources: Map<string, () => QueueCounts>;
+	sources: Map<string, () => SourceCounts>;
 	timer: ReturnType<typeof setTimeout> | null;
 }
 
@@ -19,13 +22,19 @@ function state(): State {
 }
 
 /** Register (or replace, e.g. after HMR) a named source of pending/running counts. */
-export function registerQueueSource(name: string, counts: () => QueueCounts): void {
+export function registerQueueSource(name: string, counts: () => SourceCounts): void {
 	state().sources.set(name, counts);
 }
 
-/** Pending + running work across every source. */
+/** Pending + running work across every source, and whether the queue is paused. */
 export function queueCounts(): QueueCounts {
-	const out: QueueCounts = { queued: 0, running: 0 };
+	let paused = false;
+	try {
+		paused = isQueuePaused();
+	} catch (err) {
+		console.error('[queue] pause state unavailable', err);
+	}
+	const out: QueueCounts = { queued: 0, running: 0, paused };
 	for (const fn of state().sources.values()) {
 		try {
 			const c = fn();

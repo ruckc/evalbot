@@ -514,8 +514,65 @@ export const MIGRATIONS: Migration[] = [
 	// openai-compatible providers. Every existing provider keeps today's behaviour ('auto').
 	`ALTER TABLE providers ADD COLUMN structured_output TEXT NOT NULL DEFAULT 'auto';`,
 	// v10: .docx files + retained sources + document content hash
-	migrateV10
+	migrateV10,
+	// v11: durable work queue (queue_items) + pause flag (queue_state)
+	migrateV11
 ];
+
+/**
+ * v11 (durable queue):
+ * - `queue_items`: one row per queued or running work item — a grading cell (kind 'grade':
+ *   document × criterion × judge) or a criterion compile (kind 'compile'). `key` is the QueueItem key
+ *   ("grade:<doc>:<criterion>:<judge>" / "compile:<criterion>"); `seq` is the global FIFO order (taken
+ *   from `queue_state.next_seq`, so it only increases); `prev_grade` is the JSON snapshot of the cell's
+ *   previous done grade (restored when the item is cancelled); `options` is JSON (e.g. `{batch,
+ *   concurrency}` for compiles, `{requeued}` for a cell queued again while it runs). Rows disappear with
+ *   their rubric, document, criterion or judge (ON DELETE CASCADE).
+ * - `queue_state`: a single row (id = 1) with `paused` (0/1) and `next_seq`.
+ * - Grades left 'queued'/'running' by the in-memory queue (none of them has an item): a row that still
+ *   carries a previous completed result (a score or measure results) goes back to 'done' (error NULL);
+ *   every other one becomes 'error' "Interrupted (server restarted)".
+ */
+function migrateV11(d: DatabaseSync): void {
+	d.exec(`
+	CREATE TABLE queue_items (
+		key TEXT PRIMARY KEY,
+		kind TEXT NOT NULL CHECK (kind IN ('grade', 'compile')),
+		seq INTEGER NOT NULL UNIQUE,
+		status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running')),
+		rubric_id TEXT NOT NULL REFERENCES rubrics(id) ON DELETE CASCADE,
+		document_id TEXT REFERENCES documents(id) ON DELETE CASCADE,
+		criterion_id TEXT NOT NULL REFERENCES criteria(id) ON DELETE CASCADE,
+		judge_id TEXT REFERENCES judges(id) ON DELETE CASCADE,
+		enqueued_at TEXT NOT NULL,
+		started_at TEXT,
+		interruptions INTEGER NOT NULL DEFAULT 0,
+		prev_grade TEXT,
+		options TEXT NOT NULL DEFAULT '{}',
+		CHECK (kind = 'compile' OR (document_id IS NOT NULL AND judge_id IS NOT NULL))
+	);
+	CREATE INDEX queue_items_rubric ON queue_items(rubric_id);
+	CREATE INDEX queue_items_document ON queue_items(document_id);
+	CREATE INDEX queue_items_criterion ON queue_items(criterion_id);
+	CREATE INDEX queue_items_judge ON queue_items(judge_id);
+	CREATE TABLE queue_state (
+		id INTEGER PRIMARY KEY CHECK (id = 1),
+		paused INTEGER NOT NULL DEFAULT 0,
+		next_seq INTEGER NOT NULL DEFAULT 1
+	);
+	INSERT INTO queue_state (id, paused, next_seq) VALUES (1, 0, 1);
+	`);
+	const t = new Date().toISOString();
+	d.prepare(
+		`UPDATE grades SET status = 'done', error = NULL, updated_at = ?
+		 WHERE status IN ('queued', 'running')
+		   AND (score IS NOT NULL OR COALESCE(measure_results, '[]') NOT IN ('', '[]'))`
+	).run(t);
+	d.prepare(
+		`UPDATE grades SET status = 'error', error = 'Interrupted (server restarted)', updated_at = ?
+		 WHERE status IN ('queued', 'running')`
+	).run(t);
+}
 
 /**
  * v10 (.docx support, reprocessing):

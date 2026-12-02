@@ -1301,13 +1301,42 @@ export function deleteGradesForCriterion(criterionId: string): void {
 	run('DELETE FROM grades WHERE criterion_id = ?', criterionId);
 }
 
-/** Housekeeping: grades left 'queued'/'running' by a crashed process are marked as errors. */
-export function failInterruptedGrades(): number {
-	const r = run(
-		"UPDATE grades SET status='error', error='Interrupted (server restarted)', updated_at=? WHERE status IN ('queued','running')",
-		now()
+/** SQL: a queue item exists for this grade's cell. */
+const HAS_QUEUE_ITEM = `EXISTS (SELECT 1 FROM queue_items q WHERE q.kind = 'grade'
+	AND q.document_id = grades.document_id AND q.criterion_id = grades.criterion_id AND q.judge_id = grades.judge_id)`;
+
+/**
+ * Startup housekeeping (the same rule as migration v11) for grades left 'queued'/'running' with NO queue
+ * item: one that still carries a previous completed result (score or measure results) goes back to
+ * 'done'; any other becomes 'error' "Interrupted (server restarted)". Cells with a queue item are left
+ * to queue recovery.
+ */
+export function settleOrphanGrades(): { restored: number; failed: number } {
+	const t = now();
+	return tx(() => {
+		const restored = run(
+			`UPDATE grades SET status = 'done', error = NULL, updated_at = ?
+			 WHERE status IN ('queued', 'running') AND NOT ${HAS_QUEUE_ITEM}
+			   AND (score IS NOT NULL OR COALESCE(measure_results, '[]') NOT IN ('', '[]'))`,
+			t
+		);
+		const failed = run(
+			`UPDATE grades SET status = 'error', error = 'Interrupted (server restarted)', updated_at = ?
+			 WHERE status IN ('queued', 'running') AND NOT ${HAS_QUEUE_ITEM}`,
+			t
+		);
+		return { restored: Number(restored.changes), failed: Number(failed.changes) };
+	});
+}
+
+/** Startup recovery: grades of queued cells that were 'running' go back to 'queued' (data kept). */
+export function requeueRunningGrades(): number {
+	return Number(
+		run(
+			`UPDATE grades SET status = 'queued', error = NULL, updated_at = ? WHERE status = 'running' AND ${HAS_QUEUE_ITEM}`,
+			now()
+		).changes
 	);
-	return Number(r.changes);
 }
 
 // ---------------------------------------------------------------- changes

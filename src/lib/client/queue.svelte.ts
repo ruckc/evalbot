@@ -3,6 +3,7 @@
 // for missed events, polls every 5 s while anything is pending. Reference-counted: `acquire()`
 // starts it, the returned function releases it; it stops when nobody uses it.
 
+import { toasts } from '@ruckc/truss-ui';
 import { api, errorMessage } from './api';
 import { ActivityStream } from './activity.svelte';
 import type { QueueCounts, QueueItem } from '#lib/types';
@@ -12,19 +13,23 @@ const POLL_MS = 5000;
 
 class QueueStore {
 	items = $state<QueueItem[]>([]);
-	counts = $state<QueueCounts>({ queued: 0, running: 0 });
+	counts = $state<QueueCounts>({ queued: 0, running: 0, paused: false });
 	loaded = $state(false);
 	error = $state<string | null>(null);
 	/** False when GET /api/queue isn't available (404): the UI hides itself. */
 	available = $state(true);
 
 	readonly total = $derived(this.counts.queued + this.counts.running);
+	/** No new work starts while paused (running items finish). Persisted server-side. */
+	readonly paused = $derived(!!this.counts.paused);
+	/** A pause/resume request is in flight. */
+	toggling = $state(false);
 
 	#users = 0;
 	#stream = new ActivityStream(
 		(e) => {
 			if (e.type !== 'queue-changed') return;
-			this.counts = e.counts;
+			this.counts = { ...e.counts, paused: e.counts.paused ?? this.counts.paused };
 			this.schedule();
 		},
 		() => this.schedule(0)
@@ -81,14 +86,53 @@ class QueueStore {
 		}
 	}
 
+	/**
+	 * Toast for freshly queued work: `Queued 3 cells`, or while paused a warning
+	 * `Queued 3 cells (paused — will start when resumed)`.
+	 */
+	toastQueued(text: string) {
+		if (this.paused) toasts.warning(`${text} (paused — will start when resumed)`);
+		else toasts.success(text);
+	}
+
 	/** Drop items locally right away (after a cancel), before the refetch lands. */
 	remove(keys: Iterable<string>) {
 		const gone = new Set(keys);
 		this.items = this.items.filter((i) => !gone.has(i.key));
 		this.counts = {
 			queued: this.items.filter((i) => i.status === 'queued').length,
-			running: this.items.filter((i) => i.status === 'running').length
+			running: this.items.filter((i) => i.status === 'running').length,
+			paused: this.counts.paused
 		};
+	}
+
+	/** Pause (no new work starts; running work finishes) or resume the queue. Toasts the outcome. */
+	async setPaused(paused: boolean): Promise<boolean> {
+		if (this.toggling) return false;
+		this.toggling = true;
+		try {
+			const r = paused ? await api.pauseQueue() : await api.resumeQueue();
+			this.counts = r.counts;
+			if (paused)
+				toasts.warning(
+					r.counts.running
+						? `Work queue paused — ${r.counts.running} running will finish, nothing new will start`
+						: 'Work queue paused — nothing new will start'
+				);
+			else
+				toasts.success(
+					r.counts.queued
+						? `Work queue resumed — ${r.counts.queued} waiting will start`
+						: 'Work queue resumed'
+				);
+			return true;
+		} catch (e) {
+			toasts.danger(`Could not ${paused ? 'pause' : 'resume'} the work queue: ${errorMessage(e)}`);
+			return false;
+		} finally {
+			this.toggling = false;
+			this.schedule(0);
+		}
 	}
 
 	#schedulePoll() {

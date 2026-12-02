@@ -15,6 +15,7 @@
 	} from '@ruckc/truss-ui';
 	import { Markdown } from '@ruckc/truss-markdown';
 	import { api, errorMessage } from '#lib/client/api';
+	import { queue } from '#lib/client/queue.svelte';
 	import { gradeStaleReason } from '#lib/client/cells';
 	import { fmtScore } from '#lib/client/criteria';
 	import {
@@ -79,7 +80,8 @@
 				documentIds: [documentId],
 				criterionIds: [criterionId]
 			});
-			toasts.success(`${r.queued} regrade${r.queued === 1 ? '' : 's'} queued`);
+			if (r.queued) queue.toastQueued(`Queued ${r.queued} regrade${r.queued === 1 ? '' : 's'}`);
+			else toasts.success('Nothing to regrade');
 		} catch (e) {
 			toasts.danger(errorMessage(e));
 		} finally {

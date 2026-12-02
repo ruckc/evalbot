@@ -49,6 +49,7 @@
 	} from '#lib/client/documents';
 	import { personaShortName, stanceLabel } from '#lib/client/personas';
 	import { getRubricLive } from '#lib/client/live.svelte';
+	import { queue } from '#lib/client/queue.svelte';
 	import { viewer } from '#lib/client/viewer.svelte';
 	import { downloadUrl } from '#lib/client/download';
 	import type {
@@ -129,11 +130,8 @@
 		busy = kind;
 		try {
 			const r = await api.grade(live.id, kind === 'stale' ? { onlyStale: true } : {});
-			toasts.success(
-				r.queued
-					? `${r.queued} grading task${r.queued === 1 ? '' : 's'} queued`
-					: 'Nothing to grade — everything is up to date'
-			);
+			if (r.queued) queue.toastQueued(`Queued ${plural(r.queued, 'cell')}`);
+			else toasts.success('Nothing to grade — everything is up to date');
 		} catch (e) {
 			toasts.danger(errorMessage(e));
 		} finally {
@@ -193,7 +191,7 @@
 	function gradeDoc(d: EvalDocument, onlyStale: boolean) {
 		return withRow(d, onlyStale ? 'grade' : 'regrade', async () => {
 			const r = await api.grade(live.id, { documentIds: [d.id], onlyStale });
-			if (r.queued) toasts.success(`Queued ${plural(r.queued, 'cell')} for ${d.filename}`);
+			if (r.queued) queue.toastQueued(`Queued ${plural(r.queued, 'cell')} for ${d.filename}`);
 			else toasts.success('Nothing to grade — all cells are up to date');
 		});
 	}
@@ -540,6 +538,23 @@
 					? ` · ${q.failed} failed`
 					: ''}
 			</span>
+		</div>
+	{/if}
+
+	{#if queue.available && queue.paused}
+		<div class="paused" role="status">
+			<Icon name="pause" size={14} />
+			<span class="ptext">Work queue paused — new grading will wait.</span>
+			<Button
+				size="sm"
+				variant="minimal"
+				intent="primary"
+				icon="play"
+				loading={queue.toggling}
+				onclick={() => queue.setPaused(false)}
+			>
+				Resume
+			</Button>
 		</div>
 	{/if}
 
@@ -908,6 +923,22 @@
 		display: flex;
 		justify-content: center;
 		padding: var(--tr-space-8);
+	}
+	.paused {
+		display: flex;
+		align-items: center;
+		gap: var(--tr-space-2);
+		flex-wrap: wrap;
+		padding: 2px var(--tr-space-3);
+		border: 1px solid var(--tr-warning);
+		border-radius: var(--tr-radius-md, 6px);
+		background: var(--tr-warning-container);
+		color: var(--tr-warning-text);
+		font-size: var(--tr-text-sm);
+	}
+	.paused .ptext {
+		flex: 1;
+		min-width: 0;
 	}
 	.queue {
 		display: flex;

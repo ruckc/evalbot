@@ -2,13 +2,13 @@
 import type { QueueCounts, QueueItem } from '#lib/types';
 import * as repo from '#lib/server/repo';
 import { compileJobs, type CompileJob } from './compileJobs';
-import { gradingQueue } from './grading';
+import { gradeItemKey, gradingQueue } from './grading';
 import { providerSlots } from './slots';
 import type { Cell, QueueBlocker } from './queue';
 import { queueCounts } from './queueEvents';
+import { interruptionsByKey, isQueuePaused } from './queueStore';
 
-export const gradeItemKey = (c: Pick<Cell, 'documentId' | 'criterionId' | 'judgeId'>) =>
-	`grade:${c.documentId}:${c.criterionId}:${c.judgeId}`;
+export { gradeItemKey };
 
 export interface QueueCancelFilter {
 	/** Item keys ("grade:<doc>:<criterion>:<judge>" / "compile:<criterion>"). */
@@ -50,6 +50,7 @@ export function describeBlocker(
 ): string {
 	if (!b)
 		return position > 1 ? `queued behind ${plural(position - 1, 'earlier item')}` : 'starting';
+	if (b.kind === 'paused') return 'paused';
 	if (b.kind === 'global') return `waiting for the global limit (${b.used} of ${b.limit} in use)`;
 	if (b.kind === 'same-cell') return 'waiting for the current run of this cell to finish';
 	const label = providerLabel(b.providerId);
@@ -71,6 +72,8 @@ export function listQueueItems(): QueueItem[] {
 		return L.provider(pid)?.label ?? 'an unknown provider';
 	};
 	const assistant = repo.getSettings().assistant;
+	const paused = isQueuePaused();
+	const interruptions = interruptionsByKey();
 	const assistantProvider = assistant.providerId ? L.provider(assistant.providerId) : undefined;
 
 	const gradeItem = (
@@ -82,8 +85,10 @@ export function listQueueItems(): QueueItem[] {
 	): QueueItem => {
 		const judge = L.judge(c.judgeId);
 		const provider = judge ? L.provider(judge.providerId) : undefined;
+		const key = gradeItemKey(c);
 		return {
-			key: gradeItemKey(c),
+			key,
+			interruptions: interruptions.get(key) ?? 0,
 			kind: 'grade',
 			rubricId: c.rubricId,
 			rubricName: L.rubric(c.rubricId),
@@ -104,6 +109,7 @@ export function listQueueItems(): QueueItem[] {
 		extra: Pick<QueueItem, 'position' | 'waitingReason'>
 	): QueueItem => ({
 		key: j.key,
+		interruptions: interruptions.get(j.key) ?? 0,
 		kind: 'compile',
 		status: j.status,
 		rubricId: j.rubricId,
@@ -135,7 +141,9 @@ export function listQueueItems(): QueueItem[] {
 	for (const j of ordered) {
 		const position = queued.length + 1;
 		let reason: string;
-		if (j.picked) {
+		if (paused && !j.picked) {
+			reason = 'paused';
+		} else if (j.picked) {
 			const pid = assistantProvider?.id;
 			reason = pid
 				? `waiting for a slot on ${assistantProvider.label} (${slots.used(pid)} of ${assistantProvider.maxConcurrency} in use)`

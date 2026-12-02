@@ -194,8 +194,10 @@ describe('migration v2 → v3 (judge personas, per-provider concurrency)', () =>
 					updatedAt: t
 				});
 			const d = db();
-			// rewind to the v2 schema (undo v10, v9, v8, v7, v6, v5, then v3)
+			// rewind to the v2 schema (undo v11, v10, v9, v8, v7, v6, v5, then v3)
 			d.exec(`
+			DROP TABLE queue_items;
+			DROP TABLE queue_state;
 			ALTER TABLE documents DROP COLUMN content_hash;
 			ALTER TABLE documents DROP COLUMN source_path;
 			ALTER TABLE grades DROP COLUMN document_hash;
@@ -626,5 +628,65 @@ describe('migration v9 → v10 (.docx files, retained sources, content hash)', (
 			closeDb();
 			rmSync(dir10, { recursive: true, force: true });
 		}
+	});
+});
+
+describe('migration v10 → v11 (durable queue)', () => {
+	it('adds queue_items/queue_state and settles grades left queued/running (legacy rule)', () => {
+		const d = new DatabaseSync(':memory:');
+		d.exec('PRAGMA foreign_keys = ON');
+		migrate(d, 10);
+		const t = '2026-01-01T00:00:00.000Z';
+		d.exec(`
+		INSERT INTO providers (id,label,kind,exposed_models,created_at) VALUES ('p','A','anthropic','["m"]','${t}');
+		INSERT INTO judges (id,label,provider_id,model,enabled,temperature,created_at) VALUES ('j','J','p','m',1,0,'${t}');
+		INSERT INTO rubrics (id,name,created_at,updated_at) VALUES ('r','R','${t}','${t}');
+		INSERT INTO criteria (id,rubric_id,title,updated_at) VALUES ('c1','r','C1','${t}'), ('c2','r','C2','${t}'),
+			('c3','r','C3','${t}'), ('c4','r','C4','${t}'), ('c5','r','C5','${t}');
+		INSERT INTO documents (id,rubric_id,filename,size_bytes,page_count,sha256,status,uploaded_at)
+			VALUES ('d','r','a.pdf',1,1,'s','ready','${t}');
+		INSERT INTO grades (id,rubric_id,document_id,criterion_id,judge_id,criterion_hash,rubric_version,status,measure_results,score,error,created_at,updated_at) VALUES
+			('g1','r','d','c1','j','h',1,'queued','[]',2,NULL,'${t}','${t}'),
+			('g2','r','d','c2','j','h',1,'running','[{"measureId":"m","value":1}]',NULL,NULL,'${t}','${t}'),
+			('g3','r','d','c3','j','h',1,'running','[]',NULL,NULL,'${t}','${t}'),
+			('g4','r','d','c4','j','h',1,'queued','[]',NULL,NULL,'${t}','${t}'),
+			('g5','r','d','c5','j','h',1,'error','[]',NULL,'boom','${t}','${t}');
+		`);
+		migrate(d, 11);
+		expect(
+			Number((d.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)
+		).toBe(11);
+		const rows = d.prepare('SELECT id, status, error FROM grades ORDER BY id').all();
+		expect(rows.map((r) => ({ ...r }))).toEqual([
+			{ id: 'g1', status: 'done', error: null },
+			{ id: 'g2', status: 'done', error: null },
+			{ id: 'g3', status: 'error', error: 'Interrupted (server restarted)' },
+			{ id: 'g4', status: 'error', error: 'Interrupted (server restarted)' },
+			{ id: 'g5', status: 'error', error: 'boom' }
+		]);
+		expect({ ...d.prepare('SELECT * FROM queue_state').get() }).toEqual({
+			id: 1,
+			paused: 0,
+			next_seq: 1
+		});
+		expect(d.prepare('SELECT COUNT(*) AS n FROM queue_items').get()).toEqual(
+			expect.objectContaining({ n: 0 })
+		);
+		// grade items need a document and judge; rows cascade with their criterion
+		expect(() =>
+			d.exec(`INSERT INTO queue_items (key,kind,seq,rubric_id,criterion_id,enqueued_at)
+				VALUES ('k','grade',1,'r','c1','${t}')`)
+		).toThrow();
+		d.exec(`INSERT INTO queue_items (key,kind,seq,rubric_id,document_id,criterion_id,judge_id,enqueued_at)
+			VALUES ('k','grade',1,'r','d','c1','j','${t}'), ('compile:c2','compile',2,'r',NULL,'c2',NULL,'${t}')`);
+		d.exec(`DELETE FROM criteria WHERE id = 'c1'`);
+		expect(
+			d
+				.prepare('SELECT key FROM queue_items')
+				.all()
+				.map((r) => r.key)
+		).toEqual(['compile:c2']);
+		expect(d.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+		d.close();
 	});
 });

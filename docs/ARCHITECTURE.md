@@ -94,6 +94,12 @@ to the signature and note it.
   no archive kept for earlier uploads → `hasSource` false), `documents.content_hash` = sha256 of the file sha256s in
   file order (ord, id) joined with '\n' (frozen copy of `hash.documentContentHash`), `grades.document_hash`
   backfilled with its document's content hash (no grade goes stale).
+- **v11 (durable queue)**: `queue_items` (key PK = QueueItem key, kind 'grade'|'compile', seq INTEGER UNIQUE = global
+  FIFO order from `queue_state.next_seq`, status 'queued'|'running', rubric_id/document_id/criterion_id/judge_id FKs
+  ON DELETE CASCADE (document/judge NOT NULL for grade items), enqueued_at, started_at, interruptions, prev_grade JSON
+  (the cell's previous done Grade), options JSON (`{requeued?, onlyStale?}` grade, `{batch, concurrency}` compile));
+  `queue_state` single row (id 1, paused 0/1, next_seq). Legacy rule: grades left 'queued'/'running' → 'done'
+  (error NULL) if they still carry a score or measure results, else 'error' "Interrupted (server restarted)".
 
 ### `#lib/server/repo.ts` (server agent) — all synchronous, returns domain types from `#lib/types`
 
@@ -143,6 +149,8 @@ listGrades(rubricId): Grade[]
 getGrade(documentId, criterionId, judgeId): Grade | undefined   // latest
 upsertGrade(g: Grade): Grade   // unique on (documentId, criterionId, judgeId) — keeps only latest
 deleteGradesForCriterion(criterionId): void
+settleOrphanGrades(): {restored, failed}  // startup: queued/running grades WITHOUT a queue item → v11 legacy rule
+requeueRunningGrades(): number            // startup: running grades of queued cells → 'queued' (data kept)
 // edits — the ONE place rubric mutations happen (editor + chat both go through it)
 applyEdits(rubricId, edits: RubricEdit[], meta: { summary: string; source: RubricChange['source'] }):
     { rubric: Rubric; criteria: Criterion[]; change: RubricChange; affectedCriterionIds: string[];
@@ -448,11 +456,30 @@ quotes with file + page (`file` is z.enum of the submission's file names when n 
 normalized to the single file), plus confidence + summary. Verification searches the cited file+page, then
 that file, then all files, correcting `file`/`page` to where the quote was found. Engine verifies quotes against page text
 (whitespace/case-normalized substring, then fuzzy token overlap ≥ 0.8) → `Evidence.verified`. Score via
-`scoring.scoreFromMeasures`. Queue: in-process, respects `settings.globalConcurrency` and per-PROVIDER
+`scoring.scoreFromMeasures`. Queue: persisted (see Durable queue), respects `settings.globalConcurrency` and per-PROVIDER
 `ProviderConfig.maxConcurrency` (judges sharing a provider share its slots; `engine/slots.ts`). Compile
 and chat LLM calls take a slot of the assistant's provider too (`withJudgeSlot`) and are served
 before queued cells when a slot frees; they do not count against globalConcurrency. Queue retries transient errors (429/5xx) with backoff, emits `grade` + `queue` events.
 Documents too long for a model's context: truncate pages with a visible note (log it in grade.summary).
+
+**Durable queue** (`engine/queueStore.ts`, `queueControl.ts`; migration v11):
+
+- `queue_items` is the source of truth; `GradingQueue` and `compileJobs()` are schedulers mirroring it. Enqueue
+  writes the items (+ grade rows 'queued', data kept) in one transaction, then hands cells to the scheduler; start →
+  status 'running' + started_at (`onStarted`); finish/fail/cancel → row deleted (`onSettled` / `onDropped`). A cell
+  queued again while it runs keeps its row and seq with `options.requeued`; when the run settles the row goes back
+  to 'queued' (prev_grade = the just-finished done grade). Cancel restores `prev_grade`, else 'error' "Cancelled".
+- Startup (`initQueue()` in `hooks.server.ts` init, once per process): items 'running' → 'queued',
+  `interruptions + 1`, options.requeued cleared, seq kept (they resume first); their grade rows 'running' → 'queued';
+  grades queued/running without an item get the v11 legacy rule (`repo.settleOrphanGrades`); then all items load in
+  seq order and processing starts unless paused. Logs `[queue] resumed N queued items (M interrupted)`.
+- Pause (`pauseQueue()` / `resumeQueue()`, persisted in queue_state): nothing new starts (grading and compiles;
+  chat is not paused); running items finish; enqueue/compile requests still persist items. Queued items'
+  `waitingReason` is "paused" (a picked compile waiting for its slot keeps its slot reason). `QueueCounts.paused`
+  is in GET /api/queue and `queue-changed` events.
+- Shutdown: adapter-node's `sveltekit:shutdown` → `shutdownQueue()` aborts in-flight grading/compile work with a
+  `QueueShutdown` reason: the run ends 'interrupted', nothing is recorded and the item stays 'running' for recovery.
+  Vite dev has no hook: a killed dev server is recovered the same way.
 
 **Pending work** (`engine/pending.ts`, `compileJobs.ts`, `queueEvents.ts`; Activity → Pending):
 
@@ -554,7 +581,10 @@ GET             /api/documents/[id]/file    serves the first file (compatibility
 GET             /api/rubrics/[id]/results   → ResultsMatrix
 POST            /api/rubrics/[id]/grade     body {documentIds?, criterionIds?, judgeIds?, onlyStale?}
 POST            /api/rubrics/[id]/grade/cancel  → {ok, cancelled}  (grading only)
-GET             /api/queue                  → {items: QueueItem[], counts: QueueCounts}  (all rubrics; see Pending work)
+GET             /api/queue                  → {items: QueueItem[], counts: QueueCounts}  (all rubrics; see Pending work;
+                                            items carry `interruptions`, counts carry `paused`)
+POST            /api/queue/pause            → {counts}  (persisted; running items finish, nothing new starts)
+POST            /api/queue/resume           → {counts}
 POST            /api/queue/cancel           body {keys?: string[], rubricId?, documentId?, criterionId?, judgeId?,
                                             kind?: 'grade'|'compile', all?: boolean} → {cancelled} | 400 with no selector
                                             and no `all: true`

@@ -2,6 +2,7 @@
 	// Activity → Pending: queued and running grading/compile work, live, with cancel controls.
 	import {
 		Button,
+		Callout,
 		Checkbox,
 		MenuButton,
 		Panel,
@@ -156,6 +157,15 @@
 
 	const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? '' : 's'}`;
 
+	// ---------- pause / resume (global: affects every rubric) ----------
+	const pausedText = $derived(
+		queue.counts.running > 0
+			? `Paused — ${queue.counts.running} running will finish; ${queue.counts.queued} waiting. Nothing new will start until you resume.`
+			: queue.counts.queued > 0
+				? `Paused — safe to restart the server; ${count(queue.counts.queued, 'item')} will resume when you click Resume.`
+				: 'Paused — safe to restart the server. Nothing is waiting; work you queue now will start when you click Resume.'
+	);
+
 	const bulkItems = $derived<MenuEntry[]>([
 		...(rubricId
 			? [
@@ -187,17 +197,21 @@
 </script>
 
 {#if queue.available && queue.loaded && items.length === 0}
-	<p class="none">
+	{#if queue.paused}
+		{@render pausedBanner()}
+	{/if}
+	<div class="none">
 		<Text tone="muted" size="sm">
 			{#if rubricId && queue.total}Nothing pending for this rubric ({queue.total} pending elsewhere).{:else}Nothing
 				pending.{/if}
 		</Text>
-	</p>
+		{@render pauseButton()}
+	</div>
 {:else if queue.available && items.length > 0}
 	<Panel
 		title="Pending"
 		subtitle={items.length
-			? `${running} running · ${queued} queued${filterName ? ` · ${filterName}` : ''}`
+			? `${running} running · ${queued} queued${filterName ? ` · ${filterName}` : ''}${queue.paused ? ' · paused' : ''}`
 			: undefined}
 		collapsible
 		bind:open
@@ -221,6 +235,7 @@
 						Cancel selected ({selectedVisible.length})
 					</Button>
 				{/if}
+				{@render pauseButton()}
 				{#if queue.total > 0}
 					<MenuButton
 						label="Cancel…"
@@ -235,6 +250,10 @@
 				{/if}
 			</span>
 		{/snippet}
+
+		{#if queue.paused}
+			{@render pausedBanner()}
+		{/if}
 
 		<Table
 			dense
@@ -270,7 +289,16 @@
 								Running
 							</Tag>
 						{:else}
-							<Tag size="sm" variant="outlined">Queued{i.position ? ` #${i.position}` : ''}</Tag>
+							<Tag size="sm" variant="outlined" intent={queue.paused ? 'warning' : undefined}>
+								Queued{i.position ? ` #${i.position}` : ''}
+							</Tag>
+						{/if}
+						{#if i.interruptions > 0}
+							<Tooltip text="Re-queued after a server restart">
+								<Tag size="sm" intent="warning" class="interrupted" tabindex={0}>
+									interrupted ×{i.interruptions}
+								</Tag>
+							</Tooltip>
 						{/if}
 					</td>
 					<td>
@@ -318,6 +346,13 @@
 							>
 								View request
 							</button>
+						{:else if i.status === 'queued' && (queue.paused || i.waitingReason === 'paused')}
+							<span
+								class="paused-reason"
+								title="Work queue paused — resumes in order when you click Resume"
+							>
+								Paused
+							</span>
 						{:else if i.waitingReason}
 							<Tooltip text={i.waitingReason}>
 								<span class="clip wide muted reason">{i.waitingReason}</span>
@@ -343,6 +378,52 @@
 	</Panel>
 {/if}
 
+{#snippet pauseButton()}
+	{#if queue.paused}
+		<Button
+			size="sm"
+			variant="tonal"
+			intent="primary"
+			icon="play"
+			loading={queue.toggling}
+			tooltip="Start queued work again"
+			onclick={() => queue.setPaused(false)}
+		>
+			Resume
+		</Button>
+	{:else}
+		<Button
+			size="sm"
+			variant="outlined"
+			icon="pause"
+			loading={queue.toggling}
+			tooltip="Stop starting new work; running work finishes"
+			onclick={() => queue.setPaused(true)}
+		>
+			Pause
+		</Button>
+	{/if}
+{/snippet}
+
+{#snippet pausedBanner()}
+	<div class="banner">
+		<Callout intent="warning" icon="pause" role="status" title="Work queue paused">
+			{pausedText}
+			{#snippet actions()}
+				<Button
+					size="sm"
+					variant="tonal"
+					icon="play"
+					loading={queue.toggling}
+					onclick={() => queue.setPaused(false)}
+				>
+					Resume
+				</Button>
+			{/snippet}
+		</Callout>
+	</div>
+{/snippet}
+
 {#snippet selectAll()}
 	<Checkbox
 		aria-label="Select all pending"
@@ -354,7 +435,23 @@
 
 <style>
 	.none {
-		margin: 0;
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--tr-space-2);
+		flex-wrap: wrap;
+	}
+	.banner {
+		margin-block-end: var(--tr-space-2);
+	}
+	.paused-reason {
+		color: var(--tr-warning-text, var(--tr-on-surface-variant));
+		font-weight: 600;
+		white-space: nowrap;
+	}
+	.nowrap :global(.interrupted) {
+		margin-inline-start: var(--tr-space-1);
+		cursor: help;
 	}
 	.actions {
 		display: inline-flex;

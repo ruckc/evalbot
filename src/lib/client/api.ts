@@ -60,6 +60,19 @@ async function readError(res: Response): Promise<string> {
 /** How an uploaded .zip becomes submissions: one submission for the whole archive, or one per file inside it. */
 export type ZipMode = 'single' | 'split';
 
+/** Fill in `QueueCounts` defensively (older servers omit `paused`). */
+function normalizeCounts(
+	c: Partial<QueueCounts> | undefined,
+	items: QueueItem[],
+	paused = false
+): QueueCounts {
+	return {
+		queued: c?.queued ?? items.filter((i) => i.status === 'queued').length,
+		running: c?.running ?? items.filter((i) => i.status === 'running').length,
+		paused: c?.paused ?? paused
+	};
+}
+
 /** `POST /api/queue/cancel` body. */
 export type QueueCancelSelector = {
 	keys?: string[];
@@ -615,14 +628,24 @@ export const api = {
 			undefined,
 			f
 		);
-		const items = list<QueueItem>(json, 'items');
+		const items = list<QueueItem>(json, 'items').map((i) => ({
+			...i,
+			interruptions: i.interruptions ?? 0
+		}));
 		return {
 			items,
-			counts: json?.counts ?? {
-				queued: items.filter((i) => i.status === 'queued').length,
-				running: items.filter((i) => i.status === 'running').length
-			}
+			counts: normalizeCounts(json?.counts, items)
 		};
+	},
+	/** POST /api/queue/pause — no new work starts; running work finishes. Persisted across restarts. */
+	async pauseQueue(): Promise<{ counts: QueueCounts }> {
+		const r = await request<{ counts?: QueueCounts }>('POST', '/api/queue/pause', {});
+		return { counts: normalizeCounts(r?.counts, [], true) };
+	},
+	/** POST /api/queue/resume — queued work starts again. */
+	async resumeQueue(): Promise<{ counts: QueueCounts }> {
+		const r = await request<{ counts?: QueueCounts }>('POST', '/api/queue/resume', {});
+		return { counts: normalizeCounts(r?.counts, [], false) };
 	},
 	/** POST /api/queue/cancel — every given filter narrows the selection; `all: true` cancels everything. */
 	async cancelQueue(sel: QueueCancelSelector) {
