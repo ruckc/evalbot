@@ -10,6 +10,7 @@ import { toJsonSchema } from '#lib/server/llm/json';
 import { assistantClient, errorMessage } from './common';
 import { normalizeText } from './evidence';
 import { withJudgeSlot } from './slots';
+import { judgeContext, withRequestLog } from '#lib/server/requestLog';
 import {
 	askQuestionsSchema,
 	asRubricEdits,
@@ -473,7 +474,10 @@ export async function runChatTurn(
 
 		try {
 			const resolved = opts.client ? null : assistantClient();
-			const client = opts.client ?? resolved!.client;
+			// Each round is one logged request (tests inject an unlogged client).
+			const client =
+				opts.client ??
+				withRequestLog(resolved!.client, judgeContext(resolved!.assistant, 'chat', { rubricId }));
 			const system = chatSystemPrompt(repo.getSettings().assistant.systemPrompt);
 			// Each round takes one of the assistant provider's concurrency slots (shared with grading).
 			const slot = <T>(fn: () => Promise<T>) =>

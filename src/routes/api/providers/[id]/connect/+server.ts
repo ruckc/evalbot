@@ -3,6 +3,7 @@ import type { RequestHandler } from './$types';
 import * as repo from '#lib/server/repo';
 import { notFound, respond } from '#lib/server/http';
 import { testProvider } from '#lib/server/llm';
+import { trackProviderTest } from '#lib/server/requestLog';
 
 /**
  * Fetch the provider's models live and store them. Never auto-exposes models.
@@ -11,7 +12,10 @@ import { testProvider } from '#lib/server/llm';
 export const POST: RequestHandler = ({ params }) =>
 	respond(async () => {
 		const p = repo.getProvider(params.id) ?? notFound('Provider');
-		const r = await testProvider(p);
+		const r = await trackProviderTest(
+			{ providerId: p.id, providerLabel: p.label, providerKind: p.kind },
+			() => testProvider(p)
+		);
 		const saved = r.ok
 			? repo.setProviderModels(p.id, r.models ?? [], 'connected', null)
 			: repo.setProviderModels(p.id, null, 'error', r.error ?? 'Unknown error');

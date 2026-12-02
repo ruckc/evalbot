@@ -444,6 +444,10 @@ export interface LlmRequestLog {
 	/** Total time spent waiting between retries. */
 	retryWaitMs: number;
 	usage: TokenUsage;
+	/** Resolved at query time (GET /api/activity); absent/null once the item was deleted. */
+	rubricName?: string | null;
+	documentName?: string | null;
+	criterionTitle?: string | null;
 }
 
 export interface UsageTotals {
@@ -454,4 +458,8 @@ export interface UsageTotals {
 	cachedInputTokens: number;
 	reasoningTokens: number;
 	durationMs: number;
+	/** Anthropic cache writes (cache_creation_input_tokens). */
+	cacheWriteTokens?: number;
+	/** Requests that were cancelled (not counted in errors). */
+	cancelled?: number;
 }

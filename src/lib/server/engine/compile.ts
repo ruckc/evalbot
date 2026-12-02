@@ -3,6 +3,7 @@ import type { Criterion, Measure, Rubric } from '#lib/types';
 import * as repo from '#lib/server/repo';
 import { leafCriteria } from '#lib/server/scoring';
 import { withJudgeSlot } from './slots';
+import { judgeContext, withRequestLog } from '#lib/server/requestLog';
 import { assistantClient, errorMessage } from './common';
 import { compileOutputSchema, type CompileOutput } from './schemas';
 
@@ -118,7 +119,8 @@ export async function compileCriterion(
 			`"${criterion.title}" is a section (has sub-criteria); only leaf criteria are compiled`
 		);
 	}
-	const { assistant, client } = assistantClient();
+	const { assistant, client: raw } = assistantClient();
+	const client = withRequestLog(raw, judgeContext(assistant, 'compile', { rubricId, criterionId }));
 	try {
 		// Takes one of the assistant provider's concurrency slots (shared with grading).
 		const out = await withJudgeSlot(

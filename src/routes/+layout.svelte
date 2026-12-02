@@ -14,6 +14,11 @@
 			href: resolve('/'),
 			current: page.route.id === '/' || !!page.route.id?.startsWith('/rubrics')
 		},
+		{
+			label: 'Activity',
+			href: resolve('/activity'),
+			current: page.route.id === '/activity'
+		},
 		{ label: 'Settings', href: resolve('/settings'), current: page.route.id === '/settings' }
 	]);
 </script>

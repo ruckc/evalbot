@@ -1,12 +1,15 @@
 import OpenAI from 'openai';
 import type {
 	ChatCompletionCreateParamsNonStreaming,
+	ChatCompletionCreateParamsStreaming,
 	ChatCompletionFunctionTool,
 	ChatCompletionMessageParam
 } from 'openai/resources/chat/completions';
-import type { JudgeConfig } from '#lib/types';
+import type { CompletionUsage } from 'openai/resources/completions';
+import type { JudgeConfig, TokenUsage } from '#lib/types';
 import { runStructured, schemaInstruction, strictify, toJsonSchema } from './json';
 import { errorStatus, withRetry } from './retry';
+import { addUsage, type CallMeta } from './types';
 import type {
 	ChatRequest,
 	ChatResult,
@@ -74,6 +77,27 @@ export function toOpenAiMessages(
 	return out;
 }
 
+const count = (v: unknown): number | null =>
+	typeof v === 'number' && Number.isFinite(v) ? v : null;
+
+/** Chat Completions usage → TokenUsage (prompt_tokens includes cached; completion includes reasoning). */
+export function openaiUsage(u: Partial<CompletionUsage> | null | undefined): TokenUsage | null {
+	if (!u) return null;
+	return {
+		inputTokens: count(u.prompt_tokens),
+		outputTokens: count(u.completion_tokens),
+		cachedInputTokens: count(u.prompt_tokens_details?.cached_tokens),
+		cacheWriteTokens: null,
+		reasoningTokens: count(u.completion_tokens_details?.reasoning_tokens)
+	};
+}
+
+/** A server that does not understand `stream_options` typically answers 400/422 (or 404/415/501). */
+function isStreamOptionsRejected(err: unknown): boolean {
+	const s = errorStatus(err);
+	return s === 400 || s === 404 || s === 415 || s === 422 || s === 501;
+}
+
 function isSchemaUnsupported(err: unknown): boolean {
 	const s = errorStatus(err);
 	return s === 400 || s === 404 || s === 415 || s === 422 || s === 500 || s === 501;
@@ -89,12 +113,15 @@ export function openaiClient(judge: JudgeConfig): LlmClient {
 	// Learned per client instance (clients are cached per judge in index.ts).
 	let jsonMode: JsonMode = 'json_schema';
 	let sendTemperature = true;
+	// stream_options.include_usage; an OpenAI-compatible server that rejects it is retried without (remembered).
+	let streamUsage = true;
 
 	async function create(
 		params: ChatCompletionCreateParamsNonStreaming,
-		signal?: AbortSignal
+		signal?: AbortSignal,
+		meta?: CallMeta
 	): Promise<OpenAI.Chat.Completions.ChatCompletion> {
-		return withRetry(
+		const res = await withRetry(
 			async () => {
 				const p = { ...params };
 				if (!sendTemperature) delete p.temperature;
@@ -109,8 +136,23 @@ export function openaiClient(judge: JudgeConfig): LlmClient {
 					throw err;
 				}
 			},
-			{ signal }
+			{ signal, meta }
 		);
+		addUsage(meta, openaiUsage(res.usage));
+		return res;
+	}
+
+	async function openStream(params: ChatCompletionCreateParamsStreaming, signal?: AbortSignal) {
+		if (!streamUsage) return sdk.chat.completions.create(params, { signal });
+		const withUsage = { ...params, stream_options: { include_usage: true } };
+		try {
+			return await sdk.chat.completions.create(withUsage, { signal });
+		} catch (err) {
+			if (!compatible || !isStreamOptionsRejected(err)) throw err;
+			const stream = await sdk.chat.completions.create(params, { signal });
+			streamUsage = false; // only once the request without stream_options succeeded
+			return stream;
+		}
 	}
 
 	return {
@@ -145,7 +187,7 @@ export function openaiClient(judge: JudgeConfig): LlmClient {
 								: {})
 					};
 					try {
-						const res = await create(params, req.signal);
+						const res = await create(params, req.signal, req.meta);
 						const choice = res.choices[0];
 						if (choice?.message?.refusal)
 							throw new Error(`Model refused: ${choice.message.refusal}`);
@@ -175,7 +217,7 @@ export function openaiClient(judge: JudgeConfig): LlmClient {
 			let emitted = false;
 			return withRetry(
 				async () => {
-					const stream = await sdk.chat.completions.create(
+					const stream = await openStream(
 						{
 							model: judge.model,
 							messages: toOpenAiMessages(req.system, req.messages),
@@ -183,11 +225,13 @@ export function openaiClient(judge: JudgeConfig): LlmClient {
 							...(sendTemperature ? { temperature: judge.temperature } : {}),
 							stream: true
 						},
-						{ signal: req.signal }
+						req.signal
 					);
 					let text = '';
+					let usage: CompletionUsage | null | undefined;
 					const calls = new Map<number, { id: string; name: string; args: string }>();
 					for await (const chunk of stream) {
+						if (chunk.usage) usage = chunk.usage; // final chunk (choices: []) with include_usage
 						const delta = chunk.choices[0]?.delta;
 						if (!delta) continue;
 						if (delta.content) {
@@ -214,11 +258,13 @@ export function openaiClient(judge: JudgeConfig): LlmClient {
 							}
 							return { id: c.id || `call_${i}_${Date.now()}`, name: c.name, input };
 						});
+					addUsage(req.meta, openaiUsage(usage));
 					return { text, toolCalls };
 				},
 				{
 					signal: req.signal,
-					canRetry: () => !emitted
+					canRetry: () => !emitted,
+					meta: req.meta
 				}
 			).catch(async (err) => {
 				if (sendTemperature && isTemperatureRejected(err) && !emitted) {

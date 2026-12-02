@@ -436,7 +436,42 @@ export const MIGRATIONS: Migration[] = [
 	// v4
 	migrateV4,
 	// v5
-	migrateV5
+	migrateV5,
+	// v6: LLM request log (Activity). No foreign keys: rows outlive the judges/rubrics/documents they
+	// mention (labels are snapshotted). Token figures are columns (NULL = not reported) so they can be summed.
+	`
+	CREATE TABLE llm_requests (
+		id TEXT PRIMARY KEY,
+		started_at TEXT NOT NULL,
+		finished_at TEXT,
+		duration_ms INTEGER,
+		purpose TEXT NOT NULL,
+		provider_id TEXT,
+		provider_label TEXT NOT NULL DEFAULT '',
+		provider_kind TEXT NOT NULL,
+		model TEXT NOT NULL DEFAULT '',
+		judge_id TEXT,
+		judge_label TEXT,
+		rubric_id TEXT,
+		document_id TEXT,
+		criterion_id TEXT,
+		status TEXT NOT NULL,
+		http_status INTEGER,
+		error TEXT,
+		retries INTEGER NOT NULL DEFAULT 0,
+		retry_wait_ms INTEGER NOT NULL DEFAULT 0,
+		input_tokens INTEGER,
+		output_tokens INTEGER,
+		cached_input_tokens INTEGER,
+		cache_write_tokens INTEGER,
+		reasoning_tokens INTEGER
+	);
+	CREATE INDEX llm_requests_started ON llm_requests(started_at);
+	CREATE INDEX llm_requests_provider ON llm_requests(provider_id);
+	CREATE INDEX llm_requests_judge ON llm_requests(judge_id);
+	CREATE INDEX llm_requests_rubric ON llm_requests(rubric_id);
+	CREATE INDEX llm_requests_purpose ON llm_requests(purpose);
+	`
 ];
 
 /** Apply pending migrations (each in its own transaction). `upTo` limits the target version (tests). */

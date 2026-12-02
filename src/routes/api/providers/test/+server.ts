@@ -4,6 +4,7 @@ import type { RequestHandler } from './$types';
 import * as repo from '#lib/server/repo';
 import { body, HttpError, providerSchema, respond } from '#lib/server/http';
 import { testProvider } from '#lib/server/llm';
+import { trackProviderTest } from '#lib/server/requestLog';
 
 const draftSchema = z.object({
 	kind: providerSchema,
@@ -23,5 +24,14 @@ export const POST: RequestHandler = ({ request }) =>
 		let apiKey = d.apiKey || null;
 		if (d.apiKey === undefined && d.providerId)
 			apiKey = repo.getProvider(d.providerId)?.apiKey ?? null;
-		return json(await testProvider({ kind: d.kind, baseUrl, apiKey }));
+		const saved = d.providerId ? repo.getProvider(d.providerId) : undefined;
+		const r = await trackProviderTest(
+			{
+				providerId: saved?.id ?? null,
+				providerLabel: saved ? `${saved.label} (draft)` : `Unsaved ${d.kind} provider`,
+				providerKind: d.kind
+			},
+			() => testProvider({ kind: d.kind, baseUrl, apiKey })
+		);
+		return json(r);
 	});

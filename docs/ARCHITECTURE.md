@@ -68,6 +68,13 @@ to the signature and note it.
   mirrors the document's, a stuck 'processing' one becomes 'error'). Old grades' evidence has no `file`
   → read as null. `db()` also applies migrations added after the connection opened (dev HMR).
 
+- **v6 (LLM request log)**: new `llm_requests` (id, started_at, finished_at, duration_ms, purpose,
+  provider_id, provider_label, provider_kind, model, judge_id, judge_label, rubric_id, document_id,
+  criterion_id, status, http_status, error, retries, retry_wait_ms, input_tokens, output_tokens,
+  cached_input_tokens, cache_write_tokens, reasoning_tokens). No FKs (rows outlive what they mention;
+  labels are snapshots); token figures are nullable INTEGER columns (NULL = not reported) so they sum.
+  Indexes on started_at, provider_id, judge_id, rubric_id, purpose. Existing data untouched.
+
 ### `#lib/server/repo.ts` (server agent) — all synchronous, returns domain types from `#lib/types`
 
 ```ts
@@ -151,7 +158,30 @@ isGradeStale(g, criterionHash, judgeConfigHash): boolean
 ### `#lib/server/events.ts` (server agent)
 
 `publish(rubricId, e: LiveEvent): void`; `subscribe(rubricId, fn): () => void`. In-memory EventEmitter.
-Served as SSE at `GET /api/rubrics/[id]/events`.
+Served as SSE at `GET /api/rubrics/[id]/events`. Global channel (not per rubric):
+`publishGlobal(e: ActivityEvent)` / `subscribeGlobal(fn)`, served at `GET /api/activity/events`.
+
+### `#lib/server/requestLog.ts` (LLM request log, Activity tab)
+
+One row per logical LLM request — one `structured` call (incl. the repair call, JSON-mode fallbacks and
+retries) or one chat round — inserted as 'running' at start and updated at the end (ok | error |
+cancelled on abort; error/http status/retries/retryWaitMs/duration/usage). Both writes publish an
+`ActivityEvent` on the global channel. Logging never throws into the LLM path.
+
+```ts
+judgeContext(judge, purpose, {rubricId?, documentId?, criterionId?}): RequestContext  // assistant (id 'assistant') → judgeId null
+withRequestLog(client, ctx): LlmClient            // wraps structured/chat with trackRequest
+trackRequest(ctx, (meta) => …, signal?)           // generic; trackProviderTest(ctx, fn) for provider checks (model listing, no tokens)
+listRequests(filters & {limit?, before?}); summarizeRequests(filters, tzOffsetMinutes?); clearRequests()
+failInterruptedRequests()   // startup (hooks.server.ts): 'running' rows → 'error' "Interrupted"
+pruneRequests(max?)         // keep newest EVALBOT_REQUEST_LOG_MAX (default 50 000); run at startup and every 500 inserts
+```
+
+Wired in: `engine/grading.ts` (purpose grade: judge, rubric, document, criterion), `engine/compile.ts`
+(compile: rubric, criterion), `engine/chat.ts` (chat: rubric; one row per round), provider
+`/connect` + `/test` routes (provider-test). Test-injected clients (`gradeCell({client})`,
+`runChatTurn({client})`) are not logged. Vitest's setup file (`src/lib/server/testing/setup.ts`) points
+`EVALBOT_DATA_DIR` at a temp dir so no test can touch `./data`.
 
 ### `#lib/server/pdf.ts` (server agent)
 
@@ -193,6 +223,9 @@ interface LlmClient {
   chat(req: { system: string; messages: LlmMessage[]; tools: ToolDef[];
               onDelta?: (t: string) => void; signal?: AbortSignal }): Promise<{ text: string; toolCalls: ToolCall[] }>;
 }
+// Both requests accept `meta?: CallMeta` ({usage: TokenUsage, retries, retryWaitMs, httpStatus}); the client
+// ADDS the usage of every HTTP call it makes (summed; figures a provider doesn't report stay null) and the
+// retry loop records retries/wait/last status. Return types are unchanged. newCallMeta()/addUsage() in llm/types.
 clientFor(judge: JudgeConfig): LlmClient       // cached per judge; fingerprint includes providerId/baseUrl/apiKey/model
 // env key fallback (ENV_KEYS): ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY|GOOGLE_API_KEY / OPENAI_COMPATIBLE_API_KEY
 type ProviderDraft = Pick<ProviderConfig, 'kind' | 'baseUrl' | 'apiKey'>
@@ -208,6 +241,28 @@ filterOpenAiModels / isOpenAiChatModel   // pure, unit-tested
 - OpenAI-compatible (Ollama, vLLM, LM Studio, llama.cpp): try json_schema, fall back to `json_object`
   - schema-in-prompt + zod validation with one repair retry.
 - `DEFAULT_MODELS` is only a hint; judges pick from their provider's exposed models.
+- Token usage per provider (→ `TokenUsage`):
+  - Anthropic: inputTokens = input_tokens + cache_read_input_tokens + cache_creation_input_tokens;
+    cachedInputTokens = cache_read; cacheWriteTokens = cache_creation; outputTokens = output_tokens (includes
+    thinking); reasoningTokens = output_tokens_details.thinking_tokens. Streaming: `finalMessage().usage`.
+  - OpenAI / compatible (Chat Completions): prompt_tokens, completion_tokens,
+    prompt_tokens_details.cached_tokens, completion_tokens_details.reasoning_tokens. Streaming sends
+    `stream_options: {include_usage: true}` and reads the final chunk; an OpenAI-compatible server that rejects
+    it (400/404/415/422/501) is retried once without, and the client remembers that.
+  - Gemini: inputTokens = promptTokenCount (already includes cached); cachedInputTokens = cachedContentTokenCount;
+    outputTokens = candidatesTokenCount + thoughtsTokenCount (candidates excludes thinking; ours includes it);
+    reasoningTokens = thoughtsTokenCount. Streaming: last chunk's usageMetadata.
+- Retries (`llm/retry.ts`, the only retry loop — SDK retries are off): 408/409/425/429/5xx + network errors.
+  Wait priority: `retry-after-ms` header → `retry-after` header (seconds or HTTP date) → on 429/503 the error
+  body's `error.retry_after_seconds` → top-level `retry_after_seconds` → `error.retry_after`/`retry_after`
+  (numbers or numeric strings) → Google RetryInfo `retryDelay` ("30s") → exponential backoff with equal jitter
+  (base 1 s, cap 60 s). Bodies are read from `err.error` (openai v7 = whole body normalized to `{error}`;
+  older = inner error; Anthropic = whole body), `err.body`, or JSON inside `err.message` (Gemini ApiError).
+  Server waits get +0–10% jitter; above `EVALBOT_MAX_RETRY_WAIT_SECONDS` (default 300) the call fails with
+  `RetryWaitTooLongError` ("Provider asked to retry after N s, above the limit…"), not retried. Attempts:
+  `EVALBOT_MAX_RATE_LIMIT_RETRIES` (default 8) for a 429/503 with a server-specified wait, else
+  `EVALBOT_MAX_RETRIES` (default 4). Waits abort immediately on the AbortSignal. Streaming chat never
+  retries once text was emitted.
 - Model listing (`llm/models.ts`): Anthropic `models.list` (paginated, skips retired; display_name,
   max_input_tokens). OpenAI `models.list` filtered to chat-capable ids (gpt-/o*/chatgpt-/codex prefixes, minus
   embedding/tts/whisper/transcribe/dall-e/image/moderation/realtime/audio/search/sora/legacy), newest first.
@@ -308,6 +363,19 @@ POST            /api/rubrics/[id]/grade/cancel
 GET             /api/rubrics/[id]/events    SSE of LiveEvent (JSON per `data:` line, heartbeat every 15s)
 GET/POST        /api/rubrics/[id]/chat      POST {text} → starts turn, returns {messageId} (400 if the assistant is not configured); content streams over SSE
 POST            /api/proposals/[id]/apply   POST /api/proposals/[id]/reject
+GET/DELETE      /api/activity               GET ?limit (1..1000, default 100) &before=<nextCursor> &purpose &providerId &judgeId
+                                            &rubricId &documentId &criterionId &status &since &until (ISO; started_at ≥ since, < until)
+                                            → {requests: LlmRequestLog[] (newest first, with rubricName/documentName/
+                                            criterionTitle resolved by LEFT JOIN — null once deleted), nextCursor:
+                                            '<startedAt>|<id>' | null (a bare ISO startedAt is accepted too)}.
+                                            Bad params → 400. DELETE clears the log → 204.
+GET             /api/activity/summary       same filters (+ tzOffset minutes for day boundaries, default UTC) →
+                                            {totals: UsageTotals, byProvider: {providerId, providerLabel, model, …}[]
+                                            (per provider + model), byJudge: {judgeId, judgeLabel, …}[],
+                                            byPurpose: {purpose, …}[], byDay: {day: 'YYYY-MM-DD', …}[]}; totals also carry
+                                            cacheWriteTokens + cancelled; null token figures count as 0 in sums;
+                                            labels are those of each group's most recent row.
+GET             /api/activity/events        SSE of ActivityEvent (insert + update of each request; heartbeat 15s)
 GET             /api/rubrics/[id]/export?format=csv|json
 POST            /api/rubrics/import         (JSON rubric)
 ```

@@ -192,8 +192,9 @@ describe('migration v2 → v3 (judge personas, per-provider concurrency)', () =>
 					updatedAt: t
 				});
 			const d = db();
-			// rewind to the v2 schema (undo v5, then v3)
+			// rewind to the v2 schema (undo v6, v5, then v3)
 			d.exec(`
+			DROP TABLE llm_requests;
 			DROP TABLE document_pages;
 			CREATE TABLE document_pages (document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
 				page INTEGER NOT NULL, text TEXT NOT NULL, PRIMARY KEY (document_id, page));
@@ -347,7 +348,7 @@ describe('migration v4 → v5 (multi-file submissions)', () => {
 			const d = db();
 			expect(
 				Number((d.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)
-			).toBe(5);
+			).toBe(MIGRATIONS.length);
 			const doc = repo.getDocument('d1')!;
 			expect(doc).toMatchObject({ source: 'pdf', skipped: [], pageCount: 2, status: 'ready' });
 			expect(doc.files).toEqual([
@@ -399,5 +400,50 @@ describe('migration v4 → v5 (multi-file submissions)', () => {
 			closeDb();
 			rmSync(dir5, { recursive: true, force: true });
 		}
+	});
+});
+
+describe('migration v5 → v6 (LLM request log)', () => {
+	it('adds llm_requests with token columns and indexes, leaving existing data alone', () => {
+		const d = new DatabaseSync(':memory:');
+		migrate(d, 5);
+		d.exec(`INSERT INTO rubrics (id, name, created_at, updated_at) VALUES ('r', 'R', 't', 't')`);
+		migrate(d);
+		expect(
+			Number((d.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)
+		).toBe(6);
+		const cols = (d.prepare('PRAGMA table_info(llm_requests)').all() as { name: string }[]).map(
+			(c) => c.name
+		);
+		for (const c of [
+			'id',
+			'started_at',
+			'purpose',
+			'provider_kind',
+			'judge_label',
+			'retry_wait_ms',
+			'input_tokens',
+			'output_tokens',
+			'cached_input_tokens',
+			'cache_write_tokens',
+			'reasoning_tokens'
+		])
+			expect(cols).toContain(c);
+		const idx = (d.prepare('PRAGMA index_list(llm_requests)').all() as { name: string }[]).map(
+			(i) => i.name
+		);
+		expect(idx).toEqual(
+			expect.arrayContaining([
+				'llm_requests_started',
+				'llm_requests_provider',
+				'llm_requests_judge',
+				'llm_requests_rubric',
+				'llm_requests_purpose'
+			])
+		);
+		expect(d.prepare('SELECT COUNT(*) n FROM rubrics').get()).toEqual(
+			expect.objectContaining({ n: 1 })
+		);
+		d.close();
 	});
 });

@@ -1,8 +1,9 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod';
-import type { JudgeConfig } from '#lib/types';
+import type { JudgeConfig, TokenUsage } from '#lib/types';
 import { runStructured } from './json';
 import { withRetry } from './retry';
+import { addUsage } from './types';
 import type {
 	ChatRequest,
 	ChatResult,
@@ -80,6 +81,24 @@ function textOf(content: Anthropic.ContentBlock[]): string {
 		.join('');
 }
 
+/**
+ * Anthropic reports uncached input separately from cache reads/writes; our inputTokens is the
+ * total (input + cache_read + cache_creation). output_tokens already includes thinking tokens.
+ */
+export function anthropicUsage(u: Partial<Anthropic.Usage> | null | undefined): TokenUsage | null {
+	if (!u) return null;
+	const read = u.cache_read_input_tokens ?? null;
+	const write = u.cache_creation_input_tokens ?? null;
+	return {
+		inputTokens:
+			typeof u.input_tokens === 'number' ? u.input_tokens + (read ?? 0) + (write ?? 0) : null,
+		outputTokens: typeof u.output_tokens === 'number' ? u.output_tokens : null,
+		cachedInputTokens: read,
+		cacheWriteTokens: write,
+		reasoningTokens: u.output_tokens_details?.thinking_tokens ?? null
+	};
+}
+
 function checkStop(msg: Anthropic.Message): void {
 	if (msg.stop_reason === 'refusal') {
 		const d = msg.stop_details as
@@ -107,8 +126,9 @@ export function anthropicClient(judge: JudgeConfig): LlmClient {
 							},
 							{ signal: req.signal }
 						),
-					{ signal: req.signal }
+					{ signal: req.signal, meta: req.meta }
 				);
+				addUsage(req.meta, anthropicUsage(msg.usage));
 				checkStop(msg);
 				if (msg.stop_reason === 'max_tokens')
 					throw new Error('Model output hit max_tokens before completing JSON');
@@ -140,8 +160,9 @@ export function anthropicClient(judge: JudgeConfig): LlmClient {
 					});
 					return stream.finalMessage();
 				},
-				{ signal: req.signal, canRetry: () => !emitted }
+				{ signal: req.signal, canRetry: () => !emitted, meta: req.meta }
 			);
+			addUsage(req.meta, anthropicUsage(msg.usage)); // finalMessage() carries the accumulated usage
 			checkStop(msg);
 			const toolCalls: ToolCall[] = msg.content
 				.filter((b): b is Anthropic.ToolUseBlock => b.type === 'tool_use')

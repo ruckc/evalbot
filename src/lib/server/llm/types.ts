@@ -1,4 +1,4 @@
-import type { ProviderKind } from '#lib/types';
+import type { ProviderKind, TokenUsage } from '#lib/types';
 import type { z } from 'zod';
 
 /** A tool invocation requested by the model. */
@@ -40,6 +40,8 @@ export interface StructuredRequest<T> {
 	temperature?: number;
 	signal?: AbortSignal;
 	maxTokens?: number;
+	/** Optional accumulator: the client adds token usage / retries / HTTP status of every call it makes. */
+	meta?: CallMeta;
 }
 
 export interface ChatRequest {
@@ -49,6 +51,8 @@ export interface ChatRequest {
 	onDelta?: (t: string) => void;
 	signal?: AbortSignal;
 	maxTokens?: number;
+	/** Optional accumulator, see StructuredRequest.meta. */
+	meta?: CallMeta;
 }
 
 export interface ChatResult {
@@ -81,4 +85,46 @@ export interface Connection {
 	provider: ProviderKind;
 	baseUrl: string | null;
 	apiKey: string | null;
+}
+
+/**
+ * Per-logical-request accounting, filled in by the provider clients while a `structured` or `chat`
+ * call runs (also when it fails). One logical request may make several HTTP calls (retries, the
+ * structured-output repair call, JSON-mode fallbacks): usage is summed over all of them; `retries` /
+ * `retryWaitMs` count only waits of the retry loop; `httpStatus` is the last call's status.
+ */
+export interface CallMeta {
+	usage: TokenUsage;
+	retries: number;
+	retryWaitMs: number;
+	httpStatus: number | null;
+}
+
+export const EMPTY_USAGE: Readonly<TokenUsage> = Object.freeze({
+	inputTokens: null,
+	outputTokens: null,
+	cachedInputTokens: null,
+	cacheWriteTokens: null,
+	reasoningTokens: null
+});
+
+export function newCallMeta(): CallMeta {
+	return { usage: { ...EMPTY_USAGE }, retries: 0, retryWaitMs: 0, httpStatus: null };
+}
+
+const add = (a: number | null, b: number | null | undefined): number | null =>
+	b === null || b === undefined || !Number.isFinite(b) ? a : (a ?? 0) + b;
+
+/** Adds `u` into `meta.usage`; unknown (null) figures stay null unless some call reported them. */
+export function addUsage(
+	meta: CallMeta | undefined,
+	u: Partial<TokenUsage> | null | undefined
+): void {
+	if (!meta || !u) return;
+	const m = meta.usage;
+	m.inputTokens = add(m.inputTokens, u.inputTokens);
+	m.outputTokens = add(m.outputTokens, u.outputTokens);
+	m.cachedInputTokens = add(m.cachedInputTokens, u.cachedInputTokens);
+	m.cacheWriteTokens = add(m.cacheWriteTokens, u.cacheWriteTokens);
+	m.reasoningTokens = add(m.reasoningTokens, u.reasoningTokens);
 }

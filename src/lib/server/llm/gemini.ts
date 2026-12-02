@@ -1,7 +1,14 @@
-import { GoogleGenAI, type Content, type GenerateContentConfig, type Part } from '@google/genai';
-import type { JudgeConfig } from '#lib/types';
+import {
+	GoogleGenAI,
+	type Content,
+	type GenerateContentConfig,
+	type GenerateContentResponseUsageMetadata,
+	type Part
+} from '@google/genai';
+import type { JudgeConfig, TokenUsage } from '#lib/types';
 import { runStructured, toJsonSchema } from './json';
 import { withRetry } from './retry';
+import { addUsage } from './types';
 import type {
 	ChatRequest,
 	ChatResult,
@@ -69,6 +76,26 @@ export function toGeminiContents(messages: LlmMessage[], cacheablePrefix?: strin
 	return out;
 }
 
+/**
+ * Gemini usageMetadata → TokenUsage. promptTokenCount already includes cachedContentTokenCount.
+ * candidatesTokenCount EXCLUDES thinking, so outputTokens = candidates + thoughts (billed as output,
+ * and our contract's outputTokens includes reasoning); reasoningTokens = thoughtsTokenCount.
+ */
+export function geminiUsage(
+	m: GenerateContentResponseUsageMetadata | null | undefined
+): TokenUsage | null {
+	if (!m) return null;
+	const cand = m.candidatesTokenCount ?? null;
+	const thoughts = m.thoughtsTokenCount ?? null;
+	return {
+		inputTokens: m.promptTokenCount ?? null,
+		outputTokens: cand === null && thoughts === null ? null : (cand ?? 0) + (thoughts ?? 0),
+		cachedInputTokens: m.cachedContentTokenCount ?? null,
+		cacheWriteTokens: null,
+		reasoningTokens: thoughts
+	};
+}
+
 /** Gemini 3+ recommends the default temperature; only send an explicit non-zero value. */
 function temperatureOf(t: number | undefined): Partial<GenerateContentConfig> {
 	return t && t > 0 ? { temperature: t } : {};
@@ -94,8 +121,9 @@ export function geminiClient(judge: JudgeConfig): LlmClient {
 								...temperatureOf(req.temperature ?? judge.temperature)
 							}
 						}),
-					{ signal: req.signal }
+					{ signal: req.signal, meta: req.meta }
 				);
+				addUsage(req.meta, geminiUsage(res.usageMetadata));
 				const fr = res.candidates?.[0]?.finishReason;
 				if (fr && /SAFETY|PROHIBITED|BLOCKLIST|RECITATION/.test(String(fr))) {
 					throw new Error(`Gemini blocked the response (${fr})`);
@@ -134,7 +162,9 @@ export function geminiClient(judge: JudgeConfig): LlmClient {
 					let text = '';
 					const parts: Part[] = [];
 					const toolCalls: ToolCall[] = [];
+					let usage: GenerateContentResponseUsageMetadata | undefined;
 					for await (const chunk of stream) {
+						if (chunk.usageMetadata) usage = chunk.usageMetadata; // cumulative; last one wins
 						for (const p of chunk.candidates?.[0]?.content?.parts ?? []) {
 							parts.push(p);
 							if (p.text && !p.thought) {
@@ -149,9 +179,10 @@ export function geminiClient(judge: JudgeConfig): LlmClient {
 							}
 						}
 					}
+					addUsage(req.meta, geminiUsage(usage));
 					return { text, toolCalls, raw: { provider: PROVIDER, data: parts } };
 				},
-				{ signal: req.signal, canRetry: () => !emitted }
+				{ signal: req.signal, canRetry: () => !emitted, meta: req.meta }
 			);
 		}
 	};

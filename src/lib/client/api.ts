@@ -11,6 +11,8 @@ import type {
 	EditProposal,
 	EvalDocument,
 	JudgePersona,
+	LlmPurpose,
+	LlmRequestLog,
 	ModelInfo,
 	ProviderKind,
 	PublicJudgeConfig,
@@ -18,7 +20,8 @@ import type {
 	ResultsMatrix,
 	Rubric,
 	RubricChange,
-	RubricEdit
+	RubricEdit,
+	UsageTotals
 } from '#lib/types';
 
 export class ApiError extends Error {
@@ -90,6 +93,61 @@ function list<T>(json: unknown, key: string): T[] {
 function one<T>(json: unknown, key: string): T {
 	if (json && typeof json === 'object' && key in json) return (json as Record<string, T>)[key];
 	return json as T;
+}
+
+// ---------- activity (LLM request log) ----------
+
+/** Filters shared by `GET /api/activity` and `/api/activity/summary`. Empty values are omitted. */
+export interface ActivityFilters {
+	purpose?: LlmPurpose | '';
+	providerId?: string;
+	judgeId?: string;
+	rubricId?: string;
+	status?: LlmRequestLog['status'] | '';
+	documentId?: string;
+	criterionId?: string;
+	/** ISO timestamps. */
+	since?: string;
+	until?: string;
+}
+
+/** A request row; the server may resolve names for its ids. */
+export type ActivityRequest = LlmRequestLog & {
+	rubricName?: string | null;
+	documentName?: string | null;
+	criterionTitle?: string | null;
+};
+
+export type ActivityPage = { requests: ActivityRequest[]; nextCursor: string | null };
+
+export type ActivitySummary = {
+	totals: UsageTotals;
+	byProvider: ({ providerId: string | null; providerLabel: string; model: string } & UsageTotals)[];
+	byJudge: ({ judgeId: string | null; judgeLabel: string | null } & UsageTotals)[];
+	byPurpose: ({ purpose: LlmPurpose } & UsageTotals)[];
+	byDay: ({ day: string } & UsageTotals)[];
+};
+
+const EMPTY_TOTALS: UsageTotals = {
+	requests: 0,
+	errors: 0,
+	inputTokens: 0,
+	outputTokens: 0,
+	cachedInputTokens: 0,
+	reasoningTokens: 0,
+	durationMs: 0
+};
+
+function activityQuery(
+	filters: ActivityFilters,
+	extra: Record<string, string | number | null | undefined> = {}
+) {
+	const q = new URLSearchParams();
+	for (const [k, v] of Object.entries({ ...filters, ...extra })) {
+		if (v !== undefined && v !== null && v !== '') q.set(k, String(v));
+	}
+	const s = q.toString();
+	return s ? `?${s}` : '';
 }
 
 export function errorMessage(e: unknown): string {
@@ -396,5 +454,46 @@ export const api = {
 	},
 	async rejectProposal(id: string) {
 		await request('POST', `/api/proposals/${encodeURIComponent(id)}/reject`);
+	},
+
+	// activity
+	/** GET /api/activity — newest first; pass `nextCursor` back as `before` for the next page. */
+	async listActivity(
+		filters: ActivityFilters,
+		opts: { limit?: number; before?: string | null } = {},
+		f?: Fetch
+	): Promise<ActivityPage> {
+		const json = await request<unknown>(
+			'GET',
+			`/api/activity${activityQuery(filters, { limit: opts.limit, before: opts.before })}`,
+			undefined,
+			f
+		);
+		const next =
+			json && typeof json === 'object' && 'nextCursor' in json
+				? ((json as { nextCursor: string | null }).nextCursor ?? null)
+				: null;
+		return { requests: list<ActivityRequest>(json, 'requests'), nextCursor: next };
+	},
+	async activitySummary(filters: ActivityFilters, f?: Fetch): Promise<ActivitySummary> {
+		const json = await request<Partial<ActivitySummary> | undefined>(
+			'GET',
+			`/api/activity/summary${activityQuery(filters, { tzOffset: -new Date().getTimezoneOffset() })}`,
+			undefined,
+			f
+		);
+		return {
+			totals: { ...EMPTY_TOTALS, ...(json?.totals ?? {}) },
+			byProvider: json?.byProvider ?? [],
+			byJudge: json?.byJudge ?? [],
+			byPurpose: json?.byPurpose ?? [],
+			byDay: json?.byDay ?? []
+		};
+	},
+	async clearActivity() {
+		await request('DELETE', '/api/activity');
+	},
+	activityEventsUrl() {
+		return '/api/activity/events';
 	}
 };

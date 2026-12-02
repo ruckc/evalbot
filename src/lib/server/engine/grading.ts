@@ -3,6 +3,8 @@ import type { Grade } from '#lib/types';
 import * as repo from '#lib/server/repo';
 import { publish } from '#lib/server/events';
 import { isGradeStale, leafCriteria } from '#lib/server/scoring';
+import { clientFor } from '#lib/server/llm';
+import { judgeContext, withRequestLog } from '#lib/server/requestLog';
 import { errorMessage } from './common';
 import { gradeCell, newGrade } from './grade';
 import { providerSlots } from './slots';
@@ -64,7 +66,15 @@ export async function runCellPersisted(cell: Cell, signal: AbortSignal): Promise
 		const pages = repo.getDocumentPages(document.id);
 		if (!pages.some((p) => p.text?.trim()))
 			throw new Error('Document has no extractable text (scanned PDF?)');
-		const out = await gradeCell({ rubric, criterion, document, pages, judge, signal });
+		const client = withRequestLog(
+			clientFor(judge),
+			judgeContext(judge, 'grade', {
+				rubricId: rubric.id,
+				documentId: document.id,
+				criterionId: criterion.id
+			})
+		);
+		const out = await gradeCell({ rubric, criterion, document, pages, judge, signal, client });
 		previous.delete(key);
 		save({
 			...newGrade(cell, criterion, rubric, 'done', judge.configHash),
