@@ -37,6 +37,7 @@
 		type FilePages
 	} from '#lib/client/documents';
 	import { getRubricLive } from '#lib/client/live.svelte';
+	import { inViewer, viewer } from '#lib/client/viewer.svelte';
 	import type { DocumentFile, EvalDocument } from '#lib/types';
 
 	const getLive = getRubricLive();
@@ -459,11 +460,10 @@
 									<Button
 										size="sm"
 										variant="minimal"
-										icon="external-link"
-										aria-label={`Open ${d.filename} PDF`}
-										href={pdf}
-										target="_blank"
-										rel="noopener"
+										icon="file"
+										aria-label={`Open ${d.filename} PDF in the viewer`}
+										disabled={d.status !== 'ready'}
+										onclick={() => viewer.show({ doc: d, fileId: only?.id })}
 									/>
 								{:else if only?.kind === 'docx'}
 									<Button
@@ -633,13 +633,21 @@
 															<Button
 																size="sm"
 																variant="minimal"
-																icon="external-link"
-																href={api.documentFilePageUrl(d.id, f.id)}
-																target="_blank"
-																rel="noopener"
+																icon="file"
+																disabled={f.status !== 'ready'}
+																onclick={() => viewer.show({ doc: d, fileId: f.id })}
 															>
 																Open PDF
 															</Button>
+															<Button
+																size="sm"
+																variant="minimal"
+																icon="external-link"
+																aria-label={`Open ${f.filename} in a new tab`}
+																href={api.documentFilePageUrl(d.id, f.id)}
+																target="_blank"
+																rel="noopener"
+															/>
 														{/if}
 														<Button
 															size="sm"
@@ -708,6 +716,11 @@
 								href={api.documentFilePageUrl(viewing.id, g.file.id, p.page)}
 								target="_blank"
 								rel="noopener"
+								onclick={inViewer(() => {
+									if (!viewing || !g.file) return;
+									viewOpen = false;
+									viewer.show({ doc: viewing, fileId: g.file.id, page: p.page });
+								})}
 							>
 								Open in PDF
 							</a>
@@ -781,10 +794,13 @@
 			{:else}
 				<Button
 					variant="outlined"
-					icon="external-link"
-					href={singlePdfUrl(viewing) ?? api.documentFileUrl(viewing.id)}
-					target="_blank"
-					rel="noopener"
+					icon="file"
+					onclick={() => {
+						if (!viewing) return;
+						const d = viewing;
+						viewOpen = false;
+						viewer.show({ doc: d, fileId: only?.id });
+					}}
 				>
 					Open PDF
 				</Button>

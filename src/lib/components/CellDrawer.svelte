@@ -25,6 +25,7 @@
 		textViewerHref
 	} from '#lib/client/documents';
 	import type { RubricLive } from '#lib/client/live.svelte';
+	import { inViewer, showEvidence, viewer } from '#lib/client/viewer.svelte';
 	import { personaName, stanceIntent, stanceLabel } from '#lib/client/personas';
 	import type { Criterion, EvalDocument, Grade } from '#lib/types';
 
@@ -225,18 +226,17 @@
 												<div class="evmeta">
 													{#if href}
 														<!-- eslint-disable svelte/no-navigation-without-resolve -- API file URL, not an app route -->
+														<!-- A plain click opens the in-app viewer; middle/ctrl-click opens the file in a new tab. -->
 														<a
 															class="evlink"
 															{href}
 															target="_blank"
 															rel="noopener"
-															title={isDocx
-																? `Show the extracted text at ${where} (Word files can't be opened in the browser)`
-																: `Open ${where} in a new tab`}
+															title={`Show ${where} in the document viewer${isDocx ? ' (extracted text)' : ''} — Ctrl+click opens it in a new tab`}
+															onclick={inViewer(() => doc && showEvidence(doc, ev))}
 														>
-															<Icon name="file" size={12} />
+															<Icon name="eye" size={12} />
 															<span>{where}</span>
-															<Icon name="external-link" size={12} />
 														</a>
 														<!-- eslint-enable svelte/no-navigation-without-resolve -->
 													{:else}
@@ -268,46 +268,27 @@
 			{#if files.length > 1}
 				<MenuButton
 					label="Open file"
-					icon="external-link"
+					icon="eye"
 					variant="minimal"
-					items={files.map((f) =>
-						f.kind === 'docx'
-							? {
-									label: f.filename,
-									description: 'Word file: opens the extracted text',
-									meta: `${f.pageBasis === 'estimated' ? '~' : ''}${f.pageCount} p.`,
-									href: textViewerHref(doc, f.id),
-									target: '_blank'
-								}
-							: {
-									label: f.filename,
-									description: f.archivePath ?? undefined,
-									meta: `${f.pageCount} p.`,
-									href: api.documentFilePageUrl(doc.id, f.id),
-									target: '_blank'
-								}
-					)}
+					items={files.map((f) => ({
+						label: f.filename,
+						description:
+							f.kind === 'docx'
+								? 'Word file: shows the extracted text'
+								: (f.archivePath ?? undefined),
+						meta: `${f.pageBasis === 'estimated' ? '~' : ''}${f.pageCount} p.`,
+						href:
+							f.kind === 'docx' ? textViewerHref(doc, f.id) : api.documentFilePageUrl(doc.id, f.id),
+						onselect: () => viewer.show({ doc, fileId: f.id })
+					}))}
 				/>
-			{:else if files[0]?.kind === 'docx'}
-				<Button
-					variant="minimal"
-					icon="download"
-					href={api.documentFilePageUrl(doc.id, files[0].id)}
-					download={files[0].filename}
-				>
-					Download
-				</Button>
 			{:else}
 				<Button
 					variant="minimal"
-					icon="external-link"
-					href={files[0]
-						? api.documentFilePageUrl(doc.id, files[0].id)
-						: api.documentFileUrl(doc.id)}
-					target="_blank"
-					rel="noopener"
+					icon="eye"
+					onclick={() => viewer.show({ doc, fileId: files[0]?.id })}
 				>
-					Open PDF
+					{files[0]?.kind === 'docx' ? 'View file' : 'Open PDF'}
 				</Button>
 			{/if}
 		{/if}

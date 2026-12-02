@@ -1,12 +1,14 @@
 <script lang="ts">
 	import { Button, Drawer, EmptyState, PageHeader, Spinner, Tabs, Tag } from '@ruckc/truss-ui';
 	import { MediaQuery } from 'svelte/reactivity';
-	import { goto } from '$app/navigation';
+	import { goto, replaceState } from '$app/navigation';
 	import { page } from '$app/state';
 	import { resolve } from '$app/paths';
 	import { api } from '#lib/client/api';
 	import ChatPanel from '#lib/components/ChatPanel.svelte';
 	import InlineName from '#lib/components/InlineName.svelte';
+	import DocumentViewer from '#lib/components/viewer/DocumentViewer.svelte';
+	import { viewer } from '#lib/client/viewer.svelte';
 	import { saveEdits } from '#lib/client/edits';
 	import { RubricLive, setRubricLive } from '#lib/client/live.svelte';
 	import type { LayoutProps } from './$types';
@@ -20,6 +22,35 @@
 		const l = live;
 		l.start();
 		return () => l.stop();
+	});
+
+	// The document viewer belongs to this rubric: close it when switching rubrics.
+	$effect(() => {
+		void params.id;
+		viewer.close();
+	});
+
+	// Deep link: ?viewer=<docId>&file=<fileId>&page=<n> opens the document viewer there (Results and
+	// Submissions tabs). The params are dropped afterwards so a reload doesn't reopen it.
+	$effect(() => {
+		const q = page.url.searchParams;
+		const id = q.get('viewer');
+		if (!id) return;
+		const d = live.documents.find((x) => x.id === id);
+		if (!d && live.loading) return;
+		if (d) {
+			const p = Number(q.get('page'));
+			viewer.show({
+				doc: d,
+				fileId: q.get('file') ?? undefined,
+				page: Number.isInteger(p) && p > 0 ? p : null,
+				quote: q.get('quote')
+			});
+		}
+		const u = new URL(page.url.href);
+		for (const k of ['viewer', 'file', 'page', 'quote']) u.searchParams.delete(k);
+		// eslint-disable-next-line svelte/no-navigation-without-resolve -- the current (already resolved) URL, minus the viewer params
+		void replaceState(u, {});
 	});
 
 	const narrow = new MediaQuery('max-width: 960px');
@@ -187,6 +218,15 @@
 		</Drawer>
 	{/if}
 {/if}
+
+<DocumentViewer
+	bind:open={viewer.open}
+	doc={viewer.target?.doc}
+	fileId={viewer.target?.fileId}
+	page={viewer.target?.page}
+	quote={viewer.target?.quote}
+	seq={viewer.seq}
+/>
 
 <style>
 	.ws {
