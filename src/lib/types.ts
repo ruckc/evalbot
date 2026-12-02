@@ -494,11 +494,15 @@ export interface QueueItem {
 	waitingReason: string | null;
 	/** LLM request currently executing for this item, if any (link to Activity request). */
 	requestId: string | null;
+	/** Times this item was interrupted (server restart) and re-queued. */
+	interruptions: number;
 }
 
 export interface QueueCounts {
 	queued: number;
 	running: number;
+	/** When true, no new items start; running items finish. Persisted across restarts. */
+	paused: boolean;
 }
 
 // ---------- LLM request log (Activity tab) ----------
