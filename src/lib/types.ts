@@ -464,7 +464,42 @@ export type LiveEvent =
 	| { type: 'proposal'; proposal: EditProposal };
 
 /** Global (not per-rubric) live events: GET /api/activity/events */
-export type ActivityEvent = { type: 'request'; request: LlmRequestLog };
+export type ActivityEvent =
+	| { type: 'request'; request: LlmRequestLog }
+	/** The pending-work queue changed (items added/started/finished/cancelled); refetch GET /api/queue. */
+	| { type: 'queue-changed'; counts: QueueCounts };
+
+/** One unit of pending or in-flight work (Activity → Pending). */
+export interface QueueItem {
+	/** Stable key, e.g. "grade:<docId>:<criterionId>:<judgeId>" or "compile:<criterionId>". */
+	key: string;
+	kind: 'grade' | 'compile';
+	status: 'queued' | 'running';
+	/** 1-based position among queued items (null while running). */
+	position: number | null;
+	rubricId: string;
+	rubricName: string | null;
+	documentId: string | null; // grade only
+	documentName: string | null;
+	criterionId: string;
+	criterionTitle: string | null;
+	judgeId: string | null; // grade only (compile uses the assistant)
+	judgeLabel: string | null;
+	providerId: string | null;
+	providerLabel: string | null;
+	model: string | null;
+	enqueuedAt: string;
+	startedAt: string | null;
+	/** Why a queued item isn't running yet, e.g. "waiting for a slot on Ollama (1 of 1 in use)". */
+	waitingReason: string | null;
+	/** LLM request currently executing for this item, if any (link to Activity request). */
+	requestId: string | null;
+}
+
+export interface QueueCounts {
+	queued: number;
+	running: number;
+}
 
 // ---------- LLM request log (Activity tab) ----------
 
