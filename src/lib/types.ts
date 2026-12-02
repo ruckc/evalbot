@@ -134,6 +134,12 @@ export interface Rubric {
 	version: number;
 	/** Rubric-wide assumptions/clarifications established by the user (often through chat). */
 	assumptions: Assumption[];
+	/**
+	 * Default performance levels for this rubric's criteria, ordered by score ascending. The scale of a
+	 * criterion that inherits them is min..max of these scores. Criteria with levelsMode 'inherit' always
+	 * mirror these (the server keeps their levels/scaleMin/scaleMax materialized).
+	 */
+	defaultLevels: ScoreLevel[];
 	createdAt: string;
 	updatedAt: string;
 }
@@ -182,6 +188,12 @@ export interface Criterion {
 	scaleMin: number;
 	scaleMax: number;
 	levels: ScoreLevel[];
+	/**
+	 * 'inherit': levels/scaleMin/scaleMax mirror the rubric's defaultLevels and follow changes to them.
+	 * 'custom': this criterion's own levels. Editing levels or scale on a criterion makes it 'custom';
+	 * setting 'inherit' re-applies the rubric defaults.
+	 */
+	levelsMode: 'inherit' | 'custom';
 	/** Criterion-specific clarifications. */
 	assumptions: Assumption[];
 	/** Compiled precise measures. Empty until compiled. */
@@ -320,7 +332,10 @@ export interface ResultsMatrix {
 // ---------- Chat / agentic refinement ----------
 
 export type RubricEdit =
-	| { op: 'update_rubric'; patch: Partial<Pick<Rubric, 'name' | 'description' | 'context'>> }
+	| {
+			op: 'update_rubric';
+			patch: Partial<Pick<Rubric, 'name' | 'description' | 'context' | 'defaultLevels'>>;
+	  }
 	| { op: 'add_rubric_assumption'; text: string }
 	| { op: 'remove_rubric_assumption'; assumptionId: string }
 	| {
@@ -345,10 +360,17 @@ export type RubricEdit =
 					| 'scaleMin'
 					| 'scaleMax'
 					| 'levels'
+					| 'levelsMode'
 					| 'order'
 				>
 			>;
 	  }
+	/**
+	 * Duplicate a criterion (and, for a section, all of its descendants) directly after the original,
+	 * with fresh ids. Title gets " (copy)" unless `title` is given. Copies description, weight, scale,
+	 * levels + levelsMode, assumptions (new ids) and measures (stay compiled).
+	 */
+	| { op: 'clone_criterion'; criterionId: string; title?: string }
 	| { op: 'remove_criterion'; criterionId: string }
 	| { op: 'add_criterion_assumption'; criterionId: string; text: string }
 	| { op: 'remove_criterion_assumption'; criterionId: string; assumptionId: string }
