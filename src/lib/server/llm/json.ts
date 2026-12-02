@@ -73,13 +73,112 @@ export function parseStructured<T>(text: string, schema: z.ZodType<T>): ParseRes
 	}
 	const r = schema.safeParse(data);
 	if (r.success) return { ok: true, value: r.data };
-	return { ok: false, error: z.prettifyError(r.error) };
+	// Models often return the right object wrapped or keyed differently; try those readings before failing.
+	for (const candidate of unwrapCandidates(data)) {
+		const c = schema.safeParse(candidate);
+		if (c.success) return { ok: true, value: c.data };
+	}
+	return { ok: false, error: `${z.prettifyError(r.error)}${describeShape(data)}` };
+}
+
+const WRAPPER_KEYS = [
+	'result',
+	'results',
+	'response',
+	'output',
+	'data',
+	'answer',
+	'json',
+	'content',
+	'arguments',
+	'parameters',
+	'properties',
+	'value'
+];
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+	typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/** camelCase / snake_case / kebab / case-insensitive key normalization: "Measure_Results" → "measureresults". */
+const keyNorm = (k: string) => k.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+function normalizeKeys(o: Record<string, unknown>, depth = 0): Record<string, unknown> {
+	// Only the key *style* changes (case/separators); expected keys are matched by the schema afterwards.
+	const out: Record<string, unknown> = {};
+	for (const [k, v] of Object.entries(o)) {
+		const camel = k
+			.replace(/[-_\s]+(.)?/g, (_m, c: string | undefined) => (c ? c.toUpperCase() : ''))
+			.replace(/^[A-Z]/, (c) => c.toLowerCase());
+		out[camel] =
+			depth < 4 && isPlainObject(v)
+				? normalizeKeys(v, depth + 1)
+				: depth < 4 && Array.isArray(v)
+					? (v as unknown[]).map((x): unknown =>
+							isPlainObject(x) ? normalizeKeys(x, depth + 1) : x
+						)
+					: v;
+	}
+	return out;
+}
+
+/**
+ * Alternative readings of a structured response, most likely first:
+ * - `{"grade": {...}}` / `{"result": {...}}` — the object wrapped under its schema name or a generic key
+ * - `{"properties": {...}}` — the schema's structure echoed with values filled in
+ * - `[{...}]` — the object inside a one-element array
+ * - keys in snake_case / PascalCase instead of camelCase
+ */
+export function* unwrapCandidates(data: unknown, depth = 0): Generator<unknown> {
+	if (depth > 2) return;
+	if (Array.isArray(data)) {
+		if (data.length === 1) {
+			yield data[0];
+			yield* unwrapCandidates(data[0], depth + 1);
+		}
+		return;
+	}
+	if (!isPlainObject(data)) return;
+	yield normalizeKeys(data);
+	const entries = Object.entries(data);
+	const inner: unknown[] = [];
+	if (entries.length === 1) inner.push(entries[0][1]);
+	for (const [k, v] of entries)
+		if (WRAPPER_KEYS.includes(keyNorm(k)) && !inner.includes(v)) inner.push(v);
+	for (const v of inner) {
+		if (typeof v === 'string') {
+			// JSON encoded as a string inside the wrapper
+			try {
+				const parsed: unknown = JSON.parse(v);
+				yield parsed;
+				yield* unwrapCandidates(parsed, depth + 1);
+			} catch {
+				/* not JSON */
+			}
+			continue;
+		}
+		yield v;
+		if (isPlainObject(v)) yield normalizeKeys(v);
+		yield* unwrapCandidates(v, depth + 1);
+	}
+}
+
+/** Short description of what the model actually returned, appended to validation errors. */
+function describeShape(data: unknown): string {
+	if (Array.isArray(data))
+		return `\n(Model returned a JSON array of ${data.length} item(s) at the top level.)`;
+	if (isPlainObject(data)) {
+		const keys = Object.keys(data).slice(0, 12);
+		return `\n(Model returned a JSON object with top-level keys: ${keys.map((k) => JSON.stringify(k)).join(', ') || 'none'}.)`;
+	}
+	return `\n(Model returned a JSON ${data === null ? 'null' : typeof data} at the top level.)`;
 }
 
 /** Instruction appended to prompts for providers/paths without native schema enforcement. */
 export function schemaInstruction(schemaName: string, jsonSchema: unknown): string {
 	return (
-		`Respond with a single JSON object named "${schemaName}" that conforms exactly to this JSON Schema. ` +
+		`Respond with one JSON object that conforms exactly to the following JSON Schema (${schemaName}). ` +
+		`Its top-level keys must be exactly the schema's properties — do not wrap it in another object ` +
+		`(no {"${schemaName}": …} or {"result": …}) and do not repeat the schema itself. ` +
 		`Output only the JSON — no markdown fences, no commentary.\n\n` +
 		JSON.stringify(jsonSchema)
 	);
