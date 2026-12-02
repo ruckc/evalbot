@@ -14,6 +14,7 @@
  * (`rateLimitRetries`, default 8) than other transient errors (`retries`, default 4).
  */
 import type { CallMeta } from './types';
+import { markAttempt, noteAttemptError } from './capture';
 
 export interface RetryOptions {
 	/** Additional attempts after the first for generic transient errors (default EVALBOT_MAX_RETRIES or 4). */
@@ -306,6 +307,7 @@ export async function withRetry<T>(
 	const meta = opts.meta;
 	for (let attempt = 0; ; attempt++) {
 		if (opts.signal?.aborted) throw abortReason(opts.signal);
+		if (attempt > 0) markAttempt('retry');
 		try {
 			const out = await fn(attempt);
 			if (meta) meta.httpStatus = 200;
@@ -313,6 +315,7 @@ export async function withRetry<T>(
 		} catch (err) {
 			const status = errorStatus(err);
 			if (meta) meta.httpStatus = status ?? null;
+			noteAttemptError(err instanceof Error ? err.message : String(err), { onlyIfEmpty: true });
 			if (opts.signal?.aborted || !isRetryable(err) || (opts.canRetry && !opts.canRetry())) {
 				throw err;
 			}

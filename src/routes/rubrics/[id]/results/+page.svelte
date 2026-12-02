@@ -178,8 +178,12 @@
 			icon="download"
 			variant="minimal"
 			items={[
-				{ label: 'CSV', icon: 'table', href: api.exportUrl(live.id, 'csv') },
-				{ label: 'JSON', icon: 'code', href: api.exportUrl(live.id, 'json') }
+				{ label: 'Results (CSV)', icon: 'table', href: api.exportUrl(live.id, 'csv') },
+				{
+					label: 'Rubric (JSON, re-importable)',
+					icon: 'code',
+					href: api.exportUrl(live.id, 'json')
+				}
 			]}
 		/>
 	</Toolbar>

@@ -6,14 +6,14 @@ import { clearRequests, listRequests, parseActivityQuery } from '#lib/server/req
 /**
  * LLM request log, newest first.
  * ?limit (1..1000, default 100) &before=<nextCursor> &purpose &providerId &judgeId &rubricId &documentId
- * &criterionId &status &since &until (ISO) → { requests: LlmRequestLog[], nextCursor: string | null }
+ * &criterionId &status &since &until (ISO) &hasPayloads=1 → { requests: LlmRequestLog[], nextCursor: string | null }
  */
 export const GET: RequestHandler = ({ url }) =>
 	respond(() => {
 		return json(listRequests(parseActivityQuery(url)));
 	});
 
-/** Clear the whole log → 204. */
+/** Clear the whole log (captured payloads included) → 204. */
 export const DELETE: RequestHandler = () =>
 	respond(() => {
 		clearRequests();

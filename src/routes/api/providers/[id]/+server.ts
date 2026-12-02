@@ -18,7 +18,8 @@ const patchSchema = z.object({
 	/** omitted = keep; null or '' = clear; string = replace */
 	apiKey: z.string().nullable().optional(),
 	exposedModels: z.array(z.string().min(1)).optional(),
-	maxConcurrency: providerConcurrencySchema.optional()
+	maxConcurrency: providerConcurrencySchema.optional(),
+	structuredOutput: z.enum(['auto', 'json_schema', 'json_object', 'prompt']).optional()
 });
 
 export const GET: RequestHandler = ({ params }) =>

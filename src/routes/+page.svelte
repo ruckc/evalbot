@@ -165,7 +165,16 @@
 						<td><Text tone="muted" size="sm">{r.description || '—'}</Text></td>
 						<td class="num"><Tag size="sm" variant="outlined">v{r.version}</Tag></td>
 						<td><RelativeTime value={r.updatedAt} /></td>
-						<td>
+						<td class="row-actions">
+							<Button
+								variant="minimal"
+								size="sm"
+								icon="download"
+								href={api.exportUrl(r.id, 'json')}
+								download
+								aria-label={`Export ${r.name}`}
+								title="Export rubric (JSON) for re-import"
+							/>
 							<Button
 								variant="minimal"
 								size="sm"
@@ -230,6 +239,9 @@
 </Dialog>
 
 <style>
+	.row-actions {
+		white-space: nowrap;
+	}
 	.stack {
 		display: flex;
 		flex-direction: column;

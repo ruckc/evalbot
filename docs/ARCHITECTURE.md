@@ -78,6 +78,15 @@ to the signature and note it.
   copy inside the migration); `criteria.levels_mode` = 'inherit' when the criterion's scale is 0..4 and its
   levels equal those defaults exactly (same order, scores, labels, descriptors), else 'custom'. Levels,
   scales and hashes are untouched (no grade goes stale).
+- **v8 (raw payload capture)**: new `llm_payloads` (request_id FK → llm_requests ON DELETE CASCADE, attempt
+  (PK with request_id), reason initial|retry|repair|fallback, method, url, request_headers JSON, request_body
+  gzip BLOB, response_status, response_headers JSON, response_body gzip BLOB, error, started_at, duration_ms,
+  request_bytes, response_bytes (original sizes), truncated, stored_bytes = compressed bodies + headers/url/error
+  length, used for the size cap); index on started_at; `llm_requests.payload_count INTEGER NOT NULL DEFAULT 0`.
+- **v9 (structured-output mode)**: `providers.structured_output TEXT NOT NULL DEFAULT 'auto'`
+  (auto | json_schema | json_object | prompt); judges denormalize it as `JudgeConfig.structuredOutput`
+  (optional field; the assistant's JudgeConfig carries it too). Part of the client cache fingerprint, not
+  of `judgeConfigHash` (no grade goes stale).
 
 ### `#lib/server/repo.ts` (server agent) — all synchronous, returns domain types from `#lib/types`
 
@@ -103,7 +112,7 @@ countJudgeStaleGrades(judgeId): number // done grades (all rubrics) whose judgeH
 deleteJudge(id): void                  // never touches settings.assistant
 toPublicJudge(j: JudgeConfig, provider?: ProviderConfig): PublicJudgeConfig  // providerLabel read at call time
 getSettings(): AppSettings            // assistant normalized (missing fields → DEFAULT_ASSISTANT)
-updateSettings({assistant?: Partial<AssistantConfig>, globalConcurrency?, disagreementThreshold?}): AppSettings
+updateSettings({assistant?: Partial<AssistantConfig>, diagnostics?: Partial<DiagnosticsSettings>, globalConcurrency?, disagreementThreshold?}): AppSettings
 //   merges assistant; 400 on unknown provider / unexposed model / temperature ∉ 0..1 / prompt > 20000
 // rubrics
 listRubrics(): Rubric[]; getRubric(id): Rubric | undefined
@@ -195,6 +204,37 @@ failInterruptedRequests()   // startup (hooks.server.ts): 'running' rows → 'er
 pruneRequests(max?)         // keep newest EVALBOT_REQUEST_LOG_MAX (default 50 000); run at startup and every 500 inserts
 ```
 
+**Raw payload capture (diagnostics)** — `llm/capture.ts` + `payloads.ts`:
+
+- Every SDK client gets `captureFetch({secrets})` as its fetch: openai + @anthropic-ai/sdk via the `fetch`
+  client option, @google/genai via `httpOptions.fetch` (that SDK only installs its no-timeout undici
+  dispatcher without a custom fetch, so the wrapper re-adds the same dispatcher). Outside a capture scope
+  the wrapper is a pass-through. Not captured: the Ollama `/api/tags` side-request of a model listing
+  (plain fetch), and test-injected clients.
+- `trackRequest` / `trackProviderTest` run the call inside an AsyncLocalStorage scope (unless mode 'off');
+  each HTTP exchange = one attempt: method, URL (user-info dropped; query params named like
+  key/token/secret/auth/signature → REDACTED), request headers minus `authorization`, `proxy-authorization`,
+  `x-api-key`, `x-goog-api-key`, `api-key`, `cookie` and any name matching key|token|secret|password|auth|
+  credential; response headers minus cookies; the client's own API key value is also scrubbed from every
+  stored string. Response bodies are read from `response.clone()` in the background (streams are tee'd —
+  the caller's stream is untouched) up to 8 MB per body (`truncated`, original sizes kept). Capture errors
+  are swallowed.
+- Reasons: first exchange 'initial'; `withRetry` marks attempts > 0 'retry' (and notes the SDK error on the
+  failed attempt); `runStructured` notes the parse/zod error + first 2 KB of model text on the attempt and
+  marks the next one 'repair'; the OpenAI client marks json_schema→json_object→prompt, temperature-rejected
+  and stream_options re-sends 'fallback'. An error thrown after a successful exchange (refusal, max_tokens)
+  is noted on the last attempt. `StructuredOutputError` messages (→ request log `error`) include the first
+  2 KB of the final model output and the first attempt's error.
+- After the request finishes (not awaited by the caller): wait ≤ 30 s for bodies, then keep per
+  `settings.diagnostics.capturePayloads`: 'off' nothing; 'failures' (default) if status ≠ ok, retries > 0,
+  any attempt is retry/repair/fallback, has an error or an HTTP status ≥ 400; 'all' always. Stored gzip'd,
+  `payload_count` set, row re-published. Size cap `maxPayloadMB` (default 500, compressed): the total is
+  tracked incrementally (re-read every 50 stores); over the cap, the oldest requests' payloads are pruned
+  to 90% of it. `flushPayloadWrites()` awaits pending writes (tests).
+- `payloads.ts`: `shouldKeep`, `storePayloads(requestId, exchanges, maxMB)`, `prunePayloads(maxBytes)`,
+  `purgePayloads()`, `listPayloads(requestId): LlmPayload[]`, `payloadStats()`, `normalizeDiagnostics`.
+  `requestLog.requestBundle(id)` builds the debug bundle.
+
 Wired in: `engine/grading.ts` (purpose grade: judge, rubric, document, criterion), `engine/compile.ts`
 (compile: rubric, criterion), `engine/chat.ts` (chat: rubric; one row per round), provider
 `/connect` + `/test` routes (provider-test). Test-injected clients (`gradeCell({client})`,
@@ -256,8 +296,19 @@ filterOpenAiModels / isOpenAiChatModel   // pure, unit-tested
   (`cacheablePrefix`), structured output via a forced single tool or native JSON schema output.
 - OpenAI: `response_format: { type: 'json_schema', strict: true }` (or Responses API equivalent).
 - Gemini: `responseMimeType: 'application/json'` + `responseJsonSchema`.
-- OpenAI-compatible (Ollama, vLLM, LM Studio, llama.cpp): try json_schema, fall back to `json_object`
-  - schema-in-prompt + zod validation with one repair retry.
+- OpenAI-compatible (Ollama, vLLM, LM Studio, llama.cpp): `ProviderConfig.structuredOutput` picks the mode
+  (schema always also in the prompt; zod validation with one repair retry):
+  - 'json_schema': `response_format: {type:'json_schema', json_schema:{name, schema: strictify(…), strict:true}}`,
+    never degrades (server errors surface as-is). 'json_object' / 'prompt': that mode only.
+  - 'auto' (default): json_schema → json_object → prompt, stepping down ONLY when the server clearly rejects
+    the mode (`isModeRejected`: 400/404/415/422 whose message mentions response_format/json_schema/schema/
+    strict/unsupported — never 429/5xx/timeouts) or answers empty content with finish_reason ≠ 'length' and no
+    reasoning. Step-downs last `STEP_DOWN_MS` (15 min, per client), then json_schema is tried again; each is a
+    'fallback' attempt with a note on the rejected one.
+  - Empty content with finish_reason 'length' or reasoning-only output → clear error (output token limit /
+    reasoning; suggests a larger max output or a non-reasoning model), in every mode.
+  - A final validation error names the mode used ("(structured-output mode: …)").
+  - Hosted 'openai' ignores the field (always strict json_schema).
 - `DEFAULT_MODELS` is only a hint; judges pick from their provider's exposed models.
 - Token usage per provider (→ `TokenUsage`):
   - Anthropic: inputTokens = input_tokens + cache_read_input_tokens + cache_creation_input_tokens;
@@ -342,8 +393,10 @@ measure changes.
 ### HTTP API (server agent) — JSON, under `src/routes/api/`
 
 ```
-GET/POST        /api/providers              POST {label, kind, baseUrl?, apiKey?, maxConcurrency? (int 1..32)} → 201 PublicProviderConfig
-GET/PATCH/DELETE /api/providers/[id]        PATCH {label?, kind?, baseUrl?, apiKey? (null clears, omitted keeps), exposedModels?, maxConcurrency?}
+GET/POST        /api/providers              POST {label, kind, baseUrl?, apiKey?, maxConcurrency? (int 1..32), structuredOutput?
+                                            ('auto' default | 'json_schema' | 'json_object' | 'prompt')} → 201 PublicProviderConfig
+GET/PATCH/DELETE /api/providers/[id]        PATCH {label?, kind?, baseUrl?, apiKey? (null clears, omitted keeps), exposedModels?, maxConcurrency?,
+                                            structuredOutput?}
                                             DELETE → 204 | 409 if judges or the assistant use it
                                             (un-exposing a model used by a judge or the assistant → 409;
                                             assistant usage is named "the assistant (Settings → Assistant)")
@@ -358,8 +411,10 @@ GET/POST        /api/judges                 POST {label, providerId, model, enab
 GET/PATCH/DELETE /api/judges/[id]           PATCH: any of the POST fields → {judge: PublicJudgeConfig, staleCells: number}
                                             (staleCells = this judge's done grades, across all rubrics, now stale)
 POST            /api/judges/[id]/duplicate  → 201 PublicJudgeConfig (label + " (copy)", same provider/model/persona, enabled)
-GET/PATCH       /api/settings               GET → AppSettings. PATCH {assistant?: Partial<AssistantConfig>, globalConcurrency?,
-                                            disagreementThreshold?} → AppSettings; assistant fields merged; 400 unless
+GET/PATCH       /api/settings               GET → AppSettings. PATCH {assistant?: Partial<AssistantConfig>, diagnostics?:
+                                            Partial<DiagnosticsSettings> (capturePayloads off|failures|all, maxPayloadMB
+                                            int 10..10000; missing on read → defaults failures/500), globalConcurrency?,
+                                            disagreementThreshold?} → AppSettings; assistant + diagnostics fields merged; 400 unless
                                             providerId exists and model ∈ its exposedModels; temperature 0..1; systemPrompt
                                             ≤ 20000 chars; providerId: null clears provider+model; a provider change without
                                             model keeps the model only if the new provider exposes it (else null).
@@ -386,6 +441,7 @@ GET/POST        /api/rubrics/[id]/chat      POST {text} → starts turn, returns
 POST            /api/proposals/[id]/apply   POST /api/proposals/[id]/reject
 GET/DELETE      /api/activity               GET ?limit (1..1000, default 100) &before=<nextCursor> &purpose &providerId &judgeId
                                             &rubricId &documentId &criterionId &status &since &until (ISO; started_at ≥ since, < until)
+                                            &hasPayloads (1|true → payload_count > 0, 0|false → = 0; also on /summary)
                                             → {requests: LlmRequestLog[] (newest first, with rubricName/documentName/
                                             criterionTitle resolved by LEFT JOIN — null once deleted), nextCursor:
                                             '<startedAt>|<id>' | null (a bare ISO startedAt is accepted too)}.
@@ -397,6 +453,14 @@ GET             /api/activity/summary       same filters (+ tzOffset minutes for
                                             cacheWriteTokens + cancelled; null token figures count as 0 in sums;
                                             labels are those of each group's most recent row.
 GET             /api/activity/events        SSE of ActivityEvent (insert + update of each request; heartbeat 15s)
+GET             /api/activity/[id]          → LlmRequestLog (with payloadCount) | 404
+GET             /api/activity/[id]/payloads → LlmPayload[] (decompressed, by attempt) | 404 if the request is unknown
+GET             /api/activity/[id]/bundle   → attachment `evalbot-request-<id>.json`: {exportedAt, app: {name, version},
+                                            request: LlmRequestLog, payloads: LlmPayload[], provider: {id, kind, label,
+                                            baseUrl (scheme://host/path only)}}; never keys
+GET             /api/activity/stats/payloads → {count, compressedBytes, requests}
+DELETE          /api/activity/payloads      purge every captured payload (log rows stay, payloadCount → 0) → 204
+                                            (DELETE /api/activity also removes payloads)
 GET             /api/rubrics/[id]/export?format=csv|json
 POST            /api/rubrics/import         (JSON rubric; rubric.defaultLevels + criteria[].levelsMode optional — older
                                             exports get the generic defaults and 'inherit' iff levels/scale equal them)

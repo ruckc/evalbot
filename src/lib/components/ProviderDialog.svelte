@@ -12,12 +12,18 @@
 		toasts
 	} from '@ruckc/truss-ui';
 	import { untrack } from 'svelte';
-	import { api, errorMessage, type ProviderTestResult } from '#lib/client/api';
+	import {
+		api,
+		errorMessage,
+		type ProviderTestResult,
+		type StructuredOutputMode
+	} from '#lib/client/api';
 	import {
 		LOCAL_BASE_URL,
 		defaultProviderLabel,
 		envVar,
-		providerKinds
+		providerKinds,
+		structuredOutputOptions
 	} from '#lib/client/providers';
 	import type { ProviderKind, PublicProviderConfig } from '#lib/types';
 
@@ -41,6 +47,7 @@
 	let clearKey = $state(false);
 	let maxConcurrency = $state<number | null>(4);
 	let concurrencyTouched = $state(false);
+	let structuredOutput = $state<StructuredOutputMode>('auto');
 	let saving = $state(false);
 	let error = $state<string | null>(null);
 	let testing = $state(false);
@@ -62,6 +69,7 @@
 		clearKey = false;
 		maxConcurrency = p?.maxConcurrency ?? defaultConcurrency(kind);
 		concurrencyTouched = !!p;
+		structuredOutput = p?.structuredOutput ?? 'auto';
 		error = null;
 		testResult = null;
 	}
@@ -135,12 +143,14 @@
 		error = null;
 		const parallel = Math.min(32, Math.max(1, Math.round(maxConcurrency ?? 1)));
 		const key = apiKey.trim() ? { apiKey: apiKey.trim() } : clearKey ? { apiKey: null } : {};
+		const so = isLocal ? { structuredOutput } : {};
 		try {
 			if (provider) {
 				const saved = await api.updateProvider(provider.id, {
 					label: label.trim(),
 					baseUrl: baseUrl.trim() || null,
 					maxConcurrency: parallel,
+					...so,
 					...key
 				});
 				toasts.success(`Saved ${saved.label}`);
@@ -151,6 +161,7 @@
 					kind,
 					baseUrl: baseUrl.trim() || null,
 					maxConcurrency: parallel,
+					...so,
 					...key
 				});
 				try {
@@ -238,6 +249,16 @@
 			allowEmpty={false}
 			hint="Shared by every judge using this provider. Use 1 for a local GPU server; raise for hosted APIs within your rate limits."
 		/>
+		{#if isLocal}
+			<Select
+				label="Structured output"
+				options={structuredOutputOptions}
+				bind:value={structuredOutput}
+			/>
+			<Text size="xs" tone="muted">
+				{structuredOutputOptions.find((o) => o.value === structuredOutput)?.description}
+			</Text>
+		{/if}
 		<div class="test">
 			<Button variant="outlined" icon="zap" loading={testing} onclick={testConnection}>
 				Test connection

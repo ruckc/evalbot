@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { RequestHandler } from './$types';
 import * as repo from '#lib/server/repo';
 import { body, respond } from '#lib/server/http';
+import { PAYLOAD_MB_MAX, PAYLOAD_MB_MIN } from '#lib/server/payloads';
 
 const assistantSchema = z
 	.object({
@@ -14,8 +15,16 @@ const assistantSchema = z
 	})
 	.partial();
 
+const diagnosticsSchema = z
+	.object({
+		capturePayloads: z.enum(['off', 'failures', 'all']),
+		maxPayloadMB: z.number().int().min(PAYLOAD_MB_MIN).max(PAYLOAD_MB_MAX)
+	})
+	.partial();
+
 const patchSchema = z.object({
 	assistant: assistantSchema.optional(),
+	diagnostics: diagnosticsSchema.optional(),
 	globalConcurrency: z.number().int().min(1).max(64).optional(),
 	disagreementThreshold: z.number().min(0).max(1).optional()
 });
@@ -24,8 +33,9 @@ const patchSchema = z.object({
 export const GET: RequestHandler = () => respond(() => json(repo.getSettings()));
 
 /**
- * { assistant?: Partial<AssistantConfig>, globalConcurrency?, disagreementThreshold? } → AppSettings.
- * Assistant fields are merged; the repo validates provider/model (400). providerId: null clears both.
+ * { assistant?: Partial<AssistantConfig>, diagnostics?: Partial<DiagnosticsSettings>, globalConcurrency?,
+ * disagreementThreshold? } → AppSettings. Assistant and diagnostics fields are merged
+ * (capturePayloads off|failures|all, maxPayloadMB integer 10..10000); the repo validates provider/model (400). providerId: null clears both.
  */
 export const PATCH: RequestHandler = ({ request }) =>
 	respond(async () => json(repo.updateSettings(await body(request, patchSchema))));

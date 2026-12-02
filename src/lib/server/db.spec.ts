@@ -193,8 +193,9 @@ describe('migration v2 → v3 (judge personas, per-provider concurrency)', () =>
 					updatedAt: t
 				});
 			const d = db();
-			// rewind to the v2 schema (undo v7, v6, v5, then v3)
+			// rewind to the v2 schema (undo v9, v8, v7, v6, v5, then v3)
 			d.exec(`
+			DROP TABLE llm_payloads;
 			ALTER TABLE rubrics DROP COLUMN default_levels;
 			ALTER TABLE criteria DROP COLUMN levels_mode;
 			DROP TABLE llm_requests;
@@ -209,6 +210,7 @@ describe('migration v2 → v3 (judge personas, per-provider concurrency)', () =>
 			DROP INDEX grades_judge;
 			ALTER TABLE grades DROP COLUMN judge_hash;
 			ALTER TABLE providers DROP COLUMN max_concurrency;
+			ALTER TABLE providers DROP COLUMN structured_output;
 			PRAGMA user_version = 2;
 			`);
 			closeDb();
@@ -469,7 +471,7 @@ describe('migration v6 → v7 (default levels + inheritance)', () => {
 		ins.run('label', 'Other label', 0, 4, relabelled, 'h3');
 		ins.run('fewer', 'Fewer', 0, 4, JSON.stringify(DEFAULT_LEVELS.slice(0, 4)), 'h4');
 		ins.run('empty', 'Empty', 0, 4, '[]', 'h5');
-		migrate(d);
+		migrate(d, 7);
 		expect(
 			Number((d.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)
 		).toBe(7);
@@ -493,5 +495,77 @@ describe('migration v6 → v7 (default levels + inheritance)', () => {
 		expect(rows.find((x) => x.id === 'label')!.levels).toBe(relabelled);
 		expect(rows.map((x) => x.hash).sort()).toEqual(['h1', 'h2', 'h3', 'h4', 'h5']);
 		d.close();
+	});
+});
+
+describe('migration v7 → v8 (raw payload capture)', () => {
+	it('adds llm_payloads (cascading with their request) and llm_requests.payload_count = 0', () => {
+		const d = new DatabaseSync(':memory:');
+		d.exec('PRAGMA foreign_keys = ON');
+		migrate(d, 7);
+		d.exec(`INSERT INTO llm_requests (id, started_at, purpose, provider_kind, status)
+			VALUES ('q1', '2026-01-01T00:00:00Z', 'grade', 'openai', 'ok')`);
+		migrate(d, 8);
+		expect(
+			Number((d.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)
+		).toBe(8);
+		expect(d.prepare('SELECT payload_count FROM llm_requests').get()).toEqual({ payload_count: 0 });
+		const cols = (d.prepare('PRAGMA table_info(llm_payloads)').all() as { name: string }[]).map(
+			(c) => c.name
+		);
+		expect(cols).toEqual([
+			'request_id',
+			'attempt',
+			'reason',
+			'method',
+			'url',
+			'request_headers',
+			'request_body',
+			'response_status',
+			'response_headers',
+			'response_body',
+			'error',
+			'started_at',
+			'duration_ms',
+			'request_bytes',
+			'response_bytes',
+			'truncated',
+			'stored_bytes'
+		]);
+		d.exec(`INSERT INTO llm_payloads (request_id, attempt, reason, method, url, started_at)
+			VALUES ('q1', 1, 'initial', 'POST', 'http://x', '2026-01-01T00:00:00Z')`);
+		d.exec(`DELETE FROM llm_requests WHERE id = 'q1'`);
+		expect(d.prepare('SELECT COUNT(*) AS n FROM llm_payloads').get()).toEqual({ n: 0 });
+		d.close();
+	});
+});
+
+describe('migration v8 → v9 (structured-output mode)', () => {
+	it("gives every provider structuredOutput 'auto' and judges carry it", () => {
+		const d = new DatabaseSync(':memory:');
+		migrate(d, 8);
+		d.exec(`INSERT INTO providers (id, label, kind, base_url, created_at)
+			VALUES ('p', 'Local', 'openai-compatible', 'http://x/v1', 't')`);
+		migrate(d, 9);
+		expect(d.prepare('SELECT structured_output FROM providers').get()).toEqual({
+			structured_output: 'auto'
+		});
+		d.close();
+	});
+
+	it('round-trips through the repo (create, patch, judge denormalization)', () => {
+		const p = repo.createProvider({
+			label: 'SO',
+			kind: 'openai-compatible',
+			baseUrl: 'http://x/v1',
+			exposedModels: ['m']
+		});
+		expect(p.structuredOutput).toBe('auto');
+		expect(repo.updateProvider(p.id, { structuredOutput: 'json_schema' }).structuredOutput).toBe(
+			'json_schema'
+		);
+		const j = repo.createJudge({ label: 'SOJ', providerId: p.id, model: 'm' });
+		expect(repo.getJudge(j.id)!.structuredOutput).toBe('json_schema');
+		expect(repo.toPublicProvider(repo.getProvider(p.id)!).structuredOutput).toBe('json_schema');
 	});
 });

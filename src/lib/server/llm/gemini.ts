@@ -8,6 +8,7 @@ import {
 import type { JudgeConfig, TokenUsage } from '#lib/types';
 import { runStructured, toJsonSchema } from './json';
 import { withRetry } from './retry';
+import { captureFetch } from './capture';
 import { addUsage } from './types';
 import type {
 	ChatRequest,
@@ -22,9 +23,16 @@ import type {
 const PROVIDER = 'gemini';
 
 export function geminiSdk(judge: Connection): GoogleGenAI {
+	const apiKey =
+		judge.apiKey || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || undefined;
 	return new GoogleGenAI({
-		apiKey: judge.apiKey || process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || undefined,
-		...(judge.baseUrl ? { httpOptions: { baseUrl: judge.baseUrl } } : {})
+		apiKey,
+		httpOptions: {
+			...(judge.baseUrl ? { baseUrl: judge.baseUrl } : {}),
+			// Raw payload capture (diagnostics). The SDK skips its no-timeout undici dispatcher when a
+			// custom fetch is given, so the wrapper re-adds the same one.
+			fetch: captureFetch({ secrets: [apiKey], noTimeoutDispatcher: true })
+		}
 	});
 }
 

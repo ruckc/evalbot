@@ -31,7 +31,8 @@ export function resolveAssistant(): JudgeConfig {
 		createdAt: '',
 		provider: p.kind,
 		baseUrl: p.baseUrl,
-		apiKey: p.apiKey
+		apiKey: p.apiKey,
+		structuredOutput: p.structuredOutput
 	};
 }
 

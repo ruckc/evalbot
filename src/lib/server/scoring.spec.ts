@@ -176,6 +176,7 @@ describe('computeMatrix', () => {
 	});
 	const settings: AppSettings = {
 		assistant: DEFAULT_ASSISTANT,
+		diagnostics: { capturePayloads: 'failures', maxPayloadMB: 500 },
 		globalConcurrency: 4,
 		disagreementThreshold: 0.2
 	};

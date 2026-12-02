@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import type { SQLInputValue, SQLOutputValue } from 'node:sqlite';
 import type {
+	DiagnosticsSettings,
 	AppSettings,
 	AssistantConfig,
 	Assumption,
@@ -32,6 +33,12 @@ import { authoredHash, criterionHash, judgeConfigHash, measureId } from './hash'
 import { DEFAULT_PERSONA, STANCES } from '#lib/personas';
 import { DEFAULT_ASSISTANT } from '#lib/assistant';
 import { publish } from './events';
+import {
+	DEFAULT_DIAGNOSTICS,
+	normalizeDiagnostics,
+	PAYLOAD_MB_MAX,
+	PAYLOAD_MB_MIN
+} from './payloads';
 import { ENV_KEYS } from './llm/env';
 import {
 	copyLevels,
@@ -98,11 +105,20 @@ function rowToProvider(r: Row): ProviderConfig {
 		availableModels: j<ModelInfo[]>(r.available_models, []),
 		exposedModels: j<string[]>(r.exposed_models, []),
 		maxConcurrency: Number(r.max_concurrency) || defaultProviderConcurrency(r.kind as ProviderKind),
+		structuredOutput: structuredOutputOf(r.structured_output),
 		status: (str(r.status) ?? 'unknown') as ProviderConfig['status'],
 		lastError: str(r.last_error),
 		modelsFetchedAt: str(r.models_fetched_at),
 		createdAt: txt(r.created_at)
 	};
+}
+
+export const STRUCTURED_OUTPUT_MODES = ['auto', 'json_schema', 'json_object', 'prompt'] as const;
+
+function structuredOutputOf(v: unknown): ProviderConfig['structuredOutput'] {
+	return (STRUCTURED_OUTPUT_MODES as readonly unknown[]).includes(v)
+		? (v as ProviderConfig['structuredOutput'])
+		: 'auto';
 }
 
 /** Default ProviderConfig.maxConcurrency: 1 for local (openai-compatible) servers, 4 for hosted APIs. */
@@ -112,11 +128,11 @@ export function defaultProviderConcurrency(kind: ProviderKind): number {
 
 function writeProvider(p: ProviderConfig): void {
 	run(
-		`INSERT INTO providers (id,label,kind,base_url,api_key,available_models,exposed_models,max_concurrency,status,last_error,models_fetched_at,created_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+		`INSERT INTO providers (id,label,kind,base_url,api_key,available_models,exposed_models,max_concurrency,structured_output,status,last_error,models_fetched_at,created_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(id) DO UPDATE SET label=excluded.label, kind=excluded.kind, base_url=excluded.base_url,
 		   api_key=excluded.api_key, available_models=excluded.available_models, exposed_models=excluded.exposed_models,
-		   max_concurrency=excluded.max_concurrency, status=excluded.status, last_error=excluded.last_error, models_fetched_at=excluded.models_fetched_at`,
+		   max_concurrency=excluded.max_concurrency, structured_output=excluded.structured_output, status=excluded.status, last_error=excluded.last_error, models_fetched_at=excluded.models_fetched_at`,
 		p.id,
 		p.label,
 		p.kind,
@@ -125,6 +141,7 @@ function writeProvider(p: ProviderConfig): void {
 		JSON.stringify(p.availableModels),
 		JSON.stringify(p.exposedModels),
 		p.maxConcurrency,
+		p.structuredOutput,
 		p.status,
 		p.lastError,
 		p.modelsFetchedAt,
@@ -173,6 +190,8 @@ export interface ProviderInput {
 	exposedModels?: string[];
 	/** Default: defaultProviderConcurrency(kind). */
 	maxConcurrency?: number;
+	/** Default 'auto'. */
+	structuredOutput?: ProviderConfig['structuredOutput'];
 }
 
 export function createProvider(input: ProviderInput): ProviderConfig {
@@ -188,6 +207,7 @@ export function createProvider(input: ProviderInput): ProviderConfig {
 		availableModels: [],
 		exposedModels: dedupe(input.exposedModels ?? []),
 		maxConcurrency: input.maxConcurrency ?? defaultProviderConcurrency(input.kind),
+		structuredOutput: input.structuredOutput ?? 'auto',
 		status: 'unknown',
 		lastError: null,
 		modelsFetchedAt: null,
@@ -205,6 +225,7 @@ export interface ProviderPatch {
 	apiKey?: string | null;
 	exposedModels?: string[];
 	maxConcurrency?: number;
+	structuredOutput?: ProviderConfig['structuredOutput'];
 }
 
 /**
@@ -233,6 +254,7 @@ export function updateProvider(id: string, patch: ProviderPatch): ProviderConfig
 		}
 		if (patch.baseUrl !== undefined) next.baseUrl = patch.baseUrl?.trim() || null;
 		if (patch.maxConcurrency !== undefined) next.maxConcurrency = patch.maxConcurrency;
+		if (patch.structuredOutput !== undefined) next.structuredOutput = patch.structuredOutput;
 		if (patch.apiKey !== undefined) next.apiKey = patch.apiKey || null;
 		if (next.kind === 'openai-compatible' && !next.baseUrl)
 			throw new RepoError('baseUrl is required for openai-compatible providers', 400);
@@ -310,7 +332,8 @@ export function toPublicProvider(p: ProviderConfig): PublicProviderConfig {
 
 // ---------------------------------------------------------------- judges
 
-const JUDGE_SELECT = `SELECT j.*, p.kind AS p_kind, p.base_url AS p_base_url, p.api_key AS p_api_key
+const JUDGE_SELECT = `SELECT j.*, p.kind AS p_kind, p.base_url AS p_base_url, p.api_key AS p_api_key,
+	p.structured_output AS p_structured_output
 	FROM judges j JOIN providers p ON p.id = j.provider_id`;
 
 const STANCE_VALUES = new Set<string>(STANCES.map((x) => x.value));
@@ -345,7 +368,8 @@ function rowToJudge(r: Row): JudgeConfig {
 		createdAt: txt(r.created_at),
 		provider: r.p_kind as ProviderKind,
 		baseUrl: str(r.p_base_url),
-		apiKey: str(r.p_api_key)
+		apiKey: str(r.p_api_key),
+		structuredOutput: structuredOutputOf(r.p_structured_output)
 	};
 	return { ...base, configHash: judgeConfigHash(base) };
 }
@@ -470,6 +494,7 @@ export function toPublicJudge(jc: JudgeConfig, provider?: ProviderConfig): Publi
 
 export const DEFAULT_SETTINGS: AppSettings = {
 	assistant: DEFAULT_ASSISTANT,
+	diagnostics: DEFAULT_DIAGNOSTICS,
 	globalConcurrency: 4,
 	disagreementThreshold: 0.2
 };
@@ -499,6 +524,7 @@ export function getSettings(): AppSettings {
 	const stored = j<Partial<AppSettings>>(r?.value, {});
 	return {
 		assistant: normalizeAssistant(stored.assistant),
+		diagnostics: normalizeDiagnostics(stored.diagnostics), // absent before diagnostics existed
 		globalConcurrency: stored.globalConcurrency ?? DEFAULT_SETTINGS.globalConcurrency,
 		disagreementThreshold: stored.disagreementThreshold ?? DEFAULT_SETTINGS.disagreementThreshold
 	};
@@ -506,6 +532,7 @@ export function getSettings(): AppSettings {
 
 export interface SettingsPatch {
 	assistant?: Partial<AssistantConfig>;
+	diagnostics?: Partial<DiagnosticsSettings>;
 	globalConcurrency?: number;
 	disagreementThreshold?: number;
 }
@@ -517,7 +544,29 @@ export interface SettingsPatch {
  */
 export function updateSettings(patch: SettingsPatch): AppSettings {
 	const cur = getSettings();
-	const next: AppSettings = { ...cur, assistant: { ...cur.assistant } };
+	const next: AppSettings = {
+		...cur,
+		assistant: { ...cur.assistant },
+		diagnostics: { ...cur.diagnostics }
+	};
+	const dp = patch.diagnostics;
+	if (dp?.capturePayloads !== undefined) {
+		if (!['off', 'failures', 'all'].includes(dp.capturePayloads))
+			throw new RepoError("capturePayloads must be 'off', 'failures' or 'all'", 400);
+		next.diagnostics.capturePayloads = dp.capturePayloads;
+	}
+	if (dp?.maxPayloadMB !== undefined) {
+		if (
+			!Number.isInteger(dp.maxPayloadMB) ||
+			dp.maxPayloadMB < PAYLOAD_MB_MIN ||
+			dp.maxPayloadMB > PAYLOAD_MB_MAX
+		)
+			throw new RepoError(
+				`maxPayloadMB must be a whole number between ${PAYLOAD_MB_MIN} and ${PAYLOAD_MB_MAX}`,
+				400
+			);
+		next.diagnostics.maxPayloadMB = dp.maxPayloadMB;
+	}
 	if (patch.globalConcurrency !== undefined) next.globalConcurrency = patch.globalConcurrency;
 	if (patch.disagreementThreshold !== undefined)
 		next.disagreementThreshold = patch.disagreementThreshold;

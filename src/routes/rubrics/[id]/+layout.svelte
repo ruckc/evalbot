@@ -4,6 +4,7 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { resolve } from '$app/paths';
+	import { api } from '#lib/client/api';
 	import ChatPanel from '#lib/components/ChatPanel.svelte';
 	import InlineName from '#lib/components/InlineName.svelte';
 	import { saveEdits } from '#lib/client/edits';
@@ -126,6 +127,15 @@
 				{/if}
 			{/snippet}
 			{#snippet actions()}
+				<Button
+					variant="minimal"
+					icon="download"
+					href={api.exportUrl(live.id, 'json')}
+					download
+					title="Download this rubric as JSON (criteria, levels, assumptions and measures) for re-import"
+				>
+					Export rubric
+				</Button>
 				<Button
 					variant={(narrow.current ? chatOpenNarrow : chatOpen) ? 'tonal' : 'outlined'}
 					icon="chat"

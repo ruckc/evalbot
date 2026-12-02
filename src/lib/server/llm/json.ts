@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { StructuredOutputError, type LlmMessage } from './types';
+import { excerpt, markAttempt, noteAttemptError } from './capture';
 
 type Json = Record<string, unknown>;
 
@@ -96,6 +97,8 @@ export async function runStructured<T>(
 	const first = await call(messages);
 	const r1 = parseStructured(first, schema);
 	if (r1.ok) return r1.value;
+	noteAttemptError(`${r1.error}\n\nModel output (first 2 KB):\n${excerpt(first)}`);
+	markAttempt('repair');
 	const repair: LlmMessage[] = [
 		...messages,
 		{ role: 'assistant', content: first || '(empty response)' },
@@ -103,14 +106,19 @@ export async function runStructured<T>(
 			role: 'user',
 			content:
 				`Your previous response did not match the required JSON schema:\n${r1.error}\n\n` +
-				`Return the corrected, complete JSON object only.`
+				`Return the corrected, complete JSON object only. Keep every field's type exactly as the schema ` +
+				`says: an array of objects stays an array of objects (e.g. [{"score": 0, "description": "…"}], ` +
+				`not ["0: …"]), numbers stay numbers, and no field may be omitted.`
 		}
 	];
 	const second = await call(repair);
 	const r2 = parseStructured(second, schema);
 	if (r2.ok) return r2.value;
+	noteAttemptError(`${r2.error}\n\nModel output (first 2 KB):\n${excerpt(second)}`);
 	throw new StructuredOutputError(
-		`Structured output failed validation after repair: ${r2.error}`,
+		`Structured output failed validation after repair: ${r2.error}\n\n` +
+			`Model output (first 2 KB):\n${excerpt(second)}\n\n` +
+			`First attempt: ${r1.error}`,
 		second
 	);
 }

@@ -473,7 +473,37 @@ export const MIGRATIONS: Migration[] = [
 	CREATE INDEX llm_requests_purpose ON llm_requests(purpose);
 	`,
 	// v7: rubric default performance levels + per-criterion inheritance (levels_mode)
-	migrateV7
+	migrateV7,
+	// v8: raw HTTP payload capture (diagnostics). One row per HTTP exchange (attempt) of a logged request;
+	// bodies are gzip BLOBs; stored_bytes = compressed bodies + header JSON (drives the size cap).
+	// Rows go with their request (ON DELETE CASCADE: log clear / prune).
+	`
+	CREATE TABLE llm_payloads (
+		request_id TEXT NOT NULL REFERENCES llm_requests(id) ON DELETE CASCADE,
+		attempt INTEGER NOT NULL,
+		reason TEXT NOT NULL,
+		method TEXT NOT NULL,
+		url TEXT NOT NULL,
+		request_headers TEXT NOT NULL DEFAULT '{}',
+		request_body BLOB,
+		response_status INTEGER,
+		response_headers TEXT NOT NULL DEFAULT '{}',
+		response_body BLOB,
+		error TEXT,
+		started_at TEXT NOT NULL,
+		duration_ms INTEGER,
+		request_bytes INTEGER NOT NULL DEFAULT 0,
+		response_bytes INTEGER NOT NULL DEFAULT 0,
+		truncated INTEGER NOT NULL DEFAULT 0,
+		stored_bytes INTEGER NOT NULL DEFAULT 0,
+		PRIMARY KEY (request_id, attempt)
+	);
+	CREATE INDEX llm_payloads_started ON llm_payloads(started_at);
+	ALTER TABLE llm_requests ADD COLUMN payload_count INTEGER NOT NULL DEFAULT 0;
+	`,
+	// v9: per-provider structured-output mode (auto | json_schema | json_object | prompt); only used by
+	// openai-compatible providers. Every existing provider keeps today's behaviour ('auto').
+	`ALTER TABLE providers ADD COLUMN structured_output TEXT NOT NULL DEFAULT 'auto';`
 ];
 
 /**

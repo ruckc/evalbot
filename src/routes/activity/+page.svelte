@@ -11,10 +11,12 @@
 		Select,
 		Spinner,
 		Stat,
+		Switch,
 		Table,
 		Tag,
 		Text,
 		Tooltip,
+		Icon,
 		dialogs,
 		toasts,
 		type DateRange
@@ -77,7 +79,7 @@
 	}
 
 	function resetFilters() {
-		setQuery({ purpose: '', provider: '', judge: '', rubric: '', status: '' });
+		setQuery({ purpose: '', provider: '', judge: '', rubric: '', status: '', payloads: '' });
 	}
 
 	let providers = $state<PublicProviderConfig[]>([]);
@@ -309,6 +311,9 @@
 		}
 	}
 
+	/** `hasPayloads` is also applied here, so the view is right even if the server ignores it. */
+	const visibleRows = $derived(filters.hasPayloads ? rows.filter((r) => r.payloadCount > 0) : rows);
+
 	let selectedId = $state<string | null>(null);
 	let drawerOpen = $state(false);
 	const selected = $derived(selectedId ? (rows.find((r) => r.id === selectedId) ?? null) : null);
@@ -424,6 +429,13 @@
 			onchange={(v) => setQuery({ status: v })}
 			fieldClass="filter"
 		/>
+		<div class="switch">
+			<Switch
+				label="Has raw exchanges"
+				checked={query.payloads === '1'}
+				onchange={(v) => setQuery({ payloads: v ? '1' : '' })}
+			/>
+		</div>
 		{#if hasNarrowingFilters(query)}
 			<Button variant="minimal" size="sm" icon="cross" onclick={resetFilters}>Reset</Button>
 		{/if}
@@ -470,7 +482,7 @@
 		<EmptyState
 			icon="chart"
 			title="No LLM requests yet"
-			description="Every call EvalBot makes to a model is logged here: grading, compiling criteria into measures, assistant chat and provider connection tests. Each entry records the provider, model and judge, the rubric, submission and criterion it was for, its duration, retries and errors, and the token usage the provider reports (input, cached, output and reasoning). Prompts and responses are not stored."
+			description="Every call EvalBot makes to a model is logged here: grading, compiling criteria into measures, assistant chat and provider connection tests. Each entry records the provider, model and judge, the rubric, submission and criterion it was for, its duration, retries and errors, and the token usage the provider reports (input, cached, output and reasoning). Raw prompts and responses are kept only for the requests chosen under Settings → Diagnostics (by default, failed or retried ones)."
 		/>
 	{:else}
 		<div class="stack">
@@ -573,10 +585,10 @@
 			<Panel title="Requests">
 				{#snippet actions()}
 					<Text tone="muted" size="sm">
-						{rows.length}{nextCursor ? '+' : ''} shown · newest first
+						{visibleRows.length}{nextCursor ? '+' : ''} shown · newest first
 					</Text>
 				{/snippet}
-				{#if rows.length === 0 && pending.length === 0}
+				{#if visibleRows.length === 0 && pending.length === 0}
 					<EmptyState
 						icon="filter"
 						title="No requests match"
@@ -621,6 +633,7 @@
 								'Judge',
 								'Context',
 								'Status · HTTP',
+								{ header: 'Raw', width: '3rem', align: 'center' },
 								{ header: 'Duration', align: 'end' },
 								'Retries',
 								{ header: 'Input', align: 'end' },
@@ -628,7 +641,7 @@
 								{ header: 'Output', align: 'end' }
 							]}
 						>
-							{#each rows as r (r.id)}
+							{#each visibleRows as r (r.id)}
 								{@const ctx = contextParts(r)}
 								<tr
 									class="row"
@@ -690,6 +703,22 @@
 										{/if}
 										{#if r.httpStatus !== null}
 											<span class="muted http">{r.httpStatus}</span>
+										{/if}
+									</td>
+									<td class="raw">
+										{#if r.payloadCount > 0}
+											<Tooltip
+												text={`Raw request/response captured (${r.payloadCount} attempt${r.payloadCount === 1 ? '' : 's'})`}
+											>
+												<span
+													class="raw-icon"
+													role="img"
+													aria-label={`Raw request/response captured (${r.payloadCount} attempt${r.payloadCount === 1 ? '' : 's'})`}
+												>
+													<Icon name="code" size={16} />
+													{#if r.payloadCount > 1}<span class="raw-n">{r.payloadCount}</span>{/if}
+												</span>
+											</Tooltip>
 										{/if}
 									</td>
 									<td class="n">{duration(r.durationMs)}</td>
@@ -807,6 +836,24 @@
 	.open:focus-visible {
 		outline: 2px solid var(--tr-primary);
 		outline-offset: 2px;
+	}
+	.switch {
+		display: flex;
+		align-items: center;
+		min-height: 2rem;
+	}
+	.raw {
+		text-align: center;
+	}
+	.raw-icon {
+		display: inline-flex;
+		align-items: center;
+		gap: 2px;
+		color: var(--tr-primary-text);
+	}
+	.raw-n {
+		font-size: var(--tr-text-xs);
+		font-variant-numeric: tabular-nums;
 	}
 	.n {
 		text-align: end;

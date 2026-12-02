@@ -7,6 +7,8 @@
 		NumberInput,
 		Page,
 		Panel,
+		ProgressBar,
+		SegmentedControl,
 		Select,
 		Spinner,
 		Stack,
@@ -24,13 +26,21 @@
 	import JudgeDialog from '#lib/components/JudgeDialog.svelte';
 	import ModelPicker from '#lib/components/ModelPicker.svelte';
 	import ProviderDialog from '#lib/components/ProviderDialog.svelte';
-	import { api, errorMessage } from '#lib/client/api';
+	import { api, errorMessage, type PayloadStats } from '#lib/client/api';
+	import { bytes } from '#lib/client/payloads';
 	import { personaName, stanceIntent, stanceLabel } from '#lib/client/personas';
-	import { formatContext, kindLabel, modelName } from '#lib/client/providers';
+	import {
+		formatContext,
+		kindLabel,
+		modelName,
+		structuredOutputOptions,
+		structuredOutputTag
+	} from '#lib/client/providers';
 	import { ASSISTANT_PROMPT_PRESETS, DEFAULT_ASSISTANT, assistantPreset } from '#lib/assistant';
 	import type {
 		AppSettings,
 		AssistantConfig,
+		DiagnosticsSettings,
 		PublicJudgeConfig,
 		PublicProviderConfig
 	} from '#lib/types';
@@ -64,7 +74,29 @@
 	let disagreementThreshold = $state<number | null>(0.15);
 	let savingSettings = $state(false);
 
+	// Diagnostics draft
+	const DEFAULT_DIAGNOSTICS: DiagnosticsSettings = {
+		capturePayloads: 'failures',
+		maxPayloadMB: 500
+	};
+	let dCapture = $state<string>(DEFAULT_DIAGNOSTICS.capturePayloads);
+	let dMaxMB = $state<number | null>(DEFAULT_DIAGNOSTICS.maxPayloadMB);
+	let savingDiagnostics = $state(false);
+	let purging = $state(false);
+	let payloadStats = $state<PayloadStats | null>(null);
+	let statsError = $state<string | null>(null);
+
+	async function loadStats() {
+		try {
+			payloadStats = await api.payloadStats();
+			statsError = null;
+		} catch (e) {
+			statsError = errorMessage(e);
+		}
+	}
+
 	async function load() {
+		void loadStats();
 		loading = true;
 		loadError = null;
 		try {
@@ -96,8 +128,17 @@
 	const savedAssistant = $derived<AssistantConfig>(settings?.assistant ?? DEFAULT_ASSISTANT);
 
 	/** Each panel's draft is reset on its own save, so saving one keeps unsaved edits in the other. */
-	function setSettings(s: AppSettings, which: 'all' | 'assistant' | 'grading' = 'all') {
+	function setSettings(
+		s: AppSettings,
+		which: 'all' | 'assistant' | 'grading' | 'diagnostics' = 'all'
+	) {
 		settings = s;
+		if (which === 'all' || which === 'diagnostics') {
+			const d = { ...DEFAULT_DIAGNOSTICS, ...s.diagnostics };
+			dCapture = d.capturePayloads;
+			dMaxMB = d.maxPayloadMB;
+		}
+		if (which === 'diagnostics') return;
 		if (which !== 'grading') {
 			const a = s.assistant ?? DEFAULT_ASSISTANT;
 			aProviderId = a.providerId;
@@ -116,6 +157,14 @@
 		!!settings &&
 			(globalConcurrency !== settings.globalConcurrency ||
 				disagreementThreshold !== settings.disagreementThreshold)
+	);
+	const savedDiagnostics = $derived<DiagnosticsSettings>({
+		...DEFAULT_DIAGNOSTICS,
+		...settings?.diagnostics
+	});
+	const diagnosticsDirty = $derived(
+		!!settings &&
+			(dCapture !== savedDiagnostics.capturePayloads || dMaxMB !== savedDiagnostics.maxPayloadMB)
 	);
 	const assistantDirty = $derived(
 		!!settings &&
@@ -421,9 +470,66 @@
 			savingSettings = false;
 		}
 	}
+
+	// ---------- diagnostics ----------
+
+	const CAPTURE_HINT: Record<string, string> = {
+		off: 'No raw requests or responses are stored. Token counts and errors are still logged.',
+		failures:
+			'Failures only keeps requests that errored, retried or needed a repair attempt — enough to debug structured-output parsing errors.',
+		all: 'Every LLM request and response is stored (grading, compile, chat, provider tests). Uses the most space.'
+	};
+
+	async function saveDiagnostics() {
+		savingDiagnostics = true;
+		try {
+			setSettings(
+				await api.updateSettings({
+					diagnostics: {
+						capturePayloads: dCapture as DiagnosticsSettings['capturePayloads'],
+						maxPayloadMB: Math.min(10000, Math.max(10, Math.round(dMaxMB ?? 500)))
+					}
+				}),
+				'diagnostics'
+			);
+			toasts.success('Diagnostics settings saved');
+			void loadStats();
+		} catch (e) {
+			toasts.danger(errorMessage(e));
+		} finally {
+			savingDiagnostics = false;
+		}
+	}
+
+	async function purgePayloads() {
+		const ok = await dialogs.confirm(
+			'Delete every captured raw request and response? The activity log (timing, tokens, errors) stays. This cannot be undone.',
+			{ title: 'Purge captured payloads', intent: 'danger', okLabel: 'Purge' }
+		);
+		if (!ok) return;
+		purging = true;
+		try {
+			await api.purgePayloads();
+			toasts.success('Captured payloads purged');
+			await loadStats();
+		} catch (e) {
+			toasts.danger(errorMessage(e));
+		} finally {
+			purging = false;
+		}
+	}
+
+	const usagePercent = $derived(
+		payloadStats && savedDiagnostics.maxPayloadMB > 0
+			? (payloadStats.compressedBytes / (savedDiagnostics.maxPayloadMB * 1024 * 1024)) * 100
+			: 0
+	);
 </script>
 
-<Page title="Settings" subtitle="LLM providers, judges, the refinement assistant and grading">
+<Page
+	title="Settings"
+	subtitle="LLM providers, judges, the refinement assistant, grading and diagnostics"
+>
 	{#if loading}
 		<div class="center"><Spinner label="Loading settings" /></div>
 	{:else if loadError}
@@ -499,6 +605,15 @@
 												save={(v: string) => renameProvider(p, v)}
 											/>
 											<Text as="div" size="xs" tone="muted">{kindLabel[p.kind]}</Text>
+											{#if p.kind === 'openai-compatible' && p.structuredOutput && structuredOutputTag[p.structuredOutput]}
+												<Tooltip
+													text={`Structured output: ${structuredOutputOptions.find((o) => o.value === p.structuredOutput)?.label ?? p.structuredOutput}`}
+												>
+													<Tag size="sm" variant="outlined" intent="accent">
+														{structuredOutputTag[p.structuredOutput]}
+													</Tag>
+												</Tooltip>
+											{/if}
 											{#if p.baseUrl}
 												<Text as="div" size="xs" mono tone="muted" wrap="anywhere">
 													{p.baseUrl}
@@ -859,6 +974,91 @@
 							</div>
 						</div>
 					</Panel>
+
+					<div id="diagnostics">
+						<Panel
+							title="Diagnostics"
+							subtitle="Capture raw HTTP requests and responses of LLM calls for debugging (Activity tab)"
+						>
+							<div class="form">
+								<SegmentedControl
+									label="Capture raw exchanges"
+									options={[
+										{ value: 'off', label: 'Off' },
+										{ value: 'failures', label: 'Failures only' },
+										{ value: 'all', label: 'All requests' }
+									]}
+									bind:value={dCapture}
+								/>
+								<Text size="sm" tone="muted">{CAPTURE_HINT[dCapture]}</Text>
+								<div class="cap">
+									<NumberInput
+										label="Storage cap (MB)"
+										bind:value={dMaxMB}
+										min={10}
+										max={10000}
+										step={10}
+										hint="Compressed size; the oldest captures are pruned first"
+									/>
+								</div>
+								<div class="usage">
+									{#if payloadStats}
+										<Text size="sm">
+											{bytes(payloadStats.compressedBytes)} in {payloadStats.requests}
+											request{payloadStats.requests === 1 ? '' : 's'}
+											<Text as="span" size="sm" tone="muted">
+												({payloadStats.count} exchange{payloadStats.count === 1 ? '' : 's'}, cap
+												{savedDiagnostics.maxPayloadMB} MB)
+											</Text>
+										</Text>
+										<ProgressBar
+											role="meter"
+											size="sm"
+											value={Math.min(100, usagePercent)}
+											intent={usagePercent > 90 ? 'warning' : 'primary'}
+											label="Captured payload storage"
+											valueText={`${bytes(payloadStats.compressedBytes)} of ${savedDiagnostics.maxPayloadMB} MB`}
+										/>
+									{:else if statsError}
+										<Text size="sm" tone="danger">Could not read storage usage: {statsError}</Text>
+									{:else}
+										<Spinner size={16} label="Loading storage usage" />
+									{/if}
+								</div>
+								<Text size="xs" tone="muted">
+									Captured bodies include the submission text sent to the model. They stay in
+									EvalBot's local database and are never sent anywhere; credential headers (API
+									keys, authorization) are never stored.
+								</Text>
+								<Cluster gap={3} align="center">
+									<Button
+										variant="filled"
+										intent="primary"
+										icon="save"
+										disabled={!diagnosticsDirty}
+										loading={savingDiagnostics}
+										onclick={saveDiagnostics}
+									>
+										Save diagnostics
+									</Button>
+									<Button
+										variant="outlined"
+										intent="danger"
+										icon="trash"
+										loading={purging}
+										disabled={!payloadStats?.count}
+										disabledReason="Nothing captured"
+										onclick={purgePayloads}
+									>
+										Purge captured payloads
+									</Button>
+									{#if diagnosticsDirty}
+										<Text size="sm" tone="muted">Unsaved changes</Text>
+									{/if}
+								</Cluster>
+							</div>
+						</Panel>
+					</div>
 				</Stack>
 			</div>
 		</div>
@@ -952,6 +1152,15 @@
 		overflow: hidden;
 		max-width: 18rem;
 		margin-top: var(--tr-space-1);
+	}
+	.cap {
+		max-width: 20rem;
+	}
+	.usage {
+		display: flex;
+		flex-direction: column;
+		gap: var(--tr-space-2);
+		max-width: 32rem;
 	}
 	.num {
 		text-align: end;

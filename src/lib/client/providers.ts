@@ -1,6 +1,6 @@
 // Client-side metadata and formatting helpers for LLM providers.
 
-import type { ModelInfo, ProviderKind, PublicProviderConfig } from '#lib/types';
+import type { ModelInfo, ProviderConfig, ProviderKind, PublicProviderConfig } from '#lib/types';
 
 export const providerKinds: { value: ProviderKind; label: string; description: string }[] = [
 	{ value: 'anthropic', label: 'Anthropic', description: 'Claude models' },
@@ -53,3 +53,40 @@ export function findModel(p: PublicProviderConfig, id: string): ModelInfo | unde
 export function modelName(p: PublicProviderConfig | undefined, id: string): string {
 	return (p && findModel(p, id)?.displayName) || id;
 }
+
+/** Structured-output modes of an OpenAI-compatible provider (Select options). */
+export const structuredOutputOptions: {
+	value: ProviderConfig['structuredOutput'];
+	label: string;
+	description: string;
+}[] = [
+	{
+		value: 'auto',
+		label: 'Auto (recommended unless your server says otherwise)',
+		description:
+			'Strict JSON schema first; steps down to JSON object, then schema-in-prompt only when the server rejects the mode'
+	},
+	{
+		value: 'json_schema',
+		label: 'JSON schema, strict',
+		description: 'Always send response_format json_schema with strict=true; never fall back'
+	},
+	{
+		value: 'json_object',
+		label: 'JSON object',
+		description: 'response_format json_object, with the schema in the prompt'
+	},
+	{
+		value: 'prompt',
+		label: 'Schema in prompt only',
+		description: 'No response_format; the schema is described in the prompt'
+	}
+];
+
+/** Short tag text for a non-default structured-output mode. */
+export const structuredOutputTag: Record<ProviderConfig['structuredOutput'], string | null> = {
+	auto: null,
+	json_schema: 'strict schema',
+	json_object: 'JSON object',
+	prompt: 'schema in prompt'
+};

@@ -9,7 +9,8 @@ import type { CompletionUsage } from 'openai/resources/completions';
 import type { JudgeConfig, TokenUsage } from '#lib/types';
 import { runStructured, schemaInstruction, strictify, toJsonSchema } from './json';
 import { errorStatus, withRetry } from './retry';
-import { addUsage, type CallMeta } from './types';
+import { captureFetch, markAttempt, noteAttemptError } from './capture';
+import { addUsage, StructuredOutputError, type CallMeta } from './types';
 import type {
 	ChatRequest,
 	ChatResult,
@@ -25,15 +26,17 @@ export type JsonMode = 'json_schema' | 'json_object' | 'prompt';
 
 export function openaiSdk(judge: Connection): OpenAI {
 	const compatible = judge.provider === 'openai-compatible';
+	// Local servers usually ignore the key but the SDK requires a non-empty value.
+	const apiKey =
+		judge.apiKey ||
+		(compatible
+			? process.env.OPENAI_COMPATIBLE_API_KEY || 'not-needed'
+			: process.env.OPENAI_API_KEY);
 	return new OpenAI({
-		// Local servers usually ignore the key but the SDK requires a non-empty value.
-		apiKey:
-			judge.apiKey ||
-			(compatible
-				? process.env.OPENAI_COMPATIBLE_API_KEY || 'not-needed'
-				: process.env.OPENAI_API_KEY),
+		apiKey,
 		baseURL: judge.baseUrl || undefined,
-		maxRetries: 0
+		maxRetries: 0,
+		fetch: captureFetch({ secrets: [apiKey] }) // raw payload capture (diagnostics)
 	});
 }
 
@@ -98,10 +101,22 @@ function isStreamOptionsRejected(err: unknown): boolean {
 	return s === 400 || s === 404 || s === 415 || s === 422 || s === 501;
 }
 
-function isSchemaUnsupported(err: unknown): boolean {
+/**
+ * The server clearly rejects the requested response_format: 400/404/415/422 whose message mentions it.
+ * 429/5xx/timeouts never count (those are transient, not a capability problem).
+ */
+export function isModeRejected(err: unknown): boolean {
 	const s = errorStatus(err);
-	return s === 400 || s === 404 || s === 415 || s === 422 || s === 500 || s === 501;
+	if (s !== 400 && s !== 404 && s !== 415 && s !== 422) return false;
+	const e = err as { message?: unknown; error?: unknown };
+	const text = `${typeof e?.message === 'string' ? e.message : ''} ${JSON.stringify(e?.error ?? '')}`;
+	return /response_format|json_schema|json_object|schema|strict|unsupported|not supported/i.test(
+		text
+	);
 }
+
+/** How long an 'auto' step-down lasts before json_schema is tried again. */
+export const STEP_DOWN_MS = 15 * 60 * 1000;
 
 function isTemperatureRejected(err: unknown): boolean {
 	return errorStatus(err) === 400 && /temperature/i.test((err as Error)?.message ?? '');
@@ -111,7 +126,23 @@ export function openaiClient(judge: JudgeConfig): LlmClient {
 	const sdk = openaiSdk(judge);
 	const compatible = judge.provider === 'openai-compatible';
 	// Learned per client instance (clients are cached per judge in index.ts).
-	let jsonMode: JsonMode = 'json_schema';
+	// Structured-output mode: hosted OpenAI always uses strict json_schema; openai-compatible follows the
+	// provider setting. 'auto' steps down (json_schema → json_object → prompt) for STEP_DOWN_MS when the
+	// server clearly rejects a mode.
+	const structuredMode = compatible ? (judge.structuredOutput ?? 'auto') : 'json_schema';
+	let stepped: { mode: JsonMode; until: number } | null = null;
+	const currentMode = (): JsonMode => {
+		if (structuredMode !== 'auto') return structuredMode;
+		if (stepped && Date.now() < stepped.until) return stepped.mode;
+		stepped = null;
+		return 'json_schema';
+	};
+	const stepDown = (from: JsonMode, why: string) => {
+		const to: JsonMode = from === 'json_schema' ? 'json_object' : 'prompt';
+		stepped = { mode: to, until: Date.now() + STEP_DOWN_MS };
+		noteAttemptError(`Structured-output mode ${from} → ${to} for 15 min: ${why}`);
+		markAttempt('fallback');
+	};
 	let sendTemperature = true;
 	// stream_options.include_usage; an OpenAI-compatible server that rejects it is retried without (remembered).
 	let streamUsage = true;
@@ -131,6 +162,7 @@ export function openaiClient(judge: JudgeConfig): LlmClient {
 					if (p.temperature !== undefined && isTemperatureRejected(err)) {
 						sendTemperature = false; // reasoning models reject sampling params
 						delete p.temperature;
+						markAttempt('fallback');
 						return await sdk.chat.completions.create(p, { signal });
 					}
 					throw err;
@@ -149,6 +181,7 @@ export function openaiClient(judge: JudgeConfig): LlmClient {
 			return await sdk.chat.completions.create(withUsage, { signal });
 		} catch (err) {
 			if (!compatible || !isStreamOptionsRejected(err)) throw err;
+			markAttempt('fallback');
 			const stream = await sdk.chat.completions.create(params, { signal });
 			streamUsage = false; // only once the request without stream_options succeeded
 			return stream;
@@ -161,52 +194,78 @@ export function openaiClient(judge: JudgeConfig): LlmClient {
 			const strictSchema = strictify(schema) as Record<string, unknown>;
 			const name = req.schemaName.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
 			const maxTok = req.maxTokens ?? 16000;
+			let lastMode: JsonMode = currentMode();
 
-			return runStructured(req.messages, req.schema, async (messages) => {
-				for (;;) {
-					const mode = jsonMode;
-					const params: ChatCompletionCreateParamsNonStreaming = {
-						model: judge.model,
-						messages: toOpenAiMessages(
-							req.system,
-							messages,
-							req.cacheablePrefix,
-							mode === 'json_schema' && !compatible ? undefined : schemaInstruction(name, schema)
-						),
-						temperature: req.temperature ?? judge.temperature,
-						...(compatible ? { max_tokens: maxTok } : { max_completion_tokens: maxTok }),
-						...(mode === 'json_schema'
-							? {
-									response_format: {
-										type: 'json_schema',
-										json_schema: { name, schema: strictSchema, strict: true }
+			try {
+				return await runStructured(req.messages, req.schema, async (messages) => {
+					for (;;) {
+						const mode = currentMode();
+						lastMode = mode;
+						const params: ChatCompletionCreateParamsNonStreaming = {
+							model: judge.model,
+							messages: toOpenAiMessages(
+								req.system,
+								messages,
+								req.cacheablePrefix,
+								mode === 'json_schema' && !compatible ? undefined : schemaInstruction(name, schema)
+							),
+							temperature: req.temperature ?? judge.temperature,
+							...(compatible ? { max_tokens: maxTok } : { max_completion_tokens: maxTok }),
+							...(mode === 'json_schema'
+								? {
+										response_format: {
+											type: 'json_schema',
+											json_schema: { name, schema: strictSchema, strict: true }
+										}
 									}
-								}
-							: mode === 'json_object'
-								? { response_format: { type: 'json_object' } }
-								: {})
-					};
-					try {
-						const res = await create(params, req.signal, req.meta);
+								: mode === 'json_object'
+									? { response_format: { type: 'json_object' } }
+									: {})
+						};
+						let res: OpenAI.Chat.Completions.ChatCompletion;
+						try {
+							res = await create(params, req.signal, req.meta);
+						} catch (err) {
+							// 'auto' only: step down when the server clearly rejects this response_format.
+							if (structuredMode === 'auto' && mode !== 'prompt' && isModeRejected(err)) {
+								stepDown(mode, `the server rejected response_format ${mode}`);
+								continue;
+							}
+							throw err;
+						}
 						const choice = res.choices[0];
 						if (choice?.message?.refusal)
 							throw new Error(`Model refused: ${choice.message.refusal}`);
 						const text = choice?.message?.content ?? '';
-						if (!text.trim() && compatible && mode !== 'prompt') {
-							jsonMode = mode === 'json_schema' ? 'json_object' : 'prompt';
-							continue;
+						if (!text.trim()) {
+							const msg = choice?.message as { reasoning_content?: unknown; reasoning?: unknown };
+							const reasoning = !!(msg?.reasoning_content || msg?.reasoning);
+							if (choice?.finish_reason === 'length' || reasoning) {
+								// A token-limit / reasoning problem, not a response_format one: never step down.
+								throw new Error(
+									(choice?.finish_reason === 'length'
+										? 'The model hit its output token limit before producing any JSON'
+										: 'The model returned only reasoning and no answer') +
+										` (structured-output mode ${mode}, max tokens ${maxTok}). ` +
+										'Allow a larger max output or use a non-reasoning model.'
+								);
+							}
+							if (structuredMode === 'auto' && mode !== 'prompt') {
+								stepDown(mode, `empty response with response_format ${mode}`);
+								continue;
+							}
 						}
 						return text;
-					} catch (err) {
-						// OpenAI-compatible servers: degrade json_schema → json_object → schema-in-prompt.
-						if (compatible && mode !== 'prompt' && isSchemaUnsupported(err)) {
-							jsonMode = mode === 'json_schema' ? 'json_object' : 'prompt';
-							continue;
-						}
-						throw err;
 					}
-				}
-			});
+				});
+			} catch (err) {
+				if (err instanceof StructuredOutputError && compatible)
+					throw new StructuredOutputError(
+						`${err.message}\n\n(structured-output mode: ${lastMode})`,
+						err.rawText
+					);
+				throw err;
+			}
 		},
 
 		async chat(req: ChatRequest): Promise<ChatResult> {
@@ -269,6 +328,7 @@ export function openaiClient(judge: JudgeConfig): LlmClient {
 			).catch(async (err) => {
 				if (sendTemperature && isTemperatureRejected(err) && !emitted) {
 					sendTemperature = false;
+					markAttempt('fallback');
 					return this.chat(req);
 				}
 				throw err;

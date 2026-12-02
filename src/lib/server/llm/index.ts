@@ -44,7 +44,15 @@ export const DEFAULT_MODELS: Record<ProviderKind, string> = {
 const cache = new Map<string, { fingerprint: string; client: LlmClient }>();
 
 function fingerprint(j: JudgeConfig): string {
-	return JSON.stringify([j.providerId, j.provider, j.model, j.baseUrl, j.apiKey, j.temperature]);
+	return JSON.stringify([
+		j.providerId,
+		j.provider,
+		j.model,
+		j.baseUrl,
+		j.apiKey,
+		j.temperature,
+		j.structuredOutput ?? 'auto'
+	]);
 }
 
 export function clientFor(judge: JudgeConfig): LlmClient {

@@ -7,13 +7,16 @@ import type {
 	AssistantConfig,
 	ChatMessage,
 	Criterion,
+	DiagnosticsSettings,
 	DocumentPage,
 	EditProposal,
 	EvalDocument,
 	JudgePersona,
+	LlmPayload,
 	LlmPurpose,
 	LlmRequestLog,
 	ModelInfo,
+	ProviderConfig,
 	ProviderKind,
 	PublicJudgeConfig,
 	PublicProviderConfig,
@@ -57,6 +60,7 @@ export type SettingsPatch = {
 	assistant?: Partial<AssistantConfig>;
 	globalConcurrency?: number;
 	disagreementThreshold?: number;
+	diagnostics?: Partial<DiagnosticsSettings>;
 };
 
 async function request<T>(
@@ -109,6 +113,8 @@ export interface ActivityFilters {
 	/** ISO timestamps. */
 	since?: string;
 	until?: string;
+	/** Only requests with captured raw HTTP exchanges (`payloadCount > 0`). Sent as `hasPayloads=1`. */
+	hasPayloads?: boolean;
 }
 
 /** A request row; the server may resolve names for its ids. */
@@ -116,6 +122,15 @@ export type ActivityRequest = LlmRequestLog & {
 	rubricName?: string | null;
 	documentName?: string | null;
 	criterionTitle?: string | null;
+};
+
+/** `GET /api/activity/stats/payloads`: storage used by captured raw exchanges. */
+export type PayloadStats = {
+	/** Captured exchanges (attempts). */
+	count: number;
+	compressedBytes: number;
+	/** Distinct requests with at least one captured exchange. */
+	requests: number;
 };
 
 export type ActivityPage = { requests: ActivityRequest[]; nextCursor: string | null };
@@ -144,7 +159,8 @@ function activityQuery(
 ) {
 	const q = new URLSearchParams();
 	for (const [k, v] of Object.entries({ ...filters, ...extra })) {
-		if (v !== undefined && v !== null && v !== '') q.set(k, String(v));
+		if (v === true) q.set(k, '1');
+		else if (v !== undefined && v !== null && v !== '' && v !== false) q.set(k, String(v));
 	}
 	const s = q.toString();
 	return s ? `?${s}` : '';
@@ -163,9 +179,14 @@ export interface ProviderInput {
 	apiKey?: string | null;
 	/** Max parallel calls shared by every judge using the provider. */
 	maxConcurrency?: number;
+	/** openai-compatible only: how structured (JSON) output is requested. */
+	structuredOutput?: StructuredOutputMode;
 }
 
+export type StructuredOutputMode = ProviderConfig['structuredOutput'];
+
 export interface ProviderPatch {
+	structuredOutput?: StructuredOutputMode;
 	label?: string;
 	baseUrl?: string | null;
 	maxConcurrency?: number;
@@ -497,5 +518,43 @@ export const api = {
 	},
 	activityEventsUrl() {
 		return '/api/activity/events';
+	},
+	/** GET /api/activity/[id] */
+	async getActivityRequest(id: string, f?: Fetch) {
+		return one<ActivityRequest>(
+			await request('GET', `/api/activity/${encodeURIComponent(id)}`, undefined, f),
+			'request'
+		);
+	},
+	/** GET /api/activity/[id]/payloads — captured HTTP exchanges, in attempt order. */
+	async listPayloads(id: string, f?: Fetch) {
+		const json = await request<unknown>(
+			'GET',
+			`/api/activity/${encodeURIComponent(id)}/payloads`,
+			undefined,
+			f
+		);
+		return list<LlmPayload>(json, 'payloads').toSorted((a, b) => a.attempt - b.attempt);
+	},
+	/** JSON debug bundle (request row + every captured exchange), served as an attachment. */
+	bundleUrl(id: string) {
+		return `/api/activity/${encodeURIComponent(id)}/bundle`;
+	},
+	async payloadStats(f?: Fetch): Promise<PayloadStats> {
+		const json = await request<Partial<PayloadStats> | undefined>(
+			'GET',
+			'/api/activity/stats/payloads',
+			undefined,
+			f
+		);
+		return {
+			count: json?.count ?? 0,
+			compressedBytes: json?.compressedBytes ?? 0,
+			requests: json?.requests ?? 0
+		};
+	},
+	/** DELETE /api/activity/payloads — drops every captured exchange (the request log stays). */
+	async purgePayloads() {
+		await request('DELETE', '/api/activity/payloads');
 	}
 };

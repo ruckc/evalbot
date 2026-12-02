@@ -27,6 +27,16 @@ export interface ProviderConfig {
 	/** Model ids the user chose to make selectable for judges. Subset of availableModels ids (may include ids added manually). */
 	exposedModels: string[];
 	/**
+	 * How structured (JSON) output is requested. Only meaningful for 'openai-compatible' (hosted
+	 * providers always use their native strict schema support).
+	 * - 'auto': json_schema+strict first, stepping down to json_object, then schema-in-prompt, only when
+	 *   the server clearly rejects the mode (never on 429/5xx/timeouts); step-downs expire after a while.
+	 * - 'json_schema': always response_format json_schema with strict=true; never degrade.
+	 * - 'json_object': response_format json_object + schema in the prompt.
+	 * - 'prompt': no response_format; schema in the prompt only.
+	 */
+	structuredOutput: 'auto' | 'json_schema' | 'json_object' | 'prompt';
+	/**
 	 * Max parallel LLM calls to this provider, shared by ALL judges (and compile/chat calls) that use it.
 	 * Default 4 for hosted APIs, 1 for openai-compatible (local GPU).
 	 */
@@ -70,6 +80,8 @@ export interface JudgeConfig {
 	provider: ProviderKind;
 	baseUrl: string | null;
 	apiKey: string | null;
+	/** Provider's structured-output mode (openai-compatible only); absent → 'auto'. */
+	structuredOutput?: ProviderConfig['structuredOutput'];
 }
 
 export type JudgeStance = 'strict' | 'balanced' | 'lenient' | 'skeptical';

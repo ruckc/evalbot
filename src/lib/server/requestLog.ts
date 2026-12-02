@@ -5,17 +5,35 @@ import { z } from 'zod';
 import type { SQLInputValue } from 'node:sqlite';
 import type {
 	JudgeConfig,
+	LlmPayload,
 	LlmPurpose,
 	LlmRequestLog,
 	ProviderKind,
 	TokenUsage,
 	UsageTotals
 } from '#lib/types';
+import pkg from '../../../package.json';
 import { db } from './db';
 import { publishGlobal } from './events';
 import * as repo from './repo';
 import { newCallMeta, type CallMeta, type LlmClient } from './llm/types';
 import { errorStatus, isAbortError } from './llm/retry';
+import {
+	newCaptureScope,
+	noteAttemptError,
+	runWithCapture,
+	safeBaseUrl,
+	settleScope,
+	type CaptureScope
+} from './llm/capture';
+import {
+	DEFAULT_DIAGNOSTICS,
+	invalidatePayloadTotal,
+	listPayloads,
+	shouldKeep,
+	storePayloads,
+	type CaptureOutcome
+} from './payloads';
 
 export interface RequestContext {
 	purpose: LlmPurpose;
@@ -81,6 +99,7 @@ export function pruneRequests(max = maxLogRows()): number {
 			 (SELECT id FROM llm_requests ORDER BY started_at DESC, id DESC LIMIT -1 OFFSET ?)`
 		)
 		.run(max);
+	if (Number(r.changes) > 0) invalidatePayloadTotal(); // payloads go with their request (cascade)
 	return Number(r.changes);
 }
 
@@ -182,6 +201,59 @@ function messageOf(err: unknown): string {
 	return typeof err === 'string' ? err : JSON.stringify(err);
 }
 
+// ---------- raw payload capture (diagnostics) ----------
+
+function diagnostics() {
+	try {
+		return repo.getSettings().diagnostics;
+	} catch {
+		return DEFAULT_DIAGNOSTICS;
+	}
+}
+
+/** A capture scope for a new request, or null when capture is off. */
+function captureScopeFor(): { scope: CaptureScope | null; maxPayloadMB: number } {
+	const d = diagnostics();
+	return {
+		scope: d.capturePayloads === 'off' ? null : newCaptureScope(),
+		maxPayloadMB: d.maxPayloadMB
+	};
+}
+
+const pendingWrites = new Set<Promise<void>>();
+
+/**
+ * After a request finished: wait for captured bodies to be read (streams may finish a moment later),
+ * apply the capture mode, store, and re-publish the row with its payloadCount. Runs in the background;
+ * never throws. The mode is read again here so a change made meanwhile applies.
+ */
+function finalizeCapture(
+	requestId: string,
+	cap: { scope: CaptureScope | null; maxPayloadMB: number },
+	outcome: CaptureOutcome
+): void {
+	const scope = cap.scope;
+	if (!scope || scope.exchanges.length === 0) return;
+	const p = (async () => {
+		try {
+			await settleScope(scope);
+			const d = diagnostics();
+			if (!shouldKeep(d.capturePayloads, outcome, scope.exchanges)) return;
+			storePayloads(requestId, scope.exchanges, d.maxPayloadMB);
+			publishRow(requestId);
+		} catch (e) {
+			console.error('[requestLog] payload capture failed', e);
+		}
+	})();
+	pendingWrites.add(p);
+	void p.finally(() => pendingWrites.delete(p));
+}
+
+/** Resolves once every pending payload write has finished (tests, shutdown). */
+export async function flushPayloadWrites(): Promise<void> {
+	while (pendingWrites.size) await Promise.all([...pendingWrites]);
+}
+
 /** Run one logical LLM request under a log row. `fn` gets the CallMeta to hand to the client. */
 export async function trackRequest<T>(
 	ctx: RequestContext,
@@ -190,18 +262,25 @@ export async function trackRequest<T>(
 	meta: CallMeta = newCallMeta()
 ): Promise<T> {
 	const handle = startRequest(ctx);
+	const cap = captureScopeFor();
 	try {
-		const out = await fn(meta);
+		const out = await runWithCapture(cap.scope, () => fn(meta));
 		finishRequest(handle, { status: 'ok', meta });
+		finalizeCapture(handle.id, cap, { status: 'ok', retries: meta.retries });
 		return out;
 	} catch (err) {
 		const cancelled = signal?.aborted || isAbortError(err);
+		const status = cancelled ? 'cancelled' : 'error';
 		finishRequest(handle, {
-			status: cancelled ? 'cancelled' : 'error',
+			status,
 			error: cancelled ? 'Cancelled' : messageOf(err),
 			meta,
 			httpStatus: cancelled ? meta.httpStatus : (errorStatus(err) ?? meta.httpStatus)
 		});
+		// Errors raised after a successful HTTP exchange (refusal, max_tokens, …) land on the last attempt.
+		if (!cancelled && cap.scope)
+			runWithCapture(cap.scope, () => noteAttemptError(messageOf(err), { onlyIfEmpty: true }));
+		finalizeCapture(handle.id, cap, { status, retries: meta.retries });
 		throw err;
 	}
 }
@@ -221,15 +300,18 @@ export async function trackProviderTest<R extends { ok: boolean; error?: string 
 	fn: () => Promise<R>
 ): Promise<R> {
 	const handle = startRequest({ ...ctx, purpose: 'provider-test', model: '' });
+	const cap = captureScopeFor();
 	try {
-		const r = await fn();
+		const r = await runWithCapture(cap.scope, fn);
 		finishRequest(handle, {
 			status: r.ok ? 'ok' : 'error',
 			error: r.ok ? null : (r.error ?? null)
 		});
+		finalizeCapture(handle.id, cap, { status: r.ok ? 'ok' : 'error', retries: 0 });
 		return r;
 	} catch (err) {
 		finishRequest(handle, { status: 'error', error: messageOf(err) });
+		finalizeCapture(handle.id, cap, { status: 'error', retries: 0 });
 		throw err;
 	}
 }
@@ -244,6 +326,8 @@ export interface RequestFilters {
 	documentId?: string;
 	criterionId?: string;
 	status?: LlmRequestLog['status'];
+	/** true: only requests with stored payloads (payload_count > 0); false: only those without. */
+	hasPayloads?: boolean;
 	/** ISO timestamps: started_at >= since, < until. */
 	since?: string;
 	until?: string;
@@ -264,6 +348,8 @@ function where(f: RequestFilters): { sql: string; args: SQLInputValue[] } {
 	eq('document_id', f.documentId);
 	eq('criterion_id', f.criterionId);
 	eq('status', f.status);
+	if (f.hasPayloads !== undefined)
+		parts.push(f.hasPayloads ? 'l.payload_count > 0' : 'l.payload_count = 0');
 	if (f.since) {
 		parts.push('l.started_at >= ?');
 		args.push(f.since);
@@ -300,6 +386,7 @@ interface Row {
 	cached_input_tokens: number | null;
 	cache_write_tokens: number | null;
 	reasoning_tokens: number | null;
+	payload_count: number | null;
 	rubric_name: string | null;
 	document_name: string | null;
 	criterion_title: string | null;
@@ -340,6 +427,7 @@ function toLog(r: Row): LlmRequestLog {
 		retries: r.retries,
 		retryWaitMs: r.retry_wait_ms,
 		usage,
+		payloadCount: Number(r.payload_count ?? 0),
 		rubricName: r.rubric_name,
 		documentName: r.document_name,
 		criterionTitle: r.criterion_title
@@ -469,9 +557,13 @@ export function summarizeRequests(f: RequestFilters = {}, tzOffsetMinutes = 0): 
 	return { totals, byProvider, byJudge, byPurpose, byDay };
 }
 
-/** Delete the whole log. Returns the number of rows removed. */
+/** Delete the whole log, including captured payloads. Returns the number of requests removed. */
 export function clearRequests(): number {
-	return Number(db().prepare('DELETE FROM llm_requests').run().changes);
+	const d = db();
+	d.prepare('DELETE FROM llm_payloads').run(); // also covered by ON DELETE CASCADE
+	const n = Number(d.prepare('DELETE FROM llm_requests').run().changes);
+	invalidatePayloadTotal();
+	return n;
 }
 
 // ---------- HTTP query parsing (GET /api/activity, /api/activity/summary) ----------
@@ -491,6 +583,11 @@ export const activityQuerySchema = z.object({
 	documentId: z.string().min(1).optional(),
 	criterionId: z.string().min(1).optional(),
 	status: z.enum(['running', 'ok', 'error', 'cancelled']).optional(),
+	/** '1'/'true' → only requests with captured payloads; '0'/'false' → only those without. */
+	hasPayloads: z
+		.enum(['1', 'true', '0', 'false'])
+		.transform((v) => v === '1' || v === 'true')
+		.optional(),
 	since: isoDate.optional(),
 	until: isoDate.optional(),
 	/** Summary only: minutes east of UTC for byDay boundaries (e.g. -300 for UTC-5). */
@@ -503,4 +600,39 @@ export function parseActivityQuery(url: URL): ActivityQuery {
 	const raw: Record<string, string> = {};
 	for (const [k, v] of url.searchParams) if (v !== '') raw[k] = v;
 	return activityQuerySchema.parse(raw);
+}
+
+// ---------- debug bundle (GET /api/activity/[id]/bundle) ----------
+
+export interface RequestBundle {
+	exportedAt: string;
+	app: { name: string; version: string };
+	request: LlmRequestLog;
+	payloads: LlmPayload[];
+	/** The provider as configured now (label/kind fall back to the request's snapshot); never keys. */
+	provider: { id: string | null; kind: ProviderKind; label: string; baseUrl: string | null };
+}
+
+/** Everything needed to debug one request, without credentials. undefined if the request is unknown. */
+export function requestBundle(id: string): RequestBundle | undefined {
+	const request = getRequest(id);
+	if (!request) return undefined;
+	let p: ReturnType<typeof repo.getProvider>;
+	try {
+		p = request.providerId ? repo.getProvider(request.providerId) : undefined;
+	} catch {
+		p = undefined;
+	}
+	return {
+		exportedAt: new Date().toISOString(),
+		app: { name: pkg.name, version: pkg.version },
+		request,
+		payloads: listPayloads(id),
+		provider: {
+			id: request.providerId,
+			kind: p?.kind ?? request.providerKind,
+			label: p?.label ?? request.providerLabel,
+			baseUrl: safeBaseUrl(p?.baseUrl)
+		}
+	};
 }

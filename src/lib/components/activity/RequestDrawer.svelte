@@ -1,6 +1,8 @@
 <script lang="ts">
 	// Every field of one logged LLM request.
 	import {
+		Accordion,
+		Button,
 		CopyButton,
 		DescriptionDetail,
 		DescriptionList,
@@ -22,7 +24,8 @@
 		statusIntent,
 		statusLabel
 	} from '#lib/client/activity-format';
-	import type { ActivityRequest } from '#lib/client/api';
+	import { api, type ActivityRequest } from '#lib/client/api';
+	import RawExchanges from './RawExchanges.svelte';
 
 	let {
 		open = $bindable(false),
@@ -42,6 +45,21 @@
 		'openai-compatible': 'OpenAI-compatible'
 	};
 
+	/** Open sections of the "Raw exchanges" accordion; reset when another request is shown. */
+	let rawOpen = $state<string[]>([]);
+	let shownId: string | null = null;
+	$effect.pre(() => {
+		const id = request?.id ?? null;
+		if (id !== shownId) {
+			shownId = id;
+			rawOpen = [];
+		}
+	});
+
+	function attempts(n: number) {
+		return `${n} attempt${n === 1 ? '' : 's'}`;
+	}
+
 	function abs(iso: string | null) {
 		if (!iso) return '—';
 		const d = new Date(iso);
@@ -49,11 +67,25 @@
 	}
 </script>
 
-<Drawer bind:open title="Request details" position="right" size="md" bottomBelow={640}>
+<Drawer
+	bind:open
+	title="Request details"
+	position="right"
+	size="md"
+	width={request && request.payloadCount > 0 ? 'min(56rem, 100vw)' : undefined}
+	bottomBelow={640}
+>
 	{#if request}
 		{@const r = request}
 		{@const u = r.usage}
 		<div class="body">
+			{#if r.error}
+				<section aria-label="Error">
+					<h3 class="err-h">Error</h3>
+					<pre class="error">{r.error}</pre>
+				</section>
+			{/if}
+
 			<div class="tags">
 				<Tag intent={purposeIntent(r.purpose)}>{purposeLabel(r.purpose)}</Tag>
 				{#if r.status === 'running'}
@@ -67,13 +99,50 @@
 				{#if r.httpStatus !== null}
 					<Tag variant="outlined">HTTP {r.httpStatus}</Tag>
 				{/if}
+				{#if r.payloadCount > 0}
+					<Tag variant="outlined" intent="primary" icon="code">
+						Raw exchanges · {attempts(r.payloadCount)}
+					</Tag>
+				{/if}
 			</div>
 
-			{#if r.error}
-				<section>
-					<h3>Error</h3>
-					<pre class="error">{r.error}</pre>
+			{#if r.payloadCount > 0}
+				<section class="raw">
+					<div class="raw-head">
+						<h3>Raw HTTP exchanges</h3>
+						<Button
+							size="sm"
+							variant="outlined"
+							icon="download"
+							href={api.bundleUrl(r.id)}
+							download
+						>
+							Download debug bundle
+						</Button>
+					</div>
+					<Accordion
+						items={[{ id: 'raw', title: `Requests and responses (${attempts(r.payloadCount)})` }]}
+						bind:open={rawOpen}
+					>
+						{#snippet body()}
+							{#if rawOpen.includes('raw')}
+								<RawExchanges requestId={r.id} payloadCount={r.payloadCount} />
+							{/if}
+						{/snippet}
+					</Accordion>
+					<Text tone="muted" size="sm">
+						Credential headers are never stored. Bodies include the submission text sent to the
+						model; they stay in EvalBot's local database. The debug bundle is one JSON file with
+						this request and every captured exchange.
+					</Text>
 				</section>
+			{:else if r.status !== 'running'}
+				<Text tone="muted" size="sm">
+					The raw request and response were not captured.
+					<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- resolved path + fragment -->
+					<a href={`${resolve('/settings')}#diagnostics`}>Settings → Diagnostics</a> controls which requests
+					are captured.
+				</Text>
 			{/if}
 
 			<section>
@@ -207,6 +276,16 @@
 		color: var(--tr-on-surface-variant);
 		text-transform: uppercase;
 		letter-spacing: 0.04em;
+	}
+	.err-h {
+		color: var(--tr-danger-text);
+	}
+	.raw-head {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--tr-space-2);
 	}
 	.error {
 		margin: 0;

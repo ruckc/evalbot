@@ -9,7 +9,8 @@ const createSchema = z.object({
 	kind: providerSchema,
 	baseUrl: z.string().nullable().optional(),
 	apiKey: z.string().nullable().optional(),
-	maxConcurrency: providerConcurrencySchema.optional()
+	maxConcurrency: providerConcurrencySchema.optional(),
+	structuredOutput: z.enum(['auto', 'json_schema', 'json_object', 'prompt']).optional()
 });
 
 export const GET: RequestHandler = () =>

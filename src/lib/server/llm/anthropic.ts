@@ -3,6 +3,7 @@ import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod';
 import type { JudgeConfig, TokenUsage } from '#lib/types';
 import { runStructured } from './json';
 import { withRetry } from './retry';
+import { captureFetch } from './capture';
 import { addUsage } from './types';
 import type {
 	ChatRequest,
@@ -17,10 +18,12 @@ import type {
 const PROVIDER = 'anthropic';
 
 export function anthropicSdk(judge: Connection): Anthropic {
+	const apiKey = judge.apiKey || process.env.ANTHROPIC_API_KEY || undefined;
 	return new Anthropic({
-		apiKey: judge.apiKey || process.env.ANTHROPIC_API_KEY || undefined,
+		apiKey,
 		baseURL: judge.baseUrl || undefined,
-		maxRetries: 0 // we retry ourselves (withRetry) so behaviour is uniform across providers
+		maxRetries: 0, // we retry ourselves (withRetry) so behaviour is uniform across providers
+		fetch: captureFetch({ secrets: [apiKey] }) // raw payload capture (diagnostics)
 	});
 }
 

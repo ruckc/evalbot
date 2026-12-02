@@ -44,6 +44,7 @@
 		"@google/genai": "^3.6.1",
 		"@ruckc/truss-chart": "^1.64.3",
 		"@ruckc/truss-chat": "^1.64.3",
+		"@ruckc/truss-code": "^1.64.3",
 		"@ruckc/truss-markdown": "^1.64.3",
 		"@ruckc/truss-ui": "^1.64.3",
 		"fflate": "^0.8.3",

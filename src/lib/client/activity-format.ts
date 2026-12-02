@@ -95,6 +95,8 @@ export interface ActivityQuery {
 	judge: string;
 	rubric: string;
 	status: string;
+	/** '1' = only requests with captured raw exchanges. */
+	payloads: string;
 }
 
 export function parseQuery(params: Pick<URLSearchParams, 'get'>): ActivityQuery {
@@ -107,7 +109,8 @@ export function parseQuery(params: Pick<URLSearchParams, 'get'>): ActivityQuery 
 		provider: params.get('provider') ?? '',
 		judge: params.get('judge') ?? '',
 		rubric: params.get('rubric') ?? '',
-		status: params.get('status') ?? ''
+		status: params.get('status') ?? '',
+		payloads: params.get('payloads') === '1' ? '1' : ''
 	};
 }
 
@@ -118,7 +121,7 @@ export function queryString(q: ActivityQuery): string {
 		if (q.from) p.set('from', q.from);
 		if (q.to) p.set('to', q.to);
 	}
-	for (const k of ['purpose', 'provider', 'judge', 'rubric', 'status'] as const) {
+	for (const k of ['purpose', 'provider', 'judge', 'rubric', 'status', 'payloads'] as const) {
 		if (q[k]) p.set(k, q[k]);
 	}
 	return p.toString();
@@ -149,7 +152,8 @@ export function toFilters(q: ActivityQuery, now = Date.now()): ActivityFilters {
 		providerId: q.provider,
 		judgeId: q.judge,
 		rubricId: q.rubric,
-		status: q.status as ActivityFilters['status']
+		status: q.status as ActivityFilters['status'],
+		hasPayloads: q.payloads === '1' || undefined
 	};
 	const preset = RANGES.find((r) => r.value === q.range);
 	if (preset?.ms) f.since = new Date(now - preset.ms).toISOString();
@@ -167,6 +171,7 @@ export function matchesFilters(r: ActivityRequest, f: ActivityFilters): boolean 
 	if (f.judgeId && r.judgeId !== f.judgeId) return false;
 	if (f.rubricId && r.rubricId !== f.rubricId) return false;
 	if (f.status && r.status !== f.status) return false;
+	if (f.hasPayloads && !(r.payloadCount > 0)) return false;
 	const t = Date.parse(r.startedAt);
 	if (f.since && t < Date.parse(f.since)) return false;
 	if (f.until && t >= Date.parse(f.until)) return false;
@@ -174,5 +179,5 @@ export function matchesFilters(r: ActivityRequest, f: ActivityFilters): boolean 
 }
 
 export function hasNarrowingFilters(q: ActivityQuery): boolean {
-	return !!(q.purpose || q.provider || q.judge || q.rubric || q.status);
+	return !!(q.purpose || q.provider || q.judge || q.rubric || q.status || q.payloads);
 }

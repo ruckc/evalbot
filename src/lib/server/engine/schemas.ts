@@ -2,11 +2,22 @@
 // Structured-output schemas use .nullable() (never .optional()) so they stay valid under OpenAI strict mode.
 import { z } from 'zod';
 import type { Criterion, RubricEdit } from '#lib/types';
+import {
+	normalizeAnchors,
+	normalizeEvidence,
+	normalizeKind,
+	normalizeStringList,
+	toNumber
+} from './lenient';
+
+// Number fields accept numeric strings ("3") — see ./lenient. The JSON Schema sent to models is
+// unchanged: zod emits the strict output schema for z.preprocess.
+const num = () => z.preprocess(toNumber, z.number());
 
 // ---------------------------------------------------------------- compile
 
 export const anchorSchema = z.object({
-	value: z.number().describe('Integer score value, 0..maxValue'),
+	value: num().describe('Integer score value, 0..maxValue'),
 	descriptor: z
 		.string()
 		.describe('Observable condition in the document that earns exactly this value')
@@ -14,12 +25,14 @@ export const anchorSchema = z.object({
 
 export const measureDraftSchema = z.object({
 	question: z.string().describe('One unambiguous question about observable document content'),
-	kind: z.enum(['boolean', 'scale']),
-	maxValue: z.number().describe('1 for boolean; 2..5 for scale'),
+	kind: z.preprocess(normalizeKind, z.enum(['boolean', 'scale'])),
+	maxValue: num().describe('1 for boolean; 2..5 for scale'),
 	anchors: z
-		.array(anchorSchema)
-		.describe('Boolean: values 0 and 1. Scale: every integer 0..maxValue.'),
-	weight: z.number().describe('Relative importance within the criterion, > 0'),
+		.preprocess(normalizeAnchors, z.array(anchorSchema))
+		.describe(
+			'Array of objects {"value": integer, "descriptor": string} (not strings). Boolean: values 0 and 1. Scale: every integer 0..maxValue.'
+		),
+	weight: num().describe('Relative importance within the criterion, > 0'),
 	evidenceGuidance: z
 		.string()
 		.describe('What the judge must quote/cite to award credit, and where it is typically found')
@@ -27,7 +40,7 @@ export const measureDraftSchema = z.object({
 
 export const compileOutputSchema = z.object({
 	ambiguities: z
-		.array(z.string())
+		.preprocess(normalizeStringList, z.array(z.string()))
 		.describe(
 			'Terms or thresholds in the criterion that remain ambiguous, each with the interpretation you assumed'
 		),
@@ -51,8 +64,7 @@ export function evidenceSchemaFor(fileNames: string[] = []) {
 			'File name from the "=== File: … ===" / page marker the quote appears under; null if the document is a single file'
 		),
 		page: z
-			.number()
-			.nullable()
+			.preprocess(toNumber, z.number().nullable())
 			.describe(
 				'Page number (within that file) from the nearest preceding page marker, or null if unknown'
 			),
@@ -68,12 +80,12 @@ export function measureGradeSchema(c: Criterion, fileNames: string[] = []) {
 		measures: z.array(
 			z.object({
 				measureId: z.enum(ids),
-				evidence: z.array(evidenceSchemaFor(fileNames)),
+				evidence: z.preprocess(normalizeEvidence, z.array(evidenceSchemaFor(fileNames))),
 				rationale: z.string(),
-				value: z.number()
+				value: num()
 			})
 		),
-		confidence: z.number().describe('Your confidence in this grading, 0..1'),
+		confidence: num().describe('Your confidence in this grading, 0..1'),
 		summary: z.string().describe('2-4 sentence overall justification')
 	});
 }
@@ -82,10 +94,10 @@ export type MeasureGradeOutput = z.infer<ReturnType<typeof measureGradeSchema>>;
 /** Direct-score schema for criteria that have not been compiled into measures. */
 export function directGradeSchemaFor(fileNames: string[] = []) {
 	return z.object({
-		evidence: z.array(evidenceSchemaFor(fileNames)),
+		evidence: z.preprocess(normalizeEvidence, z.array(evidenceSchemaFor(fileNames))),
 		rationale: z.string(),
-		directScore: z.number().describe('Score on the criterion scale'),
-		confidence: z.number().describe('Your confidence in this grading, 0..1'),
+		directScore: num().describe('Score on the criterion scale'),
+		confidence: num().describe('Your confidence in this grading, 0..1'),
 		summary: z.string().describe('2-4 sentence overall justification')
 	});
 }
