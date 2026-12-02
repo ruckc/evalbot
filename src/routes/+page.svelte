@@ -6,6 +6,7 @@
 		EmptyState,
 		FileUpload,
 		Input,
+		MenuButton,
 		Page,
 		RelativeTime,
 		Spinner,
@@ -19,6 +20,7 @@
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { api, errorMessage } from '#lib/client/api';
+	import { downloadUrl } from '#lib/client/download';
 	import type { PublicJudgeConfig, Rubric } from '#lib/types';
 
 	let rubrics = $state<Rubric[]>([]);
@@ -166,22 +168,25 @@
 						<td class="num"><Tag size="sm" variant="outlined">v{r.version}</Tag></td>
 						<td><RelativeTime value={r.updatedAt} /></td>
 						<td class="row-actions">
-							<Button
-								variant="minimal"
+							<MenuButton
+								label={`Actions for ${r.name}`}
+								icon="more"
+								iconOnly
+								tooltip="Actions"
 								size="sm"
-								icon="download"
-								href={api.exportUrl(r.id, 'json')}
-								download
-								aria-label={`Export ${r.name}`}
-								title="Export rubric (JSON) for re-import"
-							/>
-							<Button
 								variant="minimal"
-								size="sm"
-								icon="trash"
-								intent="danger"
-								aria-label={`Delete ${r.name}`}
-								onclick={() => remove(r)}
+								align="end"
+								items={[
+									{
+										label: 'Export rubric',
+										icon: 'download',
+										description: 'JSON, re-importable',
+										href: api.exportUrl(r.id, 'json'),
+										onselect: () => downloadUrl(api.exportUrl(r.id, 'json'))
+									},
+									{ divider: true },
+									{ label: 'Delete', icon: 'trash', danger: true, onselect: () => void remove(r) }
+								]}
 							/>
 						</td>
 					</tr>
@@ -227,7 +232,7 @@
 <Dialog bind:open={importOpen} title="Import rubric" size="md">
 	<div class="form">
 		<Text tone="muted" size="sm">
-			Upload a rubric JSON file (for example one exported from a rubric's Results tab).
+			Upload a rubric JSON file (for example one exported from a rubric's Submissions tab).
 		</Text>
 		<FileUpload
 			accept=".json,application/json"

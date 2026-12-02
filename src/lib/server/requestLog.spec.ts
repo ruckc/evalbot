@@ -107,7 +107,10 @@ describe('request log', () => {
 			usage: { inputTokens: 100, outputTokens: 20, cachedInputTokens: 40, reasoningTokens: null }
 		});
 		expect(requests[0].durationMs).toBeGreaterThanOrEqual(0);
-		expect(events.map((e) => e.request.status)).toEqual(['running', 'ok']);
+		expect(events.flatMap((e) => (e.type === 'request' ? [e.request.status] : []))).toEqual([
+			'running',
+			'ok'
+		]);
 	});
 
 	it('records errors, cancellations, the assistant as no judge, and provider tests', async () => {

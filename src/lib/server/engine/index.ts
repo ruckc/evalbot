@@ -1,4 +1,12 @@
-export { compileCriterion, compileRubric } from './compile';
+export { compileCriterion, compileRubric, compileTargets } from './compile';
+export { startCompileJobs, compileKey } from './compileJobs';
+export {
+	listQueueItems,
+	cancelQueueItems,
+	queueItemCounts,
+	gradeItemKey,
+	type QueueCancelFilter
+} from './pending';
 export { enqueueGrading, cancelGrading, queueStatus, type EnqueueOptions } from './grading';
 export { runChatTurn, startChatTurn, isChatBusy, type ChatTurnOptions } from './chat';
 export { applyProposal, rejectProposal } from './proposals';

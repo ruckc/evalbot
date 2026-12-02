@@ -13,6 +13,11 @@ export class ProviderSlots {
 		return this.inUse.get(providerId) ?? 0;
 	}
 
+	/** Interactive callers (compile/chat) currently waiting for a slot on the provider. */
+	waiting(providerId: string): number {
+		return this.waiters.get(providerId)?.length ?? 0;
+	}
+
 	/** Take a slot if fewer than `limit` are in use and nobody is waiting. Returns success. */
 	tryAcquire(providerId: string, limit: number): boolean {
 		if (this.waiters.get(providerId)?.length) return false;

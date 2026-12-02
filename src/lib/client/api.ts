@@ -22,6 +22,8 @@ import type {
 	ProviderConfig,
 	ProviderKind,
 	PublicJudgeConfig,
+	QueueCounts,
+	QueueItem,
 	PublicProviderConfig,
 	ResultsMatrix,
 	Rubric,
@@ -57,6 +59,17 @@ async function readError(res: Response): Promise<string> {
 
 /** How an uploaded .zip becomes submissions: one submission for the whole archive, or one per file inside it. */
 export type ZipMode = 'single' | 'split';
+
+/** `POST /api/queue/cancel` body. */
+export type QueueCancelSelector = {
+	keys?: string[];
+	rubricId?: string;
+	documentId?: string;
+	criterionId?: string;
+	judgeId?: string;
+	kind?: 'grade' | 'compile';
+	all?: boolean;
+};
 
 /** `PATCH /api/settings` body: `assistant` is merged field by field; `providerId: null` clears provider + model. */
 export type SettingsPatch = {
@@ -592,6 +605,29 @@ export const api = {
 	},
 	activityEventsUrl() {
 		return '/api/activity/events';
+	},
+	// pending work (Activity → Pending)
+	/** GET /api/queue — queued + running grading/compile work. */
+	async queue(f?: Fetch): Promise<{ items: QueueItem[]; counts: QueueCounts }> {
+		const json = await request<{ items?: QueueItem[]; counts?: QueueCounts }>(
+			'GET',
+			'/api/queue',
+			undefined,
+			f
+		);
+		const items = list<QueueItem>(json, 'items');
+		return {
+			items,
+			counts: json?.counts ?? {
+				queued: items.filter((i) => i.status === 'queued').length,
+				running: items.filter((i) => i.status === 'running').length
+			}
+		};
+	},
+	/** POST /api/queue/cancel — every given filter narrows the selection; `all: true` cancels everything. */
+	async cancelQueue(sel: QueueCancelSelector) {
+		const r = await request<{ cancelled?: number }>('POST', '/api/queue/cancel', sel);
+		return { cancelled: r?.cancelled ?? 0 };
 	},
 	/** GET /api/activity/[id] */
 	async getActivityRequest(id: string, f?: Fetch) {

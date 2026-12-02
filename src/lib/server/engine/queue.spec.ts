@@ -188,4 +188,92 @@ describe('GradingQueue', () => {
 		expect(order).toEqual(['cell:d0', 'chat', 'cell:d1']);
 		expect(slots.used('p')).toBe(0);
 	});
+
+	describe('introspection', () => {
+		const hang = () => {
+			const gates: ((o: CellOutcome) => void)[] = [];
+			const run = (_c: Cell, signal: AbortSignal, onRequest: (id: string) => void) =>
+				new Promise<CellOutcome>((resolve) => {
+					onRequest(`req-${gates.length}`);
+					gates.push(resolve);
+					signal.addEventListener('abort', () => resolve('cancelled'));
+				});
+			return { gates, run };
+		};
+		const flush = async () => {
+			for (let i = 0; i < 3; i++) await Promise.resolve();
+		};
+
+		it('lists pending cells in order with provider blockers, and running cells with request ids', async () => {
+			const { run } = hang();
+			const changes: number[] = [];
+			const q = new GradingQueue({
+				globalConcurrency: () => 4,
+				providerOf: (j) => j,
+				providerConcurrency: () => 1,
+				onChange: () => changes.push(1),
+				run
+			});
+			q.enqueue([cell('a', 0), cell('a', 1), cell('b', 0), cell('a', 2)]);
+			await flush();
+			const pending = q.pendingCells();
+			expect(pending.map((p) => `${p.cell.judgeId}${p.cell.documentId}`)).toEqual(['ad1', 'ad2']);
+			expect(pending[0].blocker).toEqual({
+				kind: 'provider',
+				providerId: 'a',
+				used: 1,
+				limit: 1,
+				waiting: 0
+			});
+			expect(pending[0].enqueuedAt).toMatch(/^\d{4}-/);
+			const running = q.runningCells();
+			expect(running.map((r) => r.cell.judgeId)).toEqual(['a', 'b']);
+			expect(running.map((r) => r.requestId)).toEqual(['req-0', 'req-1']);
+			expect(running[0].startedAt).toMatch(/^\d{4}-/);
+			expect(q.counts()).toEqual({ queued: 2, running: 2 });
+			expect(changes.length).toBeGreaterThan(0);
+			q.cancelWhere(() => true);
+			await q.idle();
+		});
+
+		it('reports the global limit before provider slots', async () => {
+			const { run } = hang();
+			const q = new GradingQueue({
+				globalConcurrency: () => 2,
+				providerOf: (j) => j,
+				providerConcurrency: () => 4,
+				run
+			});
+			q.enqueue([cell('a', 0), cell('b', 0), cell('a', 1)]);
+			await flush();
+			expect(q.pendingCells().map((p) => p.blocker)).toEqual([
+				{ kind: 'global', used: 2, limit: 2 }
+			]);
+			q.cancelWhere(() => true);
+			await q.idle();
+		});
+
+		it('cancelWhere drops matching pending cells and aborts matching running ones', async () => {
+			const { run } = hang();
+			const dropped: string[] = [];
+			const q = new GradingQueue({
+				globalConcurrency: () => 1,
+				providerOf: () => 'p',
+				providerConcurrency: () => 1,
+				onDropped: (c) => dropped.push(c.documentId),
+				run
+			});
+			q.enqueue([cell('j', 0), cell('j', 1), cell('j', 2), cell('j', 3, 'r2')]);
+			await flush();
+			expect(q.cancelWhere((c) => c.documentId === 'd2')).toBe(1);
+			expect(dropped).toEqual(['d2']);
+			expect(q.cancelWhere((c) => c.rubricId === 'r1')).toBe(2); // d1 pending + d0 running
+			await flush();
+			expect(q.pendingCells().map((p) => p.cell.documentId)).toEqual([]);
+			expect(q.runningCells().map((r) => r.cell.documentId)).toEqual(['d3']);
+			expect(q.cancelWhere(() => false)).toBe(0);
+			q.cancelWhere(() => true);
+			await q.idle();
+		});
+	});
 });

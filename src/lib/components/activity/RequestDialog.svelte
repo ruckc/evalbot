@@ -400,7 +400,7 @@
 								{#if r.rubricId}
 									<DescriptionTerm>Rubric</DescriptionTerm>
 									<DescriptionDetail>
-										<a href={resolve('/rubrics/[id]/results', { id: r.rubricId })}>
+										<a href={resolve('/rubrics/[id]/submissions', { id: r.rubricId })}>
 											{r.rubricName ?? rubricName(r.rubricId) ?? 'Rubric'}
 										</a>
 									</DescriptionDetail>

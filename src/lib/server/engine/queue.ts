@@ -18,8 +18,15 @@ export interface QueueStatus {
 }
 
 export interface QueueDeps {
-	/** Grade one cell. Should resolve with its outcome; a rejection counts as 'failed'. */
-	run(cell: Cell, signal: AbortSignal): Promise<CellOutcome>;
+	/**
+	 * Grade one cell. Should resolve with its outcome; a rejection counts as 'failed'. `onRequest` is
+	 * called with the llm_requests row id when the cell's LLM request starts (see `runningCells`).
+	 */
+	run(
+		cell: Cell,
+		signal: AbortSignal,
+		onRequest: (requestId: string) => void
+	): Promise<CellOutcome>;
 	globalConcurrency(): number;
 	/** Provider id of a judge (judges sharing a provider share its slots). undefined → the judge id. */
 	providerOf(judgeId: string): string | undefined;
@@ -31,6 +38,32 @@ export interface QueueDeps {
 	onStatus?(rubricId: string, status: QueueStatus): void;
 	/** Called for pending cells dropped by cancel(). */
 	onDropped?(cell: Cell): void;
+	/** Called whenever cells are added, started, finished or cancelled (any rubric). */
+	onChange?(): void;
+}
+
+/** What keeps a pending cell from starting right now (null: it starts on the next pump). */
+export type QueueBlocker =
+	| { kind: 'global'; used: number; limit: number }
+	/** The same cell is still running (it was re-queued meanwhile). */
+	| { kind: 'same-cell' }
+	| { kind: 'provider'; providerId: string; used: number; limit: number; waiting: number };
+
+export interface PendingCell {
+	cell: Cell;
+	key: string;
+	enqueuedAt: string;
+	providerId: string;
+	blocker: QueueBlocker | null;
+}
+
+export interface RunningCell {
+	cell: Cell;
+	key: string;
+	enqueuedAt: string;
+	startedAt: string;
+	providerId: string;
+	requestId: string | null;
 }
 
 export const cellKey = (c: Cell) => `${c.documentId}|${c.criterionId}|${c.judgeId}`;
@@ -39,11 +72,15 @@ interface Running {
 	cell: Cell;
 	controller: AbortController;
 	providerId: string;
+	enqueuedAt: string;
+	startedAt: string;
+	requestId: string | null;
 }
 
 export class GradingQueue {
 	private pending: Cell[] = [];
 	private pendingKeys = new Set<string>();
+	private enqueuedAt = new Map<string, string>();
 	private running = new Map<string, Running>();
 	private stats = new Map<string, { done: number; failed: number }>();
 	private waiters: (() => void)[] = [];
@@ -71,25 +108,111 @@ export class GradingQueue {
 			}
 			touched.add(c.rubricId);
 			this.pendingKeys.add(key);
+			this.enqueuedAt.set(key, new Date().toISOString());
 			this.pending.push(c);
 			accepted.push(c);
 		}
 		for (const r of touched) this.emit(r);
-		if (accepted.length) this.schedulePump();
+		if (accepted.length) {
+			this.changed();
+			this.schedulePump();
+		}
 		return accepted;
 	}
 
 	/** Drop pending cells of a rubric and abort its running ones. */
-	cancel(rubricId: string): void {
-		const dropped = this.pending.filter((c) => c.rubricId === rubricId);
-		this.pending = this.pending.filter((c) => c.rubricId !== rubricId);
-		for (const c of dropped) {
-			this.pendingKeys.delete(cellKey(c));
-			this.deps.onDropped?.(c);
+	cancel(rubricId: string): number {
+		const n = this.cancelWhere((c) => c.rubricId === rubricId);
+		this.emit(rubricId); // always report, even when nothing matched
+		return n;
+	}
+
+	/**
+	 * Drop pending cells matching `pred` (onDropped is called for each) and abort matching running ones
+	 * (their run() sees the signal and resolves 'cancelled'). Returns how many cells were affected.
+	 */
+	cancelWhere(pred: (c: Cell) => boolean): number {
+		const dropped = this.pending.filter(pred);
+		const touched = new Set<string>();
+		if (dropped.length) {
+			const drop = new Set(dropped);
+			this.pending = this.pending.filter((c) => !drop.has(c));
 		}
-		for (const r of this.running.values()) if (r.cell.rubricId === rubricId) r.controller.abort();
-		this.emit(rubricId);
+		for (const c of dropped) {
+			const key = cellKey(c);
+			this.pendingKeys.delete(key);
+			if (!this.running.has(key)) this.enqueuedAt.delete(key);
+			touched.add(c.rubricId);
+			try {
+				this.deps.onDropped?.(c);
+			} catch (err) {
+				console.error('[queue] onDropped failed', err);
+			}
+		}
+		let aborted = 0;
+		for (const r of this.running.values()) {
+			if (r.controller.signal.aborted || !pred(r.cell)) continue;
+			r.controller.abort();
+			aborted++;
+		}
+		for (const r of touched) this.emit(r);
+		if (dropped.length) this.changed();
 		this.checkIdle();
+		return dropped.length + aborted;
+	}
+
+	/**
+	 * Pending cells in execution order, each with what currently keeps it from starting. Simulates the
+	 * pump: earlier cells that could start take their global/provider capacity first.
+	 */
+	pendingCells(): PendingCell[] {
+		const globalMax = this.globalMax();
+		let globalUsed = this.running.size;
+		const used = new Map<string, number>();
+		const limits = new Map<string, number>();
+		const out: PendingCell[] = [];
+		for (const c of this.pending) {
+			const key = cellKey(c);
+			const pid = this.deps.providerOf(c.judgeId) ?? `judge:${c.judgeId}`;
+			if (!limits.has(pid)) limits.set(pid, this.providerMax(pid));
+			if (!used.has(pid)) used.set(pid, this.slots.used(pid));
+			const limit = limits.get(pid)!;
+			const waiting = this.slots.waiting(pid);
+			let blocker: QueueBlocker | null = null;
+			if (globalUsed >= globalMax) blocker = { kind: 'global', used: globalUsed, limit: globalMax };
+			else if (this.running.has(key)) blocker = { kind: 'same-cell' };
+			else if (used.get(pid)! >= limit || waiting > 0)
+				blocker = { kind: 'provider', providerId: pid, used: used.get(pid)!, limit, waiting };
+			else {
+				globalUsed++;
+				used.set(pid, used.get(pid)! + 1);
+			}
+			out.push({
+				cell: c,
+				key,
+				enqueuedAt: this.enqueuedAt.get(key) ?? '',
+				providerId: pid,
+				blocker
+			});
+		}
+		return out;
+	}
+
+	/** Running cells in start order, with the id of their current LLM request (if one started). */
+	runningCells(): RunningCell[] {
+		return [...this.running.entries()].map(([key, r]) => ({
+			cell: r.cell,
+			key,
+			enqueuedAt: r.enqueuedAt,
+			startedAt: r.startedAt,
+			providerId: r.providerId,
+			requestId: r.requestId
+		}));
+	}
+
+	/** Total pending / running cells across all rubrics. */
+	counts(): { queued: number; running: number } {
+		return { queued: this.pending.length, running: this.running.size };
 	}
 
 	status(rubricId: string): QueueStatus {
@@ -130,6 +253,22 @@ export class GradingQueue {
 		}
 	}
 
+	private changed() {
+		try {
+			this.deps.onChange?.();
+		} catch (err) {
+			console.error('[queue] onChange failed', err);
+		}
+	}
+
+	private globalMax(): number {
+		return Math.max(1, Math.floor(this.deps.globalConcurrency() || 1));
+	}
+
+	private providerMax(pid: string): number {
+		return Math.max(1, Math.floor(this.deps.providerConcurrency(pid) || 1));
+	}
+
 	private schedulePump() {
 		if (this.pumpScheduled) return;
 		this.pumpScheduled = true;
@@ -140,7 +279,7 @@ export class GradingQueue {
 	}
 
 	private pump() {
-		const globalMax = Math.max(1, Math.floor(this.deps.globalConcurrency() || 1));
+		const globalMax = this.globalMax();
 		const providerOf = new Map<string, string>();
 		const providerMax = new Map<string, number>();
 		const pidOf = (j: string) => {
@@ -148,8 +287,7 @@ export class GradingQueue {
 			return providerOf.get(j)!;
 		};
 		const limitFor = (p: string) => {
-			if (!providerMax.has(p))
-				providerMax.set(p, Math.max(1, Math.floor(this.deps.providerConcurrency(p) || 1)));
+			if (!providerMax.has(p)) providerMax.set(p, this.providerMax(p));
 			return providerMax.get(p)!;
 		};
 		for (let i = 0; i < this.pending.length && this.running.size < globalMax;) {
@@ -169,11 +307,24 @@ export class GradingQueue {
 
 	private start(cell: Cell, key: string, providerId: string) {
 		const controller = new AbortController();
-		this.running.set(key, { cell, controller, providerId });
+		const entry: Running = {
+			cell,
+			controller,
+			providerId,
+			enqueuedAt: this.enqueuedAt.get(key) ?? new Date().toISOString(),
+			startedAt: new Date().toISOString(),
+			requestId: null
+		};
+		this.running.set(key, entry);
 		this.emit(cell.rubricId);
+		this.changed();
+		const onRequest = (id: string) => {
+			entry.requestId = id;
+			this.changed();
+		};
 		let p: Promise<CellOutcome>;
 		try {
-			p = this.deps.run(cell, controller.signal);
+			p = this.deps.run(cell, controller.signal, onRequest);
 		} catch (err) {
 			p = Promise.reject(err instanceof Error ? err : new Error(String(err)));
 		}
@@ -184,12 +335,14 @@ export class GradingQueue {
 			})
 			.then((outcome) => {
 				this.running.delete(key);
+				if (!this.pendingKeys.has(key)) this.enqueuedAt.delete(key);
 				this.slots.release(providerId); // notifies onRelease → schedulePump
 				const s = this.stats.get(cell.rubricId) ?? { done: 0, failed: 0 };
 				if (outcome === 'done') s.done++;
 				else if (outcome === 'failed') s.failed++;
 				this.stats.set(cell.rubricId, s);
 				this.emit(cell.rubricId);
+				this.changed();
 				this.pump();
 			});
 	}

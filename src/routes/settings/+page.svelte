@@ -4,6 +4,7 @@
 		Callout,
 		Cluster,
 		EmptyState,
+		MenuButton,
 		NumberInput,
 		Page,
 		Panel,
@@ -369,7 +370,7 @@
 			judges = judges.map((x) => (x.id === j.id ? saved : x));
 			if (staleCells > 0)
 				toasts.warning(
-					`${staleCells} graded cell${staleCells === 1 ? ' is' : 's are'} now outdated for ${saved.label}. Use Regrade stale on each rubric's Results tab.`,
+					`${staleCells} graded cell${staleCells === 1 ? ' is' : 's are'} now outdated for ${saved.label}. Use Regrade stale on each rubric's Submissions tab.`,
 					10000
 				);
 			return true;
@@ -659,7 +660,7 @@
 									'Models',
 									{ header: 'Parallel', align: 'end', width: '4.5rem' },
 									{ header: 'Judges', align: 'end', width: '4.5rem' },
-									{ header: '', width: '16.5rem' }
+									{ header: '', width: '3.5rem' }
 								]}
 							>
 								{#each providers as p (p.id)}
@@ -738,39 +739,34 @@
 										</td>
 										<td class="num">{p.judgeCount}</td>
 										<td>
-											<div class="actions">
-												<Button
-													size="sm"
-													variant="outlined"
-													icon={p.status === 'connected' ? 'refresh' : 'zap'}
-													loading={connecting[p.id]}
-													onclick={() => connect(p)}
-												>
-													{p.status === 'connected' ? 'Refresh' : 'Connect'}
-												</Button>
-												<Button
-													size="sm"
-													variant="tonal"
-													intent="primary"
-													icon="layers"
-													onclick={() => openPicker(p)}
-												>
-													Models
-												</Button>
-												<Button
+											<div class="row-menu">
+												{#if connecting[p.id]}<Spinner size={14} label="Connecting" />{/if}
+												<MenuButton
+													label={`Actions for ${p.label}`}
+													icon="more"
+													iconOnly
+													tooltip="Actions"
 													size="sm"
 													variant="minimal"
-													icon="edit"
-													aria-label={`Edit ${p.label}`}
-													onclick={() => openEditProvider(p)}
-												/>
-												<Button
-													size="sm"
-													variant="minimal"
-													intent="danger"
-													icon="trash"
-													aria-label={`Delete ${p.label}`}
-													onclick={() => removeProvider(p)}
+													align="end"
+													items={[
+														{
+															label: p.status === 'connected' ? 'Refresh models' : 'Connect',
+															icon: p.status === 'connected' ? 'refresh' : 'zap',
+															disabled: !!connecting[p.id],
+															tooltip: connecting[p.id] ? 'Connecting…' : undefined,
+															onselect: () => void connect(p)
+														},
+														{ label: 'Models', icon: 'layers', onselect: () => openPicker(p) },
+														{ label: 'Edit', icon: 'edit', onselect: () => openEditProvider(p) },
+														{ divider: true },
+														{
+															label: 'Delete',
+															icon: 'trash',
+															danger: true,
+															onselect: () => void removeProvider(p)
+														}
+													]}
 												/>
 											</div>
 										</td>
@@ -828,7 +824,7 @@
 									'Provider / model',
 									'Persona',
 									{ header: 'Temp', align: 'end', width: '3.5rem' },
-									{ header: '', width: '9rem' }
+									{ header: '', width: '3.5rem' }
 								]}
 							>
 								{#each judges as j (j.id)}
@@ -878,31 +874,33 @@
 										</td>
 										<td class="num">{j.temperature}</td>
 										<td>
-											<div class="actions">
-												<Button
+											<div class="row-menu">
+												{#if duplicating[j.id]}<Spinner size={14} label="Duplicating" />{/if}
+												<MenuButton
+													label={`Actions for ${j.label}`}
+													icon="more"
+													iconOnly
+													tooltip="Actions"
 													size="sm"
 													variant="minimal"
-													icon="edit"
-													onclick={() => openEditJudge(j)}
-												>
-													Edit
-												</Button>
-												<Button
-													size="sm"
-													variant="minimal"
-													icon="copy"
-													aria-label={`Duplicate ${j.label}`}
-													tooltip="Duplicate — e.g. to add another persona on the same model"
-													loading={duplicating[j.id]}
-													onclick={() => duplicate(j)}
-												/>
-												<Button
-													size="sm"
-													variant="minimal"
-													intent="danger"
-													icon="trash"
-													aria-label={`Delete ${j.label}`}
-													onclick={() => removeJudge(j)}
+													align="end"
+													items={[
+														{ label: 'Edit', icon: 'edit', onselect: () => openEditJudge(j) },
+														{
+															label: 'Duplicate',
+															icon: 'copy',
+															description: 'e.g. to add another persona on the same model',
+															disabled: !!duplicating[j.id],
+															onselect: () => void duplicate(j)
+														},
+														{ divider: true },
+														{
+															label: 'Delete',
+															icon: 'trash',
+															danger: true,
+															onselect: () => void removeJudge(j)
+														}
+													]}
 												/>
 											</div>
 										</td>
@@ -1353,11 +1351,11 @@
 		text-align: end;
 		font-variant-numeric: tabular-nums;
 	}
-	.actions {
+	.row-menu {
 		display: flex;
 		align-items: center;
-		gap: var(--tr-space-2);
-		flex-wrap: wrap;
+		justify-content: flex-end;
+		gap: var(--tr-space-1);
 	}
 	.selftest,
 	.decisions {

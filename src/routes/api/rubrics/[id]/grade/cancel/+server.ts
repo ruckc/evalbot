@@ -5,6 +5,7 @@ import { cancelGrading } from '#lib/server/engine';
 
 export const POST: RequestHandler = ({ params }) =>
 	respond(() => {
-		cancelGrading(params.id);
-		return json({ ok: true });
+		// Grading only (kind 'grade'); POST /api/queue/cancel { rubricId } also cancels compiles.
+		const cancelled = cancelGrading(params.id);
+		return json({ ok: true, cancelled });
 	});

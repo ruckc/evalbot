@@ -69,6 +69,24 @@ export function pageBasisHint(f: DocumentFile): { label: string; tip: string } |
 	};
 }
 
+const DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+/** `accept` for submission uploads: PDFs, Word files and .zip archives. */
+export const SUBMISSION_ACCEPT = `.pdf,.docx,.zip,application/pdf,${DOCX_MIME},application/zip,application/x-zip-compressed`;
+
+/** Opens the extracted-text viewer dialog at a submission (optionally a file and page). */
+export type TextViewRequest = { doc: EvalDocument; fileId?: string; page?: number };
+
+/** Why "Reprocess skipped files" is unavailable for a submission without a retained archive. */
+export const NO_SOURCE =
+	"The original archive wasn't kept for this submission — use Add files to upload the skipped files.";
+
+export const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
+
+export function isZipFile(f: File | undefined): boolean {
+	if (!f) return false;
+	return /\.zip$/i.test(f.name) || f.type === 'application/zip' || f.type.includes('x-zip');
+}
+
 /**
  * In-app link to the extracted-text viewer on the Submissions tab, opened at a file (and page).
  * Used for Word files, which the browser can't display.
@@ -77,7 +95,7 @@ export function textViewerHref(d: EvalDocument, fileId?: string, page?: number |
 	const q = new URLSearchParams({ view: d.id });
 	if (fileId) q.set('file', fileId);
 	if (page) q.set('page', String(page));
-	return `${resolve('/rubrics/[id]/documents', { id: d.rubricId })}?${q}`;
+	return `${resolve('/rubrics/[id]/submissions', { id: d.rubricId })}?${q}`;
 }
 
 /**

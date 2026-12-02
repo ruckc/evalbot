@@ -103,10 +103,20 @@ function parentChain(c: Criterion, all: Criterion[]): string[] {
 	return out;
 }
 
+export interface CompileOptions {
+	/** Called with the llm_requests row id when the compile request starts (after the slot is taken). */
+	onRequest?: (requestId: string) => void;
+}
+
+/**
+ * Compile one leaf criterion. On abort (`signal`) the in-flight request is cancelled, the request row ends
+ * 'cancelled' and compileStatus is left as it was (there is no in-progress status to undo).
+ */
 export async function compileCriterion(
 	rubricId: string,
 	criterionId: string,
-	signal?: AbortSignal
+	signal?: AbortSignal,
+	opts: CompileOptions = {}
 ): Promise<Criterion> {
 	const rubric = repo.getRubric(rubricId);
 	if (!rubric) throw new Error(`Rubric not found: ${rubricId}`);
@@ -120,7 +130,13 @@ export async function compileCriterion(
 		);
 	}
 	const { assistant, client: raw } = assistantClient();
-	const client = withRequestLog(raw, judgeContext(assistant, 'compile', { rubricId, criterionId }));
+	const client = withRequestLog(
+		raw,
+		judgeContext(assistant, 'compile', { rubricId, criterionId }),
+		{
+			onStart: opts.onRequest
+		}
+	);
 	try {
 		// Takes one of the assistant provider's concurrency slots (shared with grading).
 		const out = await withJudgeSlot(
@@ -152,6 +168,8 @@ export async function compileCriterion(
 		if (!updated) throw new Error('Criterion disappeared during compilation');
 		return updated;
 	} catch (err) {
+		if (signal?.aborted)
+			throw new Error(`Compiling "${criterion.title}" was cancelled`, { cause: err });
 		try {
 			repo.setCompileStatus(criterionId, 'error');
 		} catch {
@@ -161,23 +179,27 @@ export async function compileCriterion(
 	}
 }
 
+/** Leaf criteria to compile: the given ids (leaves only), else every uncompiled/stale/errored leaf. */
+export function compileTargets(rubricId: string, criterionIds?: string[]): Criterion[] {
+	const leaves = leafCriteria(repo.listCriteria(rubricId));
+	return criterionIds?.length
+		? leaves.filter((c) => criterionIds.includes(c.id))
+		: leaves.filter((c) => c.compileStatus !== 'compiled');
+}
+
 /** Compile every leaf criterion that is uncompiled, stale or errored (or the given ids). */
 export async function compileRubric(
 	rubricId: string,
 	opts: { criterionIds?: string[]; concurrency?: number; signal?: AbortSignal } = {}
 ): Promise<{ compiled: string[]; failed: { criterionId: string; error: string }[] }> {
-	const all = repo.listCriteria(rubricId);
-	const leaves = leafCriteria(all);
-	const targets = opts.criterionIds?.length
-		? leaves.filter((c) => opts.criterionIds!.includes(c.id))
-		: leaves.filter((c) => c.compileStatus !== 'compiled');
+	const targets = compileTargets(rubricId, opts.criterionIds);
 	const compiled: string[] = [];
 	const failed: { criterionId: string; error: string }[] = [];
 	const queue = [...targets];
 	const workers = Array.from(
 		{ length: Math.max(1, Math.min(opts.concurrency ?? 2, queue.length)) },
 		async () => {
-			for (let c = queue.shift(); c; c = queue.shift()) {
+			for (let c = queue.shift(); c && !opts.signal?.aborted; c = queue.shift()) {
 				try {
 					await compileCriterion(rubricId, c.id, opts.signal);
 					compiled.push(c.id);

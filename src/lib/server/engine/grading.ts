@@ -9,6 +9,7 @@ import { errorMessage } from './common';
 import { gradeCell, newGrade } from './grade';
 import { providerSlots } from './slots';
 import { GradingQueue, cellKey, type Cell, type CellOutcome, type QueueStatus } from './queue';
+import { notifyQueueChanged, registerQueueSource } from './queueEvents';
 
 /** Grade rows as they were before being re-queued; restored if the cell is cancelled. */
 const previous = new Map<string, Grade | undefined>();
@@ -32,7 +33,11 @@ function restoreOrCancel(cell: Cell): void {
 	}
 }
 
-export async function runCellPersisted(cell: Cell, signal: AbortSignal): Promise<CellOutcome> {
+export async function runCellPersisted(
+	cell: Cell,
+	signal: AbortSignal,
+	onRequest?: (requestId: string) => void
+): Promise<CellOutcome> {
 	const key = cellKey(cell);
 	const rubric = repo.getRubric(cell.rubricId);
 	const criterion = repo.getCriterion(cell.criterionId);
@@ -73,7 +78,8 @@ export async function runCellPersisted(cell: Cell, signal: AbortSignal): Promise
 				rubricId: rubric.id,
 				documentId: document.id,
 				criterionId: criterion.id
-			})
+			}),
+			{ onStart: onRequest }
 		);
 		const out = await gradeCell({ rubric, criterion, document, pages, judge, signal, client });
 		previous.delete(key);
@@ -109,15 +115,18 @@ type G = typeof globalThis & { [KEY]?: GradingQueue };
 export function gradingQueue(): GradingQueue {
 	const g = globalThis as G;
 	if (!g[KEY]) {
-		g[KEY] = new GradingQueue({
+		const q = new GradingQueue({
 			run: runCellPersisted,
 			globalConcurrency: () => repo.getSettings().globalConcurrency,
 			providerOf: (id) => repo.getJudge(id)?.providerId,
 			providerConcurrency: (id) => repo.getProvider(id)?.maxConcurrency ?? 1,
 			slots: providerSlots(),
 			onStatus: (rubricId, s) => publish(rubricId, { type: 'queue', ...s }),
-			onDropped: restoreOrCancel
+			onDropped: restoreOrCancel,
+			onChange: notifyQueueChanged
 		});
+		g[KEY] = q;
+		registerQueueSource('grade', () => q.counts());
 	}
 	return g[KEY];
 }
@@ -178,8 +187,9 @@ export function enqueueGrading(rubricId: string, opts: EnqueueOptions = {}): { q
 	return { queued: accepted.length };
 }
 
-export function cancelGrading(rubricId: string): void {
-	gradingQueue().cancel(rubricId);
+/** Cancel a rubric's grading: pending cells are dropped, running ones aborted (see cancelQueueItems). */
+export function cancelGrading(rubricId: string): number {
+	return gradingQueue().cancel(rubricId);
 }
 
 export function queueStatus(rubricId: string): QueueStatus {

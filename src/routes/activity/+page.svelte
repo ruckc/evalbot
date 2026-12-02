@@ -59,6 +59,7 @@
 	import TokenCount from '#lib/components/activity/TokenCount.svelte';
 	import UsageBreakdown from '#lib/components/activity/UsageBreakdown.svelte';
 	import RequestDialog from '#lib/components/activity/RequestDialog.svelte';
+	import PendingPanel from '#lib/components/activity/PendingPanel.svelte';
 	import type { ActivityEvent, PublicJudgeConfig, PublicProviderConfig, Rubric } from '#lib/types';
 
 	const PAGE_SIZE = 50;
@@ -243,10 +244,12 @@
 	const holdBack = $derived(scrolled || pagesLoaded > 1);
 
 	function applyEvent(e: ActivityEvent) {
+		if (e.type !== 'request') return; // queue changes are handled by the Pending panel
 		if (loadingFresh) {
 			buffered.push(e);
 			return;
 		}
+		if (e.type !== 'request') return;
 		const r = e.request as ActivityRequest;
 		const merge = (old: ActivityRequest) => ({
 			...r,
@@ -518,6 +521,14 @@
 
 	{@render filtersBar()}
 
+	<div class="pending">
+		<PendingPanel
+			rubricId={query.rubric}
+			{rubricName}
+			onopenrequest={(id: string) => setRequest(id)}
+		/>
+	</div>
+
 	{#if loading}
 		<div class="center"><Spinner label="Loading activity" /></div>
 	{:else if loadError}
@@ -727,7 +738,7 @@
 											<a
 												class="clip ctx"
 												title={ctx.join(' › ')}
-												href={resolve('/rubrics/[id]/results', { id: r.rubricId })}
+												href={resolve('/rubrics/[id]/submissions', { id: r.rubricId })}
 											>
 												{ctx.join(' › ')}
 											</a>
@@ -798,6 +809,10 @@
 />
 
 <style>
+	.pending {
+		margin-bottom: var(--tr-space-4);
+		min-width: 0;
+	}
 	.center {
 		display: flex;
 		justify-content: center;

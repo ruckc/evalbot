@@ -1,5 +1,5 @@
 // Live LLM request log: subscribes to the SSE stream at /api/activity/events (insert + update of a
-// request) with exponential-backoff reconnect. `onresync` fires after a reconnect so the page can
+// request, and `queue-changed` when pending work changes) with exponential-backoff reconnect. `onresync` fires after a reconnect so the page can
 // refetch whatever it missed while the stream was down.
 
 import { api } from './api';
@@ -49,7 +49,8 @@ export class ActivityStream {
 			if (!msg.data) return;
 			try {
 				const e = JSON.parse(msg.data) as ActivityEvent;
-				if (e?.type === 'request' && e.request) this.#onevent(e);
+				if ((e?.type === 'request' && e.request) || (e?.type === 'queue-changed' && e.counts))
+					this.#onevent(e);
 			} catch (err) {
 				console.warn('bad activity event', err, msg.data);
 			}

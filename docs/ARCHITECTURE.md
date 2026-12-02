@@ -417,10 +417,13 @@ filterOpenAiModels / isOpenAiChatModel   // pure, unit-tested
 resolveAssistant(): JudgeConfig        // settings.assistant → JudgeConfig shape (cache id 'assistant'); THROWS
                                        // "No assistant model configured. Choose a provider and model under Settings → Assistant."
 assistantClient(): { assistant, client } // no fallback to judges
-compileCriterion(rubricId, criterionId): Promise<Criterion>  // assistant provider/model + fixed COMPILE_SYSTEM; writes via repo.applyEdits({op:'set_measures'}, source 'compile')
-compileRubric(rubricId): Promise<void>                        // all uncompiled/stale leaf criteria
+compileCriterion(rubricId, criterionId, signal?, {onRequest?}): Promise<Criterion>  // assistant provider/model + fixed COMPILE_SYSTEM; writes via repo.applyEdits({op:'set_measures'}, source 'compile')
+//   aborted → request row 'cancelled', compileStatus left unchanged (no in-progress status); other failures → 'error'
+compileRubric(rubricId, {criterionIds?, concurrency?, signal?}): Promise<{compiled, failed}>  // compileTargets: given leaves, else uncompiled/stale/errored leaves
+startCompileJobs(rubricId, criterionIds, concurrency = 2): { accepted, done }  // background compiles (compile route), see Pending work
 enqueueGrading(rubricId, opts?: { documentIds?; criterionIds?; judgeIds?; onlyStale?: boolean }): { queued: number }
-cancelGrading(rubricId): void
+cancelGrading(rubricId): number        // grading only; = queue.cancel(rubricId) (generalized cancelWhere)
+listQueueItems(): QueueItem[]; queueItemCounts(): QueueCounts; cancelQueueItems(filter): number   // see Pending work
 queueStatus(rubricId): { queued; running; done; failed }
 runChatTurn(rubricId, userText: string): Promise<ChatMessage>   // streams chat-delta events, creates proposals
 applyProposal(proposalId): Promise<{ affectedCriterionIds: string[]; regradeQueued: number }>  // applyEdits + recompile changed criteria + enqueue regrade of affected cells
@@ -450,6 +453,36 @@ that file, then all files, correcting `file`/`page` to where the quote was found
 and chat LLM calls take a slot of the assistant's provider too (`withJudgeSlot`) and are served
 before queued cells when a slot frees; they do not count against globalConcurrency. Queue retries transient errors (429/5xx) with backoff, emits `grade` + `queue` events.
 Documents too long for a model's context: truncate pages with a visible note (log it in grade.summary).
+
+**Pending work** (`engine/pending.ts`, `compileJobs.ts`, `queueEvents.ts`; Activity → Pending):
+
+- `GradingQueue` keeps `enqueuedAt` per cell and, for running cells, `startedAt` + `requestId`. Its `run` dep
+  gets a third argument, an `onRequest(id)` hook; `runCellPersisted` hands it to `withRequestLog(…, {onStart})`, so
+  a running item's `requestId` is the llm_requests row currently executing (retries/repairs stay in that row).
+- `GradingQueue.pendingCells()` simulates the pump over the pending list in order (earlier cells that could start
+  take global/provider capacity first) and returns each cell's blocker: `global` (running grade cells vs
+  `settings.globalConcurrency`) is checked first, then `same-cell` (re-queued while running), then `provider`
+  (`slots.used(pid)` — which also counts compile/chat holders — vs `maxConcurrency`, or interactive waiters ahead).
+  `waitingReason`: "waiting for the global limit (U of L in use)", "waiting for a slot on <provider label>
+  (U of L in use)", "waiting for a slot on <label> (N interactive requests first)", "waiting for the current run
+  of this cell to finish"; no blocker (transient, before the next pump) → "starting".
+- Background compiles (POST /api/rubrics/[id]/compile) are `compileJobs()` entries keyed `compile:<criterionId>`
+  (deduped while live; explicit ids run with 1 worker, a whole-rubric compile with 2). A job is 'queued' until its
+  LLM request starts (onStart → 'running', requestId); a picked job waiting for the assistant provider's slot
+  says "waiting for a slot on <label> (U of L in use)", an unpicked one "queued behind N earlier compile items".
+  Each job has its own AbortController passed to `compileCriterion`.
+- `listQueueItems()`: queued items first with 1-based `position` (compile jobs, then grading cells in queue order —
+  slot waiters are served before the queue), then running items (`position` null). Names come from repo lookups
+  (rubric name, document filename, criterion title, judge label, provider label + model; compile items use the
+  assistant's provider/model).
+- `cancelQueueItems({keys?, rubricId?, documentId?, criterionId?, judgeId?, kind?, all?})`: every given field must
+  match (compile items never match documentId/judgeId); an empty filter cancels nothing unless `all`. Queued grade
+  cells are dropped (`onDropped` → previous done grade restored, else 'error' "Cancelled"); running ones are
+  aborted (in-flight HTTP request aborted, request row 'cancelled', same restore). Queued compiles are dropped;
+  running ones aborted. Returns the number cancelled. Deleting a rubric/document cancels its items.
+- `queue-changed` ActivityEvents: queue/compile changes call `notifyQueueChanged()`; the first change opens a
+  250 ms window and one event `{type:'queue-changed', counts}` is published at its end with the summed counts of
+  the registered sources (`registerQueueSource('grade' | 'compile', …)`). Per-rubric `queue` LiveEvents unchanged.
 
 Chat agent tools (proposals are never auto-applied; the user accepts in UI):
 `get_rubric` (incl. rubric defaultLevels and each criterion's levelsMode), `search_documents(query)` (keyword search over page text, returns snippets with file + page refs),
@@ -496,7 +529,8 @@ GET/DELETE      /api/rubrics/[id]
 GET/POST        /api/rubrics                POST {name, description?, context?, defaultLevels?} → 201 Rubric
 POST            /api/rubrics/[id]/edits     body {edits, summary} → applyEdits(source 'editor'); response includes affectedCriterionIds
                                             and createdCriterionIds
-POST            /api/rubrics/[id]/compile   body {criterionIds?} → 202 | 400 if the assistant is not configured
+POST            /api/rubrics/[id]/compile   body {criterionIds?} → 202 {ok, started, queued: criterionIds accepted}
+                                            | 400 if the assistant is not configured (jobs visible in /api/queue)
 GET             /api/rubrics/[id]/changes
 GET/POST        /api/rubrics/[id]/documents POST multipart: "files" (PDFs, .docx and/or .zip, multiple) + optional
                                             "zipMode" ('single' | 'split') → 201 EvalDocument[]. All files are
@@ -519,7 +553,11 @@ POST            /api/documents/[id]/reprocess → {document, added: DocumentFile
 GET             /api/documents/[id]/file    serves the first file (compatibility)
 GET             /api/rubrics/[id]/results   → ResultsMatrix
 POST            /api/rubrics/[id]/grade     body {documentIds?, criterionIds?, judgeIds?, onlyStale?}
-POST            /api/rubrics/[id]/grade/cancel
+POST            /api/rubrics/[id]/grade/cancel  → {ok, cancelled}  (grading only)
+GET             /api/queue                  → {items: QueueItem[], counts: QueueCounts}  (all rubrics; see Pending work)
+POST            /api/queue/cancel           body {keys?: string[], rubricId?, documentId?, criterionId?, judgeId?,
+                                            kind?: 'grade'|'compile', all?: boolean} → {cancelled} | 400 with no selector
+                                            and no `all: true`
 GET             /api/rubrics/[id]/events    SSE of LiveEvent (JSON per `data:` line, heartbeat every 15s)
 GET/POST        /api/rubrics/[id]/chat      POST {text} → starts turn, returns {messageId} (400 if the assistant is not configured); content streams over SSE
 POST            /api/proposals/[id]/apply   POST /api/proposals/[id]/reject
@@ -536,7 +574,8 @@ GET             /api/activity/summary       same filters (+ tzOffset minutes for
                                             byPurpose: {purpose, …}[], byDay: {day: 'YYYY-MM-DD', …}[]}; totals also carry
                                             cacheWriteTokens + cancelled; null token figures count as 0 in sums;
                                             labels are those of each group's most recent row.
-GET             /api/activity/events        SSE of ActivityEvent (insert + update of each request; heartbeat 15s)
+GET             /api/activity/events        SSE of ActivityEvent (insert + update of each request, coalesced
+                                            `queue-changed` {counts}; heartbeat 15s)
 GET             /api/activity/[id]          → LlmRequestLog (with payloadCount, + captureDecision: CaptureDecision | null
                                             from the in-memory log) | 404
 GET             /api/activity/capture-log   → CaptureDecision[] (in memory, last 200, newest first)

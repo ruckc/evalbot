@@ -3,13 +3,15 @@ import { z } from 'zod';
 import type { RequestHandler } from './$types';
 import * as repo from '#lib/server/repo';
 import { body, HttpError, notFound, respond } from '#lib/server/http';
-import { resolveAssistant, compileCriterion, compileRubric } from '#lib/server/engine';
+import { resolveAssistant, compileTargets, startCompileJobs } from '#lib/server/engine';
 
 const schema = z.object({ criterionIds: z.array(z.string()).optional() });
 
 /**
  * Starts compilation in the background and returns 202 immediately; progress arrives as `criterion`
- * SSE events (compileStatus → 'compiled' / 'error'). Compiling can take minutes for a large rubric.
+ * SSE events (compileStatus → 'compiled' / 'error'). Each criterion is a `compile:<criterionId>` item in
+ * GET /api/queue (cancellable via POST /api/queue/cancel); criteria already being compiled are skipped.
+ * → { ok, started: 'all' | number, queued: string[] }
  */
 export const POST: RequestHandler = ({ params, request }) =>
 	respond(async () => {
@@ -26,17 +28,12 @@ export const POST: RequestHandler = ({ params, request }) =>
 				const c = repo.getCriterion(cid);
 				if (!c || c.rubricId !== rubricId) throw new HttpError(404, `Criterion not found: ${cid}`);
 			}
-			void (async () => {
-				for (const cid of criterionIds) {
-					try {
-						await compileCriterion(rubricId, cid);
-					} catch (e) {
-						console.error('[compile] criterion', cid, e);
-					}
-				}
-			})();
-		} else {
-			compileRubric(rubricId).catch((e: unknown) => console.error('[compile] rubric', rubricId, e));
 		}
-		return json({ ok: true, started: criterionIds?.length ?? 'all' }, { status: 202 });
+		const targets = compileTargets(rubricId, criterionIds).map((c) => c.id);
+		// Explicit ids run one at a time (as before); a whole-rubric compile uses two workers.
+		const { accepted } = startCompileJobs(rubricId, targets, criterionIds?.length ? 1 : 2);
+		return json(
+			{ ok: true, started: criterionIds?.length ?? 'all', queued: accepted },
+			{ status: 202 }
+		);
 	});

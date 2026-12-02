@@ -1,6 +1,8 @@
 <script lang="ts">
 	import '@ruckc/truss-ui/styles.css';
-	import { DialogHost, Navbar, NavList, Toaster } from '@ruckc/truss-ui';
+	import { DialogHost, Navbar, NavLink, NavList, Toaster } from '@ruckc/truss-ui';
+	import { onDestroy, onMount } from 'svelte';
+	import { queue } from '#lib/client/queue.svelte';
 	import { page } from '$app/state';
 	import { resolve } from '$app/paths';
 	import favicon from '#lib/assets/favicon.svg';
@@ -21,6 +23,14 @@
 		},
 		{ label: 'Settings', href: resolve('/settings'), current: page.route.id === '/settings' }
 	]);
+
+	// Pending-work count next to "Activity" (queued + running grading/compile work).
+	let release: (() => void) | null = null;
+	onMount(() => {
+		release = queue.acquire();
+	});
+	onDestroy(() => release?.());
+	const pendingCount = $derived(queue.available ? queue.total : 0);
 </script>
 
 <svelte:head>
@@ -31,7 +41,22 @@
 <div class="app">
 	<Navbar brandHref={resolve('/')} collapseBelow={640}>
 		{#snippet brand()}EvalBot{/snippet}
-		{#snippet menu()}<NavList label="Main" {items} />{/snippet}
+		{#snippet menu()}
+			<NavList label="Main">
+				{#each items as it (it.href)}
+					<li>
+						<NavLink href={it.href} current={it.current}>
+							{it.label}
+							{#if it.label === 'Activity' && pendingCount > 0}
+								<span class="count" title={`${pendingCount} pending`}>
+									{pendingCount}<span class="sr-only"> pending</span>
+								</span>
+							{/if}
+						</NavLink>
+					</li>
+				{/each}
+			</NavList>
+		{/snippet}
 	</Navbar>
 	<main class="app-main">
 		{@render children()}
@@ -52,6 +77,29 @@
 		height: 100dvh;
 		background: var(--tr-surface);
 		color: var(--tr-on-surface);
+	}
+	.count {
+		display: inline-block;
+		min-width: 1.25rem;
+		margin-inline-start: var(--tr-space-1);
+		padding: 0 5px;
+		box-sizing: border-box;
+		border-radius: 999px;
+		background: var(--tr-primary);
+		color: var(--tr-on-primary);
+		font-size: var(--tr-text-xs);
+		font-weight: 600;
+		line-height: 1.25rem;
+		text-align: center;
+		font-variant-numeric: tabular-nums;
+	}
+	.sr-only {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip-path: inset(50%);
+		white-space: nowrap;
 	}
 	.app-main {
 		flex: 1;

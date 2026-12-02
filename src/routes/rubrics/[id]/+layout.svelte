@@ -30,8 +30,8 @@
 		viewer.close();
 	});
 
-	// Deep link: ?viewer=<docId>&file=<fileId>&page=<n> opens the document viewer there (Results and
-	// Submissions tabs). The params are dropped afterwards so a reload doesn't reopen it.
+	// Deep link: ?viewer=<docId>&file=<fileId>&page=<n> opens the document viewer there
+	// (Submissions tab). The params are dropped afterwards so a reload doesn't reopen it.
 	$effect(() => {
 		const q = page.url.searchParams;
 		const id = q.get('viewer');
@@ -59,15 +59,14 @@
 
 	const tabs = [
 		{ id: 'rubric', label: 'Rubric', icon: 'book' },
-		{ id: 'documents', label: 'Submissions', icon: 'file' },
-		{ id: 'results', label: 'Results', icon: 'table' },
+		{ id: 'submissions', label: 'Submissions', icon: 'table' },
 		{ id: 'history', label: 'History', icon: 'history' }
 	];
 
 	const current = $derived.by(() => {
 		const r = page.route.id ?? '';
-		if (r.endsWith('/documents')) return 'documents';
-		if (r.endsWith('/results')) return 'results';
+		if (r.endsWith('/submissions') || r.endsWith('/documents') || r.endsWith('/results'))
+			return 'submissions';
 		if (r.endsWith('/history')) return 'history';
 		return 'rubric';
 	});
@@ -75,10 +74,8 @@
 	function hrefFor(tab: string) {
 		const id = params.id;
 		switch (tab) {
-			case 'documents':
-				return resolve('/rubrics/[id]/documents', { id });
-			case 'results':
-				return resolve('/rubrics/[id]/results', { id });
+			case 'submissions':
+				return resolve('/rubrics/[id]/submissions', { id });
 			case 'history':
 				return resolve('/rubrics/[id]/history', { id });
 			default:

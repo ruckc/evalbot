@@ -190,7 +190,7 @@
 				toasts.success(`Saved ${saved.label}`);
 				if (staleCells > 0)
 					toasts.warning(
-						`${staleCells} graded cell${staleCells === 1 ? ' is' : 's are'} now outdated for ${saved.label}. Use Regrade stale on each rubric's Results tab.`,
+						`${staleCells} graded cell${staleCells === 1 ? ' is' : 's are'} now outdated for ${saved.label}. Use Regrade stale on each rubric's Submissions tab.`,
 						10000
 					);
 				onsaved?.(saved);
