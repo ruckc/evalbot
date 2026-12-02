@@ -90,7 +90,7 @@ export function deltaText(delta: unknown): string {
 export function describeResponseShape(res: unknown): string {
 	if (!isObj(res)) return `response body is ${Array.isArray(res) ? 'an array' : typeof res}`;
 	const top = Object.keys(res).slice(0, 10).join(', ');
-	const c0 = Array.isArray(res.choices) ? res.choices[0] : undefined;
+	const c0: unknown = Array.isArray(res.choices) ? (res.choices as unknown[])[0] : undefined;
 	if (!isObj(c0)) return `top-level keys: ${top}; no choices[0]`;
 	const m = c0.message;
 	const mDesc = Array.isArray(m)
