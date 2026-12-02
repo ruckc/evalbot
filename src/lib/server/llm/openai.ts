@@ -8,6 +8,13 @@ import type {
 import type { CompletionUsage } from 'openai/resources/completions';
 import type { JudgeConfig, TokenUsage } from '#lib/types';
 import { extractJson, runStructured, schemaInstruction, strictify, toJsonSchema } from './json';
+import {
+	choiceHasReasoning,
+	choiceRefusal,
+	deltaText,
+	describeResponseShape,
+	responseText
+} from './openaiShape';
 import { errorStatus, withRetry } from './retry';
 import { captureFetch, markAttempt, noteAttemptError } from './capture';
 import { addUsage, StructuredOutputError, type CallMeta } from './types';
@@ -233,13 +240,14 @@ export function openaiClient(judge: JudgeConfig): LlmClient {
 							}
 							throw err;
 						}
-						const choice = res.choices[0];
-						if (choice?.message?.refusal)
-							throw new Error(`Model refused: ${choice.message.refusal}`);
-						const text = choice?.message?.content ?? '';
+						const choice = (res.choices as unknown[] | undefined)?.[0] as
+							{ finish_reason?: string } | undefined;
+						const refusal = choiceRefusal(choice);
+						if (refusal) throw new Error(`Model refused: ${refusal}`);
+						// Tolerates non-standard shapes (message as an array, content parts, Responses API…).
+						const text = responseText(res);
 						if (!text.trim()) {
-							const msg = choice?.message as { reasoning_content?: unknown; reasoning?: unknown };
-							const reasoning = !!(msg?.reasoning_content || msg?.reasoning);
+							const reasoning = choiceHasReasoning(choice);
 							if (choice?.finish_reason === 'length' || reasoning) {
 								// A token-limit / reasoning problem, not a response_format one: never step down.
 								throw new Error(
@@ -254,6 +262,9 @@ export function openaiClient(judge: JudgeConfig): LlmClient {
 								stepDown(mode, `empty response with response_format ${mode}`);
 								continue;
 							}
+							throw new Error(
+								`The server returned no answer text (structured-output mode ${mode}; ${describeResponseShape(res)})`
+							);
 						}
 						return text;
 					}
@@ -291,12 +302,13 @@ export function openaiClient(judge: JudgeConfig): LlmClient {
 					const calls = new Map<number, { id: string; name: string; args: string }>();
 					for await (const chunk of stream) {
 						if (chunk.usage) usage = chunk.usage; // final chunk (choices: []) with include_usage
-						const delta = chunk.choices[0]?.delta;
+						const delta = chunk.choices?.[0]?.delta;
 						if (!delta) continue;
-						if (delta.content) {
+						const piece = deltaText(delta);
+						if (piece) {
 							emitted = true;
-							text += delta.content;
-							req.onDelta?.(delta.content);
+							text += piece;
+							req.onDelta?.(piece);
 						}
 						for (const tc of delta.tool_calls ?? []) {
 							const cur = calls.get(tc.index) ?? { id: '', name: '', args: '' };
