@@ -198,25 +198,57 @@ export interface Criterion {
 }
 
 export interface DocumentPage {
-	page: number; // 1-based
+	/** File within the submission this page belongs to. */
+	fileId: string;
+	fileName: string;
+	page: number; // 1-based, within its file
 	text: string;
 }
 
+/** One PDF inside a submission. A plain PDF upload has exactly one; a .zip may have many. */
+export interface DocumentFile {
+	id: string;
+	documentId: string;
+	/** Display name, e.g. "Technical Volume.pdf". */
+	filename: string;
+	/** Path inside the uploaded archive (e.g. "volumes/tech.pdf"), or null for a direct PDF upload. */
+	archivePath: string | null;
+	order: number; // reading order within the submission (natural sort of archive paths)
+	sizeBytes: number;
+	pageCount: number;
+	sha256: string;
+	status: 'ready' | 'error';
+	error: string | null;
+}
+
+/**
+ * A submission: the unit judges evaluate (one row in the results matrix). Created from a single PDF, or
+ * from a .zip whose PDFs are evaluated together. Judges see all files, in order, as one document.
+ */
 export interface EvalDocument {
 	id: string;
 	rubricId: string;
+	/** Display name: the PDF's filename, or the zip's filename without ".zip". */
 	filename: string;
+	source: 'pdf' | 'zip';
+	/** Size of the uploaded file (the PDF or the whole zip). */
 	sizeBytes: number;
+	/** Total pages across all files. */
 	pageCount: number;
-	/** sha256 of file bytes */
+	/** sha256 of the uploaded bytes (PDF or zip) */
 	sha256: string;
+	files: DocumentFile[];
+	/** Archive entries that were not ingested (non-PDF, nested archive, hidden/system file, too large…). */
+	skipped: { path: string; reason: string }[];
 	status: 'processing' | 'ready' | 'error';
 	error: string | null;
 	uploadedAt: string;
 }
 
 export interface Evidence {
-	page: number | null;
+	/** File within the submission (DocumentFile.filename); null if the judge didn't say / single-file legacy. */
+	file: string | null;
+	page: number | null; // within that file
 	quote: string;
 	/** Set by the engine: whether the quote was found (fuzzy) in the document text. */
 	verified: boolean;
