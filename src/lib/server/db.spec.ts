@@ -1,0 +1,312 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { closeDb, db, migrate, MIGRATIONS } from './db';
+import { judgeConfigHash } from './hash';
+import { DEFAULT_PERSONA } from '#lib/personas';
+import { DEFAULT_ASSISTANT } from '#lib/assistant';
+import { buildMatrix } from './scoring';
+import * as repo from './repo';
+
+let dir: string;
+beforeAll(() => {
+	dir = mkdtempSync(join(tmpdir(), 'evalbot-mig-'));
+	process.env.EVALBOT_DATA_DIR = dir;
+	closeDb();
+});
+afterAll(() => {
+	closeDb();
+	rmSync(dir, { recursive: true, force: true });
+});
+
+describe('migration v1 → v2 (providers)', () => {
+	it('creates one provider per distinct connection and re-points judges, keeping grades', () => {
+		// Build a v1 database with data, as an existing install would have.
+		const old = new DatabaseSync(join(dir, 'evalbot.db'));
+		old.exec('PRAGMA foreign_keys = ON');
+		migrate(old, 1);
+		const t = '2026-01-01T00:00:00.000Z';
+		const ins = old.prepare(
+			`INSERT INTO judges (id,label,provider,model,base_url,api_key,enabled,temperature,max_concurrency,created_at)
+			 VALUES (?,?,?,?,?,?,1,0,2,?)`
+		);
+		ins.run('j1', 'Opus', 'anthropic', 'claude-a', null, 'k1', t);
+		ins.run('j2', 'Sonnet', 'anthropic', 'claude-b', null, 'k1', t);
+		ins.run('j3', 'Opus other key', 'anthropic', 'claude-a', null, 'k2', t);
+		ins.run(
+			'j4',
+			'Granite',
+			'openai-compatible',
+			'granite4:tiny-h',
+			'http://localhost:11434/v1',
+			null,
+			t
+		);
+		old.exec(`INSERT INTO rubrics (id,name,created_at,updated_at) VALUES ('r','R','${t}','${t}');
+			INSERT INTO criteria (id,rubric_id,title,updated_at) VALUES ('c','r','C','${t}');
+			INSERT INTO documents (id,rubric_id,filename,size_bytes,sha256,status,uploaded_at) VALUES ('d','r','a.pdf',1,'s','ready','${t}');
+			INSERT INTO grades (id,rubric_id,document_id,criterion_id,judge_id,criterion_hash,rubric_version,status,created_at,updated_at)
+			  VALUES ('g','r','d','c','j4','h',1,'done','${t}','${t}');`);
+		expect(
+			Number((old.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)
+		).toBe(1);
+		old.close();
+
+		// Opening through db() runs the pending migrations.
+		const d = db();
+		expect(
+			Number((d.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)
+		).toBe(MIGRATIONS.length);
+		const cols = (d.prepare('PRAGMA table_info(judges)').all() as { name: string }[]).map(
+			(c) => c.name
+		);
+		expect(cols).toContain('provider_id');
+		expect(cols).not.toContain('api_key');
+		expect(cols).not.toContain('base_url');
+		expect(cols).not.toContain('provider');
+
+		const providers = repo.listProviders();
+		expect(providers).toHaveLength(3);
+		const byLabel = Object.fromEntries(providers.map((p) => [p.label, p]));
+		expect(Object.keys(byLabel).sort()).toEqual([
+			'Anthropic',
+			'Anthropic 2',
+			'Local (localhost:11434)'
+		]);
+		expect(byLabel['Anthropic'].exposedModels).toEqual(['claude-a', 'claude-b']);
+		expect(byLabel['Anthropic'].apiKey).toBe('k1');
+		expect(byLabel['Anthropic'].status).toBe('unknown');
+		expect(byLabel['Anthropic 2'].apiKey).toBe('k2');
+		expect(byLabel['Local (localhost:11434)'].baseUrl).toBe('http://localhost:11434/v1');
+
+		const j4 = repo.getJudge('j4')!;
+		expect(j4.provider).toBe('openai-compatible');
+		expect(j4.baseUrl).toBe('http://localhost:11434/v1');
+		expect(j4.model).toBe('granite4:tiny-h');
+		expect(repo.getJudge('j3')!.apiKey).toBe('k2');
+		expect(repo.listJudges()).toHaveLength(4);
+		// grades survive the migration
+		expect(repo.listGrades('r')).toHaveLength(1);
+		// FK is RESTRICT
+		expect(() => d.prepare('DELETE FROM providers WHERE id = ?').run(j4.providerId)).toThrow();
+		expect(d.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+	});
+});
+
+describe('migration v2 → v3 (judge personas, per-provider concurrency)', () => {
+	it('adds default personas, backfills judge_hash so old grades stay fresh, moves maxConcurrency to providers', () => {
+		closeDb();
+		const dir3 = mkdtempSync(join(tmpdir(), 'evalbot-mig3-'));
+		process.env.EVALBOT_DATA_DIR = dir3;
+		try {
+			const old = new DatabaseSync(join(dir3, 'evalbot.db'));
+			old.exec('PRAGMA foreign_keys = ON');
+			migrate(old, 2);
+			const t = '2026-01-01T00:00:00.000Z';
+			old.exec(`
+			INSERT INTO providers (id,label,kind,base_url,exposed_models,created_at)
+			  VALUES ('pl','Local','openai-compatible','http://localhost:11434/v1','["g"]','${t}'),
+			         ('pa','Anthropic','anthropic',NULL,'["c"]','${t}'),
+			         ('pe','Empty local','openai-compatible','http://h:1/v1','[]','${t}'),
+			         ('po','Empty OpenAI','openai',NULL,'[]','${t}');
+			INSERT INTO judges (id,label,provider_id,model,enabled,temperature,max_concurrency,created_at)
+			  VALUES ('j1','G1','pl','g',1,0,1,'${t}'), ('j2','G2','pl','g',1,0.2,3,'${t}'),
+			         ('j3','Claude','pa','c',1,0,2,'${t}');
+			INSERT INTO rubrics (id,name,created_at,updated_at) VALUES ('r','R','${t}','${t}');
+			INSERT INTO documents (id,rubric_id,filename,size_bytes,page_count,sha256,status,uploaded_at)
+			  VALUES ('d','r','a.pdf',1,1,'s','ready','${t}');
+			`);
+			old.close();
+
+			const d = db();
+			expect(
+				Number((d.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)
+			).toBe(MIGRATIONS.length);
+			const judgeCols = (d.prepare('PRAGMA table_info(judges)').all() as { name: string }[]).map(
+				(c) => c.name
+			);
+			expect(judgeCols).toContain('persona');
+			expect(judgeCols).not.toContain('max_concurrency');
+
+			// providers.max_concurrency = MAX of its judges' old value, else the kind default
+			const pc = Object.fromEntries(repo.listProviders().map((p) => [p.id, p.maxConcurrency]));
+			expect(pc).toEqual({ pl: 3, pa: 2, pe: 1, po: 4 });
+
+			for (const j of repo.listJudges()) expect(j.persona).toEqual(DEFAULT_PERSONA);
+			expect(repo.listJudges()).toHaveLength(3);
+		} finally {
+			closeDb();
+			rmSync(dir3, { recursive: true, force: true });
+		}
+	});
+
+	it('backfilled grades are not stale after the migration; a persona change makes only that judge stale', () => {
+		closeDb();
+		const dir4 = mkdtempSync(join(tmpdir(), 'evalbot-mig3b-'));
+		process.env.EVALBOT_DATA_DIR = dir4;
+		try {
+			// Build real data on a fresh (current) db through the repo, then rewind it to v2's shape.
+			db();
+			const p = repo.createProvider({
+				label: 'Local',
+				kind: 'openai-compatible',
+				baseUrl: 'http://localhost:11434/v1',
+				exposedModels: ['g']
+			});
+			const j1 = repo.createJudge({ label: 'G1', providerId: p.id, model: 'g' });
+			const j2 = repo.createJudge({ label: 'G2', providerId: p.id, model: 'g', temperature: 0.2 });
+			const r = repo.createRubric({ name: 'R' });
+			const c = repo.applyEdits(r.id, [{ op: 'add_criterion', criterion: { title: 'L' } }], {
+				summary: 'add',
+				source: 'editor'
+			}).criteria[0];
+			const doc = repo.createDocument({
+				rubricId: r.id,
+				filename: 'a.pdf',
+				sizeBytes: 1,
+				sha256: 's'
+			});
+			repo.updateDocument(doc.id, { status: 'ready', pageCount: 1 });
+			const t = new Date().toISOString();
+			for (const j of [j1, j2])
+				repo.upsertGrade({
+					id: `g-${j.id}`,
+					rubricId: r.id,
+					documentId: doc.id,
+					criterionId: c.id,
+					judgeId: j.id,
+					criterionHash: c.hash,
+					judgeHash: 'ignored',
+					rubricVersion: 1,
+					status: 'done',
+					measureResults: [],
+					score: 2,
+					normalized: 0.5,
+					confidence: 1,
+					summary: '',
+					error: null,
+					durationMs: 1,
+					createdAt: t,
+					updatedAt: t
+				});
+			const d = db();
+			// rewind to the v2 schema
+			d.exec(`
+			ALTER TABLE judges ADD COLUMN max_concurrency INTEGER NOT NULL DEFAULT 2;
+			ALTER TABLE judges DROP COLUMN persona;
+			DROP INDEX grades_judge;
+			ALTER TABLE grades DROP COLUMN judge_hash;
+			ALTER TABLE providers DROP COLUMN max_concurrency;
+			PRAGMA user_version = 2;
+			`);
+			closeDb();
+
+			db(); // migrates v2 → v3
+			const grades = repo.listGrades(r.id);
+			expect(grades).toHaveLength(2);
+			const expected = judgeConfigHash({
+				provider: 'openai-compatible',
+				model: 'g',
+				temperature: 0,
+				persona: DEFAULT_PERSONA
+			});
+			expect(grades.find((g) => g.judgeId === j1.id)!.judgeHash).toBe(expected);
+			for (const g of grades) expect(g.judgeHash).toBe(repo.getJudge(g.judgeId)!.configHash);
+			expect(buildMatrix(r.id).cells.every((x) => !x.stale)).toBe(true);
+			expect(repo.getProvider(p.id)!.maxConcurrency).toBe(2);
+
+			repo.updateJudge(j1.id, {
+				persona: { ...DEFAULT_PERSONA, presetId: null, stance: 'strict' }
+			});
+			expect(repo.countJudgeStaleGrades(j1.id)).toBe(1);
+			expect(repo.countJudgeStaleGrades(j2.id)).toBe(0);
+			expect(buildMatrix(r.id).cells[0].stale).toBe(true);
+		} finally {
+			closeDb();
+			rmSync(dir4, { recursive: true, force: true });
+		}
+	});
+});
+
+describe('migration v3 → v4 (independent assistant)', () => {
+	const t = '2026-01-01T00:00:00.000Z';
+	/** A fresh v3 database with one provider and the given judges + stored settings. */
+	function v3(
+		judges: [id: string, enabled: 0 | 1, model: string, temp: number, at: string][],
+		settings?: object
+	) {
+		const d = new DatabaseSync(':memory:');
+		migrate(d, 3);
+		d.prepare(
+			`INSERT INTO providers (id,label,kind,base_url,exposed_models,created_at) VALUES ('p','Ollama','openai-compatible','http://x/v1','["m1","m2"]',?)`
+		).run(t);
+		const ins = d.prepare(
+			'INSERT INTO judges (id,label,provider_id,model,enabled,temperature,created_at) VALUES (?,?,?,?,?,?,?)'
+		);
+		for (const [id, enabled, model, temp, at] of judges)
+			ins.run(id, id, 'p', model, enabled, temp, at);
+		if (settings)
+			d.prepare("INSERT INTO settings (key, value) VALUES ('app', ?)").run(
+				JSON.stringify(settings)
+			);
+		return d;
+	}
+	const read = (d: DatabaseSync) => {
+		const r = d.prepare("SELECT value FROM settings WHERE key = 'app'").get() as
+			{ value: string } | undefined;
+		return r ? (JSON.parse(r.value) as Record<string, unknown>) : undefined;
+	};
+	const later = '2026-02-01T00:00:00.000Z';
+
+	it('copies provider/model/temperature from the judge assistantJudgeId pointed at', () => {
+		const d = v3(
+			[
+				['j1', 1, 'm1', 0, t],
+				['j2', 1, 'm2', 0.4, later]
+			],
+			{ assistantJudgeId: 'j2', globalConcurrency: 7, disagreementThreshold: 0.3 }
+		);
+		migrate(d);
+		expect(
+			Number((d.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)
+		).toBe(4);
+		expect(read(d)).toEqual({
+			globalConcurrency: 7,
+			disagreementThreshold: 0.3,
+			assistant: { ...DEFAULT_ASSISTANT, providerId: 'p', model: 'm2', temperature: 0.4 }
+		});
+	});
+
+	it('falls back to the first enabled judge when the reference is missing or dangling', () => {
+		for (const settings of [{ assistantJudgeId: 'gone' }, { assistantJudgeId: null }, undefined]) {
+			const d = v3(
+				[
+					['off', 0, 'm2', 0.9, '2025-01-01T00:00:00.000Z'],
+					['j2', 1, 'm2', 0.2, later],
+					['j1', 1, 'm1', 0.1, t]
+				],
+				settings
+			);
+			migrate(d);
+			const s = read(d)!;
+			expect(s).not.toHaveProperty('assistantJudgeId');
+			expect(s.assistant).toEqual({
+				...DEFAULT_ASSISTANT,
+				providerId: 'p',
+				model: 'm1',
+				temperature: 0.1
+			});
+		}
+	});
+
+	it('uses DEFAULT_ASSISTANT when no judge is enabled', () => {
+		const d = v3([['off', 0, 'm1', 0, t]], { assistantJudgeId: null, globalConcurrency: 2 });
+		migrate(d);
+		expect(read(d)).toEqual({ globalConcurrency: 2, assistant: DEFAULT_ASSISTANT });
+		const empty = v3([]);
+		migrate(empty);
+		expect(read(empty)).toBeUndefined(); // nothing stored → defaults at read time
+	});
+});

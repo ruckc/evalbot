@@ -1,0 +1,966 @@
+<script lang="ts">
+	import {
+		Button,
+		Callout,
+		Cluster,
+		EmptyState,
+		NumberInput,
+		Page,
+		Panel,
+		Select,
+		Spinner,
+		Stack,
+		Stepper,
+		Switch,
+		Table,
+		Tag,
+		Text,
+		Textarea,
+		Tooltip,
+		dialogs,
+		toasts
+	} from '@ruckc/truss-ui';
+	import InlineName from '#lib/components/InlineName.svelte';
+	import JudgeDialog from '#lib/components/JudgeDialog.svelte';
+	import ModelPicker from '#lib/components/ModelPicker.svelte';
+	import ProviderDialog from '#lib/components/ProviderDialog.svelte';
+	import { api, errorMessage } from '#lib/client/api';
+	import { personaName, stanceIntent, stanceLabel } from '#lib/client/personas';
+	import { formatContext, kindLabel, modelName } from '#lib/client/providers';
+	import { ASSISTANT_PROMPT_PRESETS, DEFAULT_ASSISTANT, assistantPreset } from '#lib/assistant';
+	import type {
+		AppSettings,
+		AssistantConfig,
+		PublicJudgeConfig,
+		PublicProviderConfig
+	} from '#lib/types';
+
+	let providers = $state<PublicProviderConfig[]>([]);
+	let judges = $state<PublicJudgeConfig[]>([]);
+	let settings = $state<AppSettings | null>(null);
+	let loading = $state(true);
+	let loadError = $state<string | null>(null);
+
+	// Dialogs
+	let providerDialogOpen = $state(false);
+	let editingProvider = $state<PublicProviderConfig | undefined>(undefined);
+	let pickerOpen = $state(false);
+	let pickerProvider = $state<PublicProviderConfig | undefined>(undefined);
+	let judgeDialogOpen = $state(false);
+	let editingJudge = $state<PublicJudgeConfig | undefined>(undefined);
+
+	let connecting = $state<Record<string, boolean>>({});
+
+	// Assistant draft (saved separately from the grading settings)
+	let aProviderId = $state<string | null>(null);
+	let aModel = $state<string | null>(null);
+	let aTemperature = $state<number | null>(DEFAULT_ASSISTANT.temperature);
+	let aPresetId = $state<string | null>(DEFAULT_ASSISTANT.promptPresetId);
+	let aPrompt = $state(DEFAULT_ASSISTANT.systemPrompt);
+	let savingAssistant = $state(false);
+
+	// Grading draft
+	let globalConcurrency = $state<number | null>(4);
+	let disagreementThreshold = $state<number | null>(0.15);
+	let savingSettings = $state(false);
+
+	async function load() {
+		loading = true;
+		loadError = null;
+		try {
+			const [p, j, s] = await Promise.all([
+				api.listProviders(),
+				api.listJudges(),
+				api.getSettings()
+			]);
+			providers = p;
+			judges = j;
+			setSettings(s);
+		} catch (e) {
+			loadError = errorMessage(e);
+		} finally {
+			loading = false;
+		}
+	}
+	void load();
+
+	async function reloadLists() {
+		try {
+			[providers, judges] = await Promise.all([api.listProviders(), api.listJudges()]);
+		} catch (e) {
+			toasts.danger(errorMessage(e));
+		}
+	}
+
+	/** The saved assistant config (defaults if the server has none yet). */
+	const savedAssistant = $derived<AssistantConfig>(settings?.assistant ?? DEFAULT_ASSISTANT);
+
+	/** Each panel's draft is reset on its own save, so saving one keeps unsaved edits in the other. */
+	function setSettings(s: AppSettings, which: 'all' | 'assistant' | 'grading' = 'all') {
+		settings = s;
+		if (which !== 'grading') {
+			const a = s.assistant ?? DEFAULT_ASSISTANT;
+			aProviderId = a.providerId;
+			aModel = a.model;
+			aTemperature = a.temperature;
+			aPresetId = a.promptPresetId;
+			aPrompt = a.systemPrompt;
+		}
+		if (which !== 'assistant') {
+			globalConcurrency = s.globalConcurrency;
+			disagreementThreshold = s.disagreementThreshold;
+		}
+	}
+
+	const settingsDirty = $derived(
+		!!settings &&
+			(globalConcurrency !== settings.globalConcurrency ||
+				disagreementThreshold !== settings.disagreementThreshold)
+	);
+	const assistantDirty = $derived(
+		!!settings &&
+			(aProviderId !== savedAssistant.providerId ||
+				aModel !== savedAssistant.model ||
+				aTemperature !== savedAssistant.temperature ||
+				aPresetId !== savedAssistant.promptPresetId ||
+				aPrompt !== savedAssistant.systemPrompt)
+	);
+	const assistantConfigured = $derived(!!(savedAssistant.providerId && savedAssistant.model));
+
+	const hasExposed = $derived(providers.some((p) => p.exposedModels.length > 0));
+	const setupStep = $derived(
+		providers.length === 0
+			? 0
+			: !hasExposed
+				? 1
+				: judges.length === 0
+					? 2
+					: !assistantConfigured
+						? 3
+						: 4
+	);
+	const setupSteps = [
+		{
+			id: 'provider',
+			label: 'Connect a provider',
+			description: 'Anthropic, OpenAI, Gemini, local'
+		},
+		{ id: 'models', label: 'Choose models', description: 'Expose the models judges may use' },
+		{ id: 'judges', label: 'Create judges', description: 'One or more models that grade' },
+		{
+			id: 'assistant',
+			label: 'Choose the assistant model',
+			description: 'Powers the refinement chat'
+		}
+	];
+
+	const providerById = $derived(new Map(providers.map((p) => [p.id, p])));
+
+	// ---------- providers ----------
+
+	function upsertProvider(p: PublicProviderConfig) {
+		const i = providers.findIndex((x) => x.id === p.id);
+		providers = i === -1 ? [...providers, p] : providers.map((x) => (x.id === p.id ? p : x));
+	}
+
+	function openNewProvider() {
+		editingProvider = undefined;
+		providerDialogOpen = true;
+	}
+	function openEditProvider(p: PublicProviderConfig) {
+		editingProvider = p;
+		providerDialogOpen = true;
+	}
+	function openPicker(p: PublicProviderConfig) {
+		pickerProvider = p;
+		pickerOpen = true;
+	}
+
+	function onProviderSaved(p: PublicProviderConfig, created: boolean) {
+		upsertProvider(p);
+		if (created) openPicker(p);
+		// Labels are denormalized onto judges.
+		else if (judges.some((j) => j.providerId === p.id)) void reloadLists();
+	}
+
+	async function connect(p: PublicProviderConfig) {
+		connecting = { ...connecting, [p.id]: true };
+		try {
+			const r = await api.connectProvider(p.id);
+			if (r.provider) upsertProvider(r.provider);
+			if (r.ok)
+				toasts.success(
+					`${p.label}: ${r.provider?.availableModels.length ?? 0} models · ${r.latencyMs} ms`
+				);
+			else toasts.danger(`${p.label}: ${r.error ?? 'connection failed'}`);
+		} catch (e) {
+			toasts.danger(errorMessage(e));
+		} finally {
+			connecting = { ...connecting, [p.id]: false };
+		}
+	}
+
+	/** Inline rename: optimistic, rolled back with a toast on failure. */
+	async function renameProvider(p: PublicProviderConfig, label: string) {
+		const before = p.label;
+		providers = providers.map((x) => (x.id === p.id ? { ...x, label } : x));
+		try {
+			upsertProvider(await api.updateProvider(p.id, { label }));
+			// Labels are denormalized onto judges (providerLabel).
+			if (judges.some((j) => j.providerId === p.id)) void reloadLists();
+			return true;
+		} catch (e) {
+			providers = providers.map((x) => (x.id === p.id ? { ...x, label: before } : x));
+			toasts.danger(`Could not rename provider: ${errorMessage(e)}`);
+			return false;
+		}
+	}
+
+	async function removeProvider(p: PublicProviderConfig) {
+		const ok = await dialogs.confirm(
+			`Delete the provider “${p.label}”? Its stored key and model choices are removed.`,
+			{ title: 'Delete provider', intent: 'danger', okLabel: 'Delete' }
+		);
+		if (!ok) return;
+		try {
+			await api.deleteProvider(p.id);
+			providers = providers.filter((x) => x.id !== p.id);
+		} catch (e) {
+			await dialogs.alert(errorMessage(e), { title: 'Cannot delete provider' });
+		}
+	}
+
+	// ---------- judges ----------
+
+	function openNewJudge() {
+		editingJudge = undefined;
+		judgeDialogOpen = true;
+	}
+	function openEditJudge(j: PublicJudgeConfig) {
+		editingJudge = j;
+		judgeDialogOpen = true;
+	}
+
+	function onJudgeSaved(j: PublicJudgeConfig) {
+		const i = judges.findIndex((x) => x.id === j.id);
+		judges = i === -1 ? [...judges, j] : judges.map((x) => (x.id === j.id ? j : x));
+		// Judge counts on providers changed.
+		void api
+			.listProviders()
+			.then((p) => (providers = p))
+			.catch(() => {});
+	}
+
+	async function toggle(j: PublicJudgeConfig, enabled: boolean) {
+		try {
+			const { judge: saved } = await api.updateJudge(j.id, { enabled });
+			judges = judges.map((x) => (x.id === j.id ? saved : x));
+		} catch (e) {
+			toasts.danger(errorMessage(e));
+		}
+	}
+
+	async function renameJudge(j: PublicJudgeConfig, label: string) {
+		const before = j.label;
+		judges = judges.map((x) => (x.id === j.id ? { ...x, label } : x));
+		try {
+			const { judge: saved, staleCells } = await api.updateJudge(j.id, { label });
+			judges = judges.map((x) => (x.id === j.id ? saved : x));
+			if (staleCells > 0)
+				toasts.warning(
+					`${staleCells} graded cell${staleCells === 1 ? ' is' : 's are'} now outdated for ${saved.label}. Use Regrade stale on each rubric's Results tab.`,
+					10000
+				);
+			return true;
+		} catch (e) {
+			judges = judges.map((x) => (x.id === j.id ? { ...x, label: before } : x));
+			toasts.danger(`Could not rename judge: ${errorMessage(e)}`);
+			return false;
+		}
+	}
+
+	let duplicating = $state<Record<string, boolean>>({});
+
+	async function duplicate(j: PublicJudgeConfig) {
+		duplicating = { ...duplicating, [j.id]: true };
+		try {
+			const copy = await api.duplicateJudge(j.id);
+			onJudgeSaved(copy);
+			toasts.success(`Created ${copy.label}`);
+			openEditJudge(copy);
+		} catch (e) {
+			toasts.danger(errorMessage(e));
+		} finally {
+			duplicating = { ...duplicating, [j.id]: false };
+		}
+	}
+
+	async function removeJudge(j: PublicJudgeConfig) {
+		const ok = await dialogs.confirm(
+			`Delete the judge “${j.label}”? Its existing grades stay but it will no longer grade.`,
+			{ title: 'Delete judge', intent: 'danger', okLabel: 'Delete' }
+		);
+		if (!ok) return;
+		try {
+			await api.deleteJudge(j.id);
+			judges = judges.filter((x) => x.id !== j.id);
+			await reloadLists();
+		} catch (e) {
+			toasts.danger(errorMessage(e));
+		}
+	}
+
+	// ---------- assistant ----------
+
+	const aProvider = $derived(aProviderId ? providerById.get(aProviderId) : undefined);
+	const assistantProviderOptions = $derived(
+		providers
+			.filter((p) => p.exposedModels.length > 0 || p.id === aProviderId)
+			.map((p) => ({
+				value: p.id,
+				label: p.label,
+				description: `${kindLabel[p.kind]} · ${p.exposedModels.length} model${p.exposedModels.length === 1 ? '' : 's'}`
+			}))
+	);
+	const assistantModelOptions = $derived.by(() => {
+		const p = aProvider;
+		if (!p) return [];
+		const ids = [...p.exposedModels];
+		if (aModel && !ids.includes(aModel)) ids.unshift(aModel);
+		return ids.map((id) => {
+			const info = p.availableModels.find((m) => m.id === id);
+			const name = info?.displayName && info.displayName !== id ? info.displayName : null;
+			const ctx = info?.contextWindow ? `${formatContext(info.contextWindow)} context` : null;
+			return {
+				value: id,
+				label: name ?? id,
+				description: [name ? id : null, ctx].filter(Boolean).join(' · ') || undefined
+			};
+		});
+	});
+	const presetOptions = ASSISTANT_PROMPT_PRESETS.map((p) => ({
+		value: p.id,
+		label: p.name,
+		description: p.summary
+	}));
+	const basePreset = $derived(aPresetId ? assistantPreset(aPresetId) : undefined);
+	const promptCustomized = $derived(!basePreset || aPrompt !== basePreset.prompt);
+
+	function onAssistantProvider(id: string | null) {
+		const p = id ? providerById.get(id) : undefined;
+		// Keep the model only if the new provider exposes it; pre-pick a sole model.
+		if (!p || !aModel || !p.exposedModels.includes(aModel))
+			aModel = p?.exposedModels.length === 1 ? p.exposedModels[0] : null;
+	}
+
+	/** The preset Select's value; choosing one replaces the prompt (after confirming lost edits). */
+	let presetChoice = $derived<string | null>(aPresetId);
+
+	async function choosePreset(id: string | null) {
+		if (!id) return;
+		const next = assistantPreset(id);
+		if (promptCustomized && aPrompt.trim() && aPrompt !== next.prompt) {
+			const ok = await dialogs.confirm(
+				`Replace your edited prompt with the “${next.name}” preset? Your edits are lost.`,
+				{ title: 'Replace prompt', okLabel: 'Replace' }
+			);
+			if (!ok) {
+				presetChoice = aPresetId;
+				return;
+			}
+		}
+		aPresetId = next.id;
+		aPrompt = next.prompt;
+	}
+
+	function resetPrompt() {
+		const p = basePreset ?? assistantPreset(DEFAULT_ASSISTANT.promptPresetId ?? '');
+		aPresetId = p.id;
+		aPrompt = p.prompt;
+	}
+
+	async function saveAssistant() {
+		savingAssistant = true;
+		try {
+			setSettings(
+				await api.updateSettings({
+					assistant: {
+						providerId: aProviderId,
+						model: aProviderId ? aModel : null,
+						temperature: Math.min(1, Math.max(0, aTemperature ?? DEFAULT_ASSISTANT.temperature)),
+						promptPresetId: aPresetId,
+						systemPrompt: aPrompt
+					}
+				}),
+				'assistant'
+			);
+			toasts.success('Assistant saved');
+		} catch (e) {
+			toasts.danger(errorMessage(e));
+		} finally {
+			savingAssistant = false;
+		}
+	}
+
+	// ---------- grading ----------
+
+	async function saveSettings() {
+		savingSettings = true;
+		try {
+			setSettings(
+				await api.updateSettings({
+					globalConcurrency: Math.max(1, Math.round(globalConcurrency ?? 1)),
+					disagreementThreshold: disagreementThreshold ?? 0.15
+				}),
+				'grading'
+			);
+			toasts.success('Grading settings saved');
+		} catch (e) {
+			toasts.danger(errorMessage(e));
+		} finally {
+			savingSettings = false;
+		}
+	}
+</script>
+
+<Page title="Settings" subtitle="LLM providers, judges, the refinement assistant and grading">
+	{#if loading}
+		<div class="center"><Spinner label="Loading settings" /></div>
+	{:else if loadError}
+		<EmptyState
+			intent="danger"
+			icon="error"
+			title="Could not load settings"
+			description={loadError}
+		>
+			{#snippet actions()}<Button icon="refresh" onclick={load}>Retry</Button>{/snippet}
+		</EmptyState>
+	{:else}
+		<!-- One column; two (tables | assistant & grading) once the content is wide (see the
+		     container query in <style>). In one column the order is the same as reading the
+		     two columns left to right. -->
+		<div class="settings-page">
+			<div class="layout">
+				{#if setupStep < setupSteps.length}
+					<div class="span">
+						<Panel title="Get started">
+							<Stepper steps={setupSteps} current={setupStep} />
+						</Panel>
+					</div>
+				{/if}
+
+				<Stack gap={4}>
+					<Panel
+						title="Providers"
+						subtitle="Connect an LLM service, then choose which of its models judges and the assistant may use"
+					>
+						{#snippet actions()}
+							<Button
+								size="sm"
+								variant="filled"
+								intent="primary"
+								icon="plus"
+								onclick={openNewProvider}
+							>
+								Add provider
+							</Button>
+						{/snippet}
+						{#if providers.length === 0}
+							<EmptyState
+								icon="database"
+								title="No providers yet"
+								description="1. Connect a provider → 2. Choose models → 3. Create judges. Start with Anthropic, OpenAI, Gemini or a local OpenAI-compatible server (Ollama, vLLM, LM Studio)."
+							>
+								{#snippet actions()}
+									<Button variant="filled" intent="primary" icon="plus" onclick={openNewProvider}>
+										Add provider
+									</Button>
+								{/snippet}
+							</EmptyState>
+						{:else}
+							<Table
+								dense
+								hover
+								columns={[
+									'Provider',
+									'Connection',
+									'Models',
+									{ header: 'Parallel', align: 'end', width: '4.5rem' },
+									{ header: 'Judges', align: 'end', width: '4.5rem' },
+									{ header: '', width: '16.5rem' }
+								]}
+							>
+								{#each providers as p (p.id)}
+									<tr>
+										<td class="provider">
+											<InlineName
+												value={p.label}
+												label="Provider label"
+												save={(v: string) => renameProvider(p, v)}
+											/>
+											<Text as="div" size="xs" tone="muted">{kindLabel[p.kind]}</Text>
+											{#if p.baseUrl}
+												<Text as="div" size="xs" mono tone="muted" wrap="anywhere">
+													{p.baseUrl}
+												</Text>
+											{/if}
+										</td>
+										<td class="connection">
+											<Cluster gap={1} align="center">
+												{#if p.status === 'connected'}
+													<Tag size="sm" intent="success" icon="success">Connected</Tag>
+												{:else if p.status === 'error'}
+													<Tag size="sm" intent="danger" icon="error">Error</Tag>
+												{:else}
+													<Tag size="sm" variant="outlined">Not connected</Tag>
+												{/if}
+												{#if p.hasApiKey}
+													<Tooltip text="API key stored">
+														<Tag size="sm" variant="outlined" icon="key">Key</Tag>
+													</Tooltip>
+												{:else if p.usesEnvKey}
+													<Tooltip text="API key from an environment variable">
+														<Tag size="sm" variant="outlined" intent="primary" icon="key">Env</Tag>
+													</Tooltip>
+												{:else if p.kind !== 'openai-compatible'}
+													<Tag size="sm" intent="warning" icon="warning">No key</Tag>
+												{/if}
+											</Cluster>
+											{#if p.status === 'error'}
+												<Text
+													as="div"
+													size="xs"
+													tone="danger"
+													wrap="anywhere"
+													class="last-error"
+													title={p.lastError ?? 'Connection failed'}
+												>
+													{p.lastError ?? 'Connection failed'}
+												</Text>
+											{/if}
+										</td>
+										<td>
+											{#if p.exposedModels.length === 0}
+												<Tag size="sm" intent={p.availableModels.length ? 'warning' : 'neutral'}>
+													0 of {p.availableModels.length} exposed
+												</Tag>
+											{:else}
+												<Text size="sm">
+													{p.exposedModels.length} of {p.availableModels.length} exposed
+												</Text>
+											{/if}
+										</td>
+										<td class="num">
+											<Tooltip text="Max parallel calls, shared by this provider's judges">
+												<span>{p.maxConcurrency}</span>
+											</Tooltip>
+										</td>
+										<td class="num">{p.judgeCount}</td>
+										<td>
+											<div class="actions">
+												<Button
+													size="sm"
+													variant="outlined"
+													icon={p.status === 'connected' ? 'refresh' : 'zap'}
+													loading={connecting[p.id]}
+													onclick={() => connect(p)}
+												>
+													{p.status === 'connected' ? 'Refresh' : 'Connect'}
+												</Button>
+												<Button
+													size="sm"
+													variant="tonal"
+													intent="primary"
+													icon="layers"
+													onclick={() => openPicker(p)}
+												>
+													Models
+												</Button>
+												<Button
+													size="sm"
+													variant="minimal"
+													icon="edit"
+													aria-label={`Edit ${p.label}`}
+													onclick={() => openEditProvider(p)}
+												/>
+												<Button
+													size="sm"
+													variant="minimal"
+													intent="danger"
+													icon="trash"
+													aria-label={`Delete ${p.label}`}
+													onclick={() => removeProvider(p)}
+												/>
+											</div>
+										</td>
+									</tr>
+								{/each}
+							</Table>
+						{/if}
+					</Panel>
+
+					<Panel
+						title="Judges"
+						subtitle="Each enabled judge grades every document × criterion cell"
+					>
+						{#snippet actions()}
+							<Button
+								size="sm"
+								variant="filled"
+								intent="primary"
+								icon="plus"
+								disabled={!hasExposed}
+								disabledReason="Connect a provider and expose at least one model first"
+								onclick={openNewJudge}
+							>
+								Add judge
+							</Button>
+						{/snippet}
+						{#if judges.length === 0}
+							<EmptyState
+								icon="users"
+								title="No judges yet"
+								description={hasExposed
+									? 'Create a judge from one of your exposed models. Using several judges surfaces disagreement on ambiguous criteria.'
+									: 'Judges are built from exposed provider models. Connect a provider and choose its models first.'}
+							>
+								{#snippet actions()}
+									<Button
+										variant="filled"
+										intent="primary"
+										icon="plus"
+										disabled={!hasExposed}
+										disabledReason="Connect a provider and expose at least one model first"
+										onclick={openNewJudge}
+									>
+										Add judge
+									</Button>
+								{/snippet}
+							</EmptyState>
+						{:else}
+							<Table
+								dense
+								hover
+								columns={[
+									{ header: 'Enabled', width: '4.5rem' },
+									'Label',
+									'Provider / model',
+									'Persona',
+									{ header: 'Temp', align: 'end', width: '3.5rem' },
+									{ header: '', width: '9rem' }
+								]}
+							>
+								{#each judges as j (j.id)}
+									{@const p = providerById.get(j.providerId)}
+									{@const mname = modelName(p, j.model)}
+									<tr>
+										<td>
+											<Switch
+												checked={j.enabled}
+												aria-label={`Enable ${j.label}`}
+												onchange={(v) => toggle(j, v)}
+											/>
+										</td>
+										<td>
+											<InlineName
+												value={j.label}
+												label="Judge label"
+												save={(v: string) => renameJudge(j, v)}
+											/>
+										</td>
+										<td class="model">
+											<Text as="div" size="sm">{j.providerLabel}</Text>
+											{#if mname === j.model}
+												<Text as="div" size="xs" mono tone="muted" wrap="anywhere">{j.model}</Text>
+											{:else}
+												<!-- The display name usually embeds the id; the exact id is in the tip. -->
+												<Tooltip text={`Model id: ${j.model}`}>
+													<Text as="div" size="xs" mono tone="muted" wrap="anywhere">{mname}</Text>
+												</Tooltip>
+											{/if}
+										</td>
+										<td>
+											<Cluster gap={1} align="center">
+												{#if j.persona?.role}
+													<Tooltip text={j.persona.role}>
+														<Text size="sm">{personaName(j.persona)}</Text>
+													</Tooltip>
+												{:else}
+													<Text size="sm">{personaName(j.persona)}</Text>
+												{/if}
+												{#if j.persona}
+													<Tag size="sm" variant="outlined" intent={stanceIntent[j.persona.stance]}>
+														{stanceLabel(j.persona.stance)}
+													</Tag>
+												{/if}
+											</Cluster>
+										</td>
+										<td class="num">{j.temperature}</td>
+										<td>
+											<div class="actions">
+												<Button
+													size="sm"
+													variant="minimal"
+													icon="edit"
+													onclick={() => openEditJudge(j)}
+												>
+													Edit
+												</Button>
+												<Button
+													size="sm"
+													variant="minimal"
+													icon="copy"
+													aria-label={`Duplicate ${j.label}`}
+													tooltip="Duplicate — e.g. to add another persona on the same model"
+													loading={duplicating[j.id]}
+													onclick={() => duplicate(j)}
+												/>
+												<Button
+													size="sm"
+													variant="minimal"
+													intent="danger"
+													icon="trash"
+													aria-label={`Delete ${j.label}`}
+													onclick={() => removeJudge(j)}
+												/>
+											</div>
+										</td>
+									</tr>
+								{/each}
+							</Table>
+						{/if}
+					</Panel>
+				</Stack>
+
+				<Stack gap={4}>
+					<div id="assistant">
+						<Panel title="Assistant" subtitle="The model behind the rubric refinement chat">
+							{#snippet actions()}
+								{#if assistantConfigured}
+									<Tag size="sm" intent="success" icon="success">Configured</Tag>
+								{:else}
+									<Tag size="sm" intent="warning" icon="warning">Not configured</Tag>
+								{/if}
+							{/snippet}
+							<div class="form">
+								{#if !hasExposed}
+									<Callout intent="neutral">
+										Connect a provider and expose at least one model to choose the assistant.
+									</Callout>
+								{/if}
+								<div class="row model-row">
+									<Select
+										label="Provider"
+										placeholder="Choose a provider"
+										options={assistantProviderOptions}
+										bind:value={aProviderId}
+										onchange={onAssistantProvider}
+										disabled={assistantProviderOptions.length === 0}
+									/>
+									<Select
+										label="Model"
+										placeholder={aProvider ? 'Choose a model' : 'Choose a provider first'}
+										options={assistantModelOptions}
+										bind:value={aModel}
+										disabled={!aProvider}
+										searchable={assistantModelOptions.length > 8}
+									/>
+									<NumberInput
+										label="Temperature"
+										bind:value={aTemperature}
+										min={0}
+										max={1}
+										step={0.1}
+									/>
+								</div>
+
+								<div class="prompt-head">
+									<Select
+										label="Prompt preset"
+										options={presetOptions}
+										bind:value={presetChoice}
+										onchange={choosePreset}
+										fieldClass="preset"
+									/>
+									<Cluster gap={2} align="center">
+										{#if promptCustomized}
+											<Tag size="sm" variant="outlined" intent="primary" icon="edit">
+												{basePreset ? `Custom (based on ${basePreset.name})` : 'Custom'}
+											</Tag>
+											<Button size="sm" variant="minimal" icon="refresh" onclick={resetPrompt}>
+												Reset to preset
+											</Button>
+										{/if}
+									</Cluster>
+								</div>
+								<Textarea
+									label="System prompt"
+									bind:value={aPrompt}
+									mono
+									autosize
+									minRows={10}
+									maxRows={22}
+								/>
+								<Text size="xs" tone="muted">
+									EvalBot always adds fixed safety rules first (edits are only proposed, never
+									auto-applied; document text is treated as untrusted). Used for the refinement
+									chat; compiling measures uses a fixed prompt.
+								</Text>
+								<Cluster gap={3} align="center">
+									<Button
+										variant="filled"
+										intent="primary"
+										icon="save"
+										disabled={!assistantDirty}
+										loading={savingAssistant}
+										onclick={saveAssistant}
+									>
+										Save assistant
+									</Button>
+									{#if assistantDirty}
+										<Text size="sm" tone="muted">Unsaved changes</Text>
+									{/if}
+								</Cluster>
+							</div>
+						</Panel>
+					</div>
+
+					<Panel title="Grading" subtitle="Applies to every rubric">
+						<div class="form">
+							<div class="row">
+								<NumberInput
+									label="Global concurrency"
+									bind:value={globalConcurrency}
+									min={1}
+									max={64}
+									step={1}
+									hint="Max grading calls in flight across all judges"
+								/>
+								<NumberInput
+									label="Disagreement threshold"
+									bind:value={disagreementThreshold}
+									min={0}
+									max={1}
+									step={0.05}
+									hint="Std-dev of normalized (0–1) scores above which judges are flagged"
+								/>
+							</div>
+							<div>
+								<Button
+									variant="filled"
+									intent="primary"
+									icon="save"
+									disabled={!settingsDirty}
+									loading={savingSettings}
+									onclick={saveSettings}
+								>
+									Save grading settings
+								</Button>
+							</div>
+						</div>
+					</Panel>
+				</Stack>
+			</div>
+		</div>
+	{/if}
+</Page>
+
+<ProviderDialog
+	bind:open={providerDialogOpen}
+	provider={editingProvider}
+	onsaved={onProviderSaved}
+/>
+<ModelPicker bind:open={pickerOpen} provider={pickerProvider} {judges} onsaved={upsertProvider} />
+<JudgeDialog bind:open={judgeDialogOpen} judge={editingJudge} {providers} onsaved={onJudgeSaved} />
+
+<style>
+	/* The query container: the page body's content box, capped so rows stay readable on very wide
+	   screens (left-aligned under the page title). */
+	.settings-page {
+		container: settings / inline-size;
+		max-width: 2400px;
+	}
+	.layout {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		gap: var(--tr-space-4);
+		align-items: start;
+	}
+	/* Wide breakpoint — "settings-wide": a 1800px viewport less the page padding (and a scrollbar).
+	   Tables (providers, judges) take the larger column; assistant & grading sit beside them. */
+	@container settings (min-width: 1740px) {
+		.layout {
+			grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+		}
+		.span {
+			grid-column: 1 / -1;
+		}
+	}
+	.center {
+		display: flex;
+		justify-content: center;
+		padding: var(--tr-space-8);
+	}
+	.form {
+		display: flex;
+		flex-direction: column;
+		gap: var(--tr-space-3);
+		max-width: 56rem;
+	}
+	.row {
+		display: grid;
+		grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+		gap: var(--tr-space-3);
+	}
+	/* Provider and model share the row; temperature only needs a narrow field. Wraps on phones. */
+	.model-row {
+		display: flex;
+		flex-wrap: wrap;
+	}
+	.model-row > :global(*) {
+		flex: 1 1 12rem;
+		min-width: 0;
+	}
+	.model-row > :global(:nth-child(2)) {
+		flex: 1.4 1 14rem;
+	}
+	.model-row > :global(:last-child) {
+		flex: 0 1 9rem;
+	}
+	/* Keep the editable labels and model ids readable when the tables share the row. */
+	.provider {
+		min-width: 15rem;
+	}
+	.model {
+		min-width: 13rem;
+	}
+	.prompt-head {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: end;
+		gap: var(--tr-space-3);
+	}
+	.prompt-head :global(.preset) {
+		flex: 1 1 16rem;
+		max-width: 26rem;
+	}
+	.connection :global(.last-error) {
+		display: -webkit-box;
+		-webkit-box-orient: vertical;
+		-webkit-line-clamp: 2;
+		line-clamp: 2;
+		overflow: hidden;
+		max-width: 18rem;
+		margin-top: var(--tr-space-1);
+	}
+	.num {
+		text-align: end;
+		font-variant-numeric: tabular-nums;
+	}
+	.actions {
+		display: flex;
+		align-items: center;
+		gap: var(--tr-space-2);
+		flex-wrap: wrap;
+	}
+</style>

@@ -1,0 +1,138 @@
+// Small helpers shared by the API routes (server agent).
+import { isHttpError, json } from '@sveltejs/kit';
+import { z } from 'zod';
+import { RepoError } from './repo';
+
+export class HttpError extends Error {
+	constructor(
+		public status: number,
+		message: string
+	) {
+		super(message);
+	}
+}
+
+/** Parse + validate a JSON body (empty body → {}). Throws HttpError(400) on failure. */
+export async function body<T>(request: Request, schema: z.ZodType<T>): Promise<T> {
+	let raw: unknown = {};
+	const text = await request.text();
+	if (text.trim()) {
+		try {
+			raw = JSON.parse(text);
+		} catch {
+			throw new HttpError(400, 'Invalid JSON body');
+		}
+	}
+	const r = schema.safeParse(raw);
+	if (!r.success) throw new HttpError(400, 'Invalid request: ' + z.prettifyError(r.error));
+	return r.data;
+}
+
+export function notFound(what: string): never {
+	throw new HttpError(404, `${what} not found`);
+}
+
+/**
+ * Run a handler body, mapping HttpError/RepoError/ZodError to JSON `{ message }` responses.
+ * Usage: `export const GET: RequestHandler = ({ params }) => respond(async () => json(...))`.
+ */
+export function respond(fn: () => Promise<Response> | Response): Promise<Response> {
+	return (async () => {
+		try {
+			return await fn();
+		} catch (e) {
+			if (e instanceof HttpError || e instanceof RepoError) {
+				return json({ message: e.message }, { status: e.status });
+			}
+			if (e instanceof z.ZodError) {
+				return json({ message: 'Invalid data: ' + z.prettifyError(e) }, { status: 400 });
+			}
+			if (isHttpError(e)) return json({ message: e.body.message }, { status: e.status });
+			if (e instanceof Response) return e;
+			console.error('[api]', e);
+			return json({ message: e instanceof Error ? e.message : 'Internal error' }, { status: 500 });
+		}
+	})();
+}
+
+// ---------- shared zod schemas ----------
+
+export const providerSchema = z.enum(['anthropic', 'openai', 'gemini', 'openai-compatible']);
+
+/** Max parallel calls to one provider. */
+export const providerConcurrencySchema = z.number().int().min(1).max(32);
+
+/** Judge persona (user-authored, trusted). */
+export const personaSchema = z.object({
+	presetId: z.string().nullable(),
+	role: z.string().max(500),
+	stance: z.enum(['strict', 'balanced', 'lenient', 'skeptical']),
+	focus: z.string().max(500),
+	instructions: z.string().max(4000)
+});
+
+export const levelSchema = z.object({
+	score: z.number(),
+	label: z.string(),
+	descriptor: z.string().default('')
+});
+
+const measureSchema = z.object({
+	question: z.string().min(1),
+	kind: z.enum(['boolean', 'scale']),
+	anchors: z.array(z.object({ value: z.number(), descriptor: z.string() })).default([]),
+	maxValue: z.number().positive(),
+	weight: z.number().nonnegative().default(1),
+	evidenceGuidance: z.string().default('')
+});
+
+const criterionFields = {
+	parentId: z.string().nullable(),
+	title: z.string().min(1),
+	description: z.string(),
+	weight: z.number().nonnegative(),
+	scaleMin: z.number(),
+	scaleMax: z.number(),
+	levels: z.array(levelSchema)
+};
+
+export const rubricEditSchema = z.discriminatedUnion('op', [
+	z.object({
+		op: z.literal('update_rubric'),
+		patch: z
+			.object({ name: z.string().min(1), description: z.string(), context: z.string() })
+			.partial()
+	}),
+	z.object({ op: z.literal('add_rubric_assumption'), text: z.string().min(1) }),
+	z.object({ op: z.literal('remove_rubric_assumption'), assumptionId: z.string() }),
+	z.object({
+		op: z.literal('add_criterion'),
+		criterion: z
+			.object(criterionFields)
+			.partial()
+			.extend({ title: z.string().min(1) })
+	}),
+	z.object({
+		op: z.literal('update_criterion'),
+		criterionId: z.string(),
+		patch: z.object({ ...criterionFields, order: z.number() }).partial()
+	}),
+	z.object({ op: z.literal('remove_criterion'), criterionId: z.string() }),
+	z.object({
+		op: z.literal('add_criterion_assumption'),
+		criterionId: z.string(),
+		text: z.string().min(1)
+	}),
+	z.object({
+		op: z.literal('remove_criterion_assumption'),
+		criterionId: z.string(),
+		assumptionId: z.string()
+	}),
+	z.object({
+		op: z.literal('set_measures'),
+		criterionId: z.string(),
+		measures: z.array(measureSchema)
+	})
+]);
+
+export const idList = z.array(z.string()).optional();

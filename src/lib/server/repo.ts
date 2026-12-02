@@ -1,0 +1,1561 @@
+// Synchronous data-access layer. All rubric-structure mutations go through applyEdits().
+import { randomUUID } from 'node:crypto';
+import { rmSync } from 'node:fs';
+import type { SQLInputValue, SQLOutputValue } from 'node:sqlite';
+import type {
+	AppSettings,
+	AssistantConfig,
+	Assumption,
+	ChatMessage,
+	Criterion,
+	DocumentPage,
+	EditProposal,
+	EvalDocument,
+	Grade,
+	JudgeConfig,
+	JudgePersona,
+	Measure,
+	ModelInfo,
+	ProviderConfig,
+	ProviderKind,
+	PublicJudgeConfig,
+	PublicProviderConfig,
+	Rubric,
+	RubricChange,
+	RubricEdit,
+	ScoreLevel
+} from '#lib/types';
+import { db, tx, uploadPath } from './db';
+import { authoredHash, criterionHash, judgeConfigHash, measureId } from './hash';
+import { DEFAULT_PERSONA, STANCES } from '#lib/personas';
+import { DEFAULT_ASSISTANT } from '#lib/assistant';
+import { publish } from './events';
+import { ENV_KEYS } from './llm/env';
+
+/** Error carrying an HTTP-ish status; API routes map it to a response. */
+export class RepoError extends Error {
+	constructor(
+		message: string,
+		public status = 400
+	) {
+		super(message);
+		this.name = 'RepoError';
+	}
+}
+
+const now = () => new Date().toISOString();
+type Row = Record<string, SQLOutputValue>;
+const j = <T>(s: unknown, fallback: T): T => {
+	if (typeof s !== 'string') return fallback;
+	try {
+		return JSON.parse(s) as T;
+	} catch {
+		return fallback;
+	}
+};
+/** Text column → string ('' for NULL). */
+const txt = (v: unknown): string =>
+	typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'bigint' ? v.toString() : '';
+const str = (v: unknown): string | null => (v == null ? null : txt(v));
+
+function all(sql: string, ...params: SQLInputValue[]): Row[] {
+	return db()
+		.prepare(sql)
+		.all(...params);
+}
+function one(sql: string, ...params: SQLInputValue[]): Row | undefined {
+	return db()
+		.prepare(sql)
+		.get(...params);
+}
+function run(sql: string, ...params: SQLInputValue[]) {
+	return db()
+		.prepare(sql)
+		.run(...params);
+}
+
+// ---------------------------------------------------------------- providers
+
+function rowToProvider(r: Row): ProviderConfig {
+	return {
+		id: txt(r.id),
+		label: txt(r.label),
+		kind: r.kind as ProviderKind,
+		baseUrl: str(r.base_url),
+		apiKey: str(r.api_key),
+		availableModels: j<ModelInfo[]>(r.available_models, []),
+		exposedModels: j<string[]>(r.exposed_models, []),
+		maxConcurrency: Number(r.max_concurrency) || defaultProviderConcurrency(r.kind as ProviderKind),
+		status: (str(r.status) ?? 'unknown') as ProviderConfig['status'],
+		lastError: str(r.last_error),
+		modelsFetchedAt: str(r.models_fetched_at),
+		createdAt: txt(r.created_at)
+	};
+}
+
+/** Default ProviderConfig.maxConcurrency: 1 for local (openai-compatible) servers, 4 for hosted APIs. */
+export function defaultProviderConcurrency(kind: ProviderKind): number {
+	return kind === 'openai-compatible' ? 1 : 4;
+}
+
+function writeProvider(p: ProviderConfig): void {
+	run(
+		`INSERT INTO providers (id,label,kind,base_url,api_key,available_models,exposed_models,max_concurrency,status,last_error,models_fetched_at,created_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+		 ON CONFLICT(id) DO UPDATE SET label=excluded.label, kind=excluded.kind, base_url=excluded.base_url,
+		   api_key=excluded.api_key, available_models=excluded.available_models, exposed_models=excluded.exposed_models,
+		   max_concurrency=excluded.max_concurrency, status=excluded.status, last_error=excluded.last_error, models_fetched_at=excluded.models_fetched_at`,
+		p.id,
+		p.label,
+		p.kind,
+		p.baseUrl,
+		p.apiKey,
+		JSON.stringify(p.availableModels),
+		JSON.stringify(p.exposedModels),
+		p.maxConcurrency,
+		p.status,
+		p.lastError,
+		p.modelsFetchedAt,
+		p.createdAt
+	);
+}
+
+export function listProviders(): ProviderConfig[] {
+	return all('SELECT * FROM providers ORDER BY created_at').map(rowToProvider);
+}
+
+export function getProvider(id: string): ProviderConfig | undefined {
+	const r = one('SELECT * FROM providers WHERE id = ?', id);
+	return r ? rowToProvider(r) : undefined;
+}
+
+function requireProvider(id: string): ProviderConfig {
+	const p = getProvider(id);
+	if (!p) throw new RepoError('Provider not found', 404);
+	return p;
+}
+
+/** Judges (id + label + model) that reference the provider. */
+function judgesOfProvider(providerId: string): { id: string; label: string; model: string }[] {
+	return all(
+		'SELECT id, label, model FROM judges WHERE provider_id = ? ORDER BY created_at',
+		providerId
+	).map((r) => ({ id: txt(r.id), label: txt(r.label), model: txt(r.model) }));
+}
+
+const ASSISTANT_USAGE = 'the assistant (Settings → Assistant)';
+
+/** Usage note if the assistant uses this provider, else null. */
+function assistantUsage(providerId: string): string | null {
+	return getSettings().assistant.providerId === providerId ? ASSISTANT_USAGE : null;
+}
+
+const quoteList = (xs: string[]) => xs.map((x) => `"${x}"`).join(', ');
+const dedupe = (xs: string[]) => [...new Set(xs.map((x) => x.trim()).filter(Boolean))];
+
+export interface ProviderInput {
+	label: string;
+	kind: ProviderKind;
+	baseUrl?: string | null;
+	apiKey?: string | null;
+	exposedModels?: string[];
+	/** Default: defaultProviderConcurrency(kind). */
+	maxConcurrency?: number;
+}
+
+export function createProvider(input: ProviderInput): ProviderConfig {
+	const baseUrl = input.baseUrl?.trim() || null;
+	if (input.kind === 'openai-compatible' && !baseUrl)
+		throw new RepoError('baseUrl is required for openai-compatible providers', 400);
+	const p: ProviderConfig = {
+		id: randomUUID(),
+		label: input.label.trim(),
+		kind: input.kind,
+		baseUrl,
+		apiKey: input.apiKey || null,
+		availableModels: [],
+		exposedModels: dedupe(input.exposedModels ?? []),
+		maxConcurrency: input.maxConcurrency ?? defaultProviderConcurrency(input.kind),
+		status: 'unknown',
+		lastError: null,
+		modelsFetchedAt: null,
+		createdAt: now()
+	};
+	writeProvider(p);
+	return p;
+}
+
+export interface ProviderPatch {
+	label?: string;
+	kind?: ProviderKind;
+	baseUrl?: string | null;
+	/** undefined = keep, null or '' = clear, string = replace */
+	apiKey?: string | null;
+	exposedModels?: string[];
+	maxConcurrency?: number;
+}
+
+/**
+ * Patch a provider. Rejects (400) a kind change while judges use it, and (409) un-exposing a model
+ * that a judge still uses. Changing kind/baseUrl/apiKey resets status to 'unknown'.
+ */
+export function updateProvider(id: string, patch: ProviderPatch): ProviderConfig {
+	return tx(() => {
+		const cur = requireProvider(id);
+		const next: ProviderConfig = { ...cur };
+		const users = judgesOfProvider(id);
+		if (patch.label !== undefined) next.label = patch.label.trim();
+		if (patch.kind !== undefined && patch.kind !== cur.kind) {
+			const usedBy = [
+				...(users.length ? [`judges ${quoteList(users.map((u) => u.label))}`] : []),
+				...[assistantUsage(id)].filter((x): x is string => x !== null)
+			];
+			if (usedBy.length)
+				throw new RepoError(
+					`Cannot change the kind of a provider used by ${usedBy.join(' and ')}`,
+					400
+				);
+			next.kind = patch.kind;
+			next.availableModels = [];
+			next.modelsFetchedAt = null;
+		}
+		if (patch.baseUrl !== undefined) next.baseUrl = patch.baseUrl?.trim() || null;
+		if (patch.maxConcurrency !== undefined) next.maxConcurrency = patch.maxConcurrency;
+		if (patch.apiKey !== undefined) next.apiKey = patch.apiKey || null;
+		if (next.kind === 'openai-compatible' && !next.baseUrl)
+			throw new RepoError('baseUrl is required for openai-compatible providers', 400);
+		if (patch.exposedModels !== undefined) {
+			const exposed = dedupe(patch.exposedModels);
+			const byModel = new Map<string, string[]>();
+			for (const u of users.filter((u) => !exposed.includes(u.model)))
+				byModel.set(u.model, [...(byModel.get(u.model) ?? []), `judge "${u.label}"`]);
+			const a = getSettings().assistant;
+			if (a.providerId === id && a.model && !exposed.includes(a.model))
+				byModel.set(a.model, [...(byModel.get(a.model) ?? []), ASSISTANT_USAGE]);
+			if (byModel.size) {
+				const detail = [...byModel].map(([m, ls]) => `"${m}" (used by ${ls.join(', ')})`);
+				throw new RepoError(
+					`Cannot un-expose model${byModel.size > 1 ? 's' : ''} still in use: ${detail.join('; ')}`,
+					409
+				);
+			}
+			next.exposedModels = exposed;
+		}
+		if (next.kind !== cur.kind || next.baseUrl !== cur.baseUrl || next.apiKey !== cur.apiKey) {
+			next.status = 'unknown';
+			next.lastError = null;
+		}
+		writeProvider(next);
+		return next;
+	});
+}
+
+/** Store the result of a live model listing. models=null keeps the previous listing (e.g. on error). */
+export function setProviderModels(
+	id: string,
+	models: ModelInfo[] | null,
+	status: ProviderConfig['status'],
+	error: string | null
+): ProviderConfig {
+	const cur = requireProvider(id);
+	const next: ProviderConfig = {
+		...cur,
+		status,
+		lastError: error,
+		...(models ? { availableModels: models, modelsFetchedAt: now() } : {})
+	};
+	writeProvider(next);
+	return next;
+}
+
+/** Deletes a provider; 409 if any judge or the assistant still uses it. */
+export function deleteProvider(id: string): void {
+	const users = judgesOfProvider(id);
+	const usedBy = [
+		...(users.length
+			? [`judge${users.length > 1 ? 's' : ''} ${quoteList(users.map((u) => u.label))}`]
+			: []),
+		...[assistantUsage(id)].filter((x): x is string => x !== null)
+	];
+	if (usedBy.length)
+		throw new RepoError(
+			`Provider is used by ${usedBy.join(' and ')}; reassign or remove ${usedBy.length > 1 || users.length > 1 ? 'them' : 'it'} first`,
+			409
+		);
+	run('DELETE FROM providers WHERE id = ?', id);
+}
+
+function keyFlags(kind: ProviderKind, apiKey: string | null) {
+	const hasApiKey = !!apiKey;
+	return { hasApiKey, usesEnvKey: !hasApiKey && ENV_KEYS[kind].some((k) => !!process.env[k]) };
+}
+
+export function toPublicProvider(p: ProviderConfig): PublicProviderConfig {
+	const { apiKey, ...rest } = p;
+	const n = one('SELECT COUNT(*) AS n FROM judges WHERE provider_id = ?', p.id);
+	return { ...rest, ...keyFlags(p.kind, apiKey), judgeCount: Number(n?.n ?? 0) };
+}
+
+// ---------------------------------------------------------------- judges
+
+const JUDGE_SELECT = `SELECT j.*, p.kind AS p_kind, p.base_url AS p_base_url, p.api_key AS p_api_key
+	FROM judges j JOIN providers p ON p.id = j.provider_id`;
+
+const STANCE_VALUES = new Set<string>(STANCES.map((x) => x.value));
+
+/** Parse a stored persona, filling any missing/invalid field from DEFAULT_PERSONA. */
+export function normalizePersona(raw: unknown): JudgePersona {
+	const p = (raw && typeof raw === 'object' ? raw : {}) as Partial<
+		Record<keyof JudgePersona, unknown>
+	>;
+	const s = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
+	return {
+		presetId: typeof p.presetId === 'string' && p.presetId ? p.presetId : null,
+		role: s(p.role),
+		stance:
+			typeof p.stance === 'string' && STANCE_VALUES.has(p.stance)
+				? (p.stance as JudgePersona['stance'])
+				: DEFAULT_PERSONA.stance,
+		focus: s(p.focus),
+		instructions: s(p.instructions)
+	};
+}
+
+function rowToJudge(r: Row): JudgeConfig {
+	const base = {
+		id: txt(r.id),
+		label: txt(r.label),
+		providerId: txt(r.provider_id),
+		model: txt(r.model),
+		enabled: Number(r.enabled) === 1,
+		temperature: Number(r.temperature),
+		persona: normalizePersona(j<unknown>(r.persona, DEFAULT_PERSONA)),
+		createdAt: txt(r.created_at),
+		provider: r.p_kind as ProviderKind,
+		baseUrl: str(r.p_base_url),
+		apiKey: str(r.p_api_key)
+	};
+	return { ...base, configHash: judgeConfigHash(base) };
+}
+
+export function listJudges(): JudgeConfig[] {
+	return all(`${JUDGE_SELECT} ORDER BY j.created_at`).map(rowToJudge);
+}
+
+export function getJudge(id: string): JudgeConfig | undefined {
+	const r = one(`${JUDGE_SELECT} WHERE j.id = ?`, id);
+	return r ? rowToJudge(r) : undefined;
+}
+
+export type JudgeInput = Pick<JudgeConfig, 'label' | 'providerId' | 'model'> &
+	Partial<Pick<JudgeConfig, 'enabled' | 'temperature' | 'persona'>>;
+export type JudgePatch = Partial<JudgeInput>;
+
+/** 400 unless the provider exists and exposes the model. */
+function checkProviderModel(providerId: string, model: string): ProviderConfig {
+	const p = getProvider(providerId);
+	if (!p) throw new RepoError('providerId does not refer to a configured provider', 400);
+	if (!p.exposedModels.includes(model))
+		throw new RepoError(
+			`Model "${model}" is not exposed by provider "${p.label}"` +
+				(p.exposedModels.length
+					? ` (exposed: ${quoteList(p.exposedModels)})`
+					: ' (no models exposed yet: connect the provider and choose models)'),
+			400
+		);
+	return p;
+}
+
+export function createJudge(input: JudgeInput): JudgeConfig {
+	const p = checkProviderModel(input.providerId, input.model);
+	const id = randomUUID();
+	run(
+		`INSERT INTO judges (id,label,provider_id,model,enabled,temperature,persona,created_at)
+		 VALUES (?,?,?,?,?,?,?,?)`,
+		id,
+		input.label.trim(),
+		p.id,
+		input.model,
+		(input.enabled ?? true) ? 1 : 0,
+		input.temperature ?? 0,
+		JSON.stringify(normalizePersona(input.persona ?? DEFAULT_PERSONA)),
+		now()
+	);
+	return getJudge(id)!;
+}
+
+export function updateJudge(id: string, patch: JudgePatch): JudgeConfig {
+	const cur = getJudge(id);
+	if (!cur) throw new RepoError('Judge not found', 404);
+	const next = {
+		label: patch.label?.trim() ?? cur.label,
+		providerId: patch.providerId ?? cur.providerId,
+		model: patch.model ?? cur.model,
+		enabled: patch.enabled ?? cur.enabled,
+		temperature: patch.temperature ?? cur.temperature,
+		persona: normalizePersona(patch.persona ?? cur.persona)
+	};
+	if (patch.providerId !== undefined || patch.model !== undefined)
+		checkProviderModel(next.providerId, next.model);
+	run(
+		`UPDATE judges SET label=?,provider_id=?,model=?,enabled=?,temperature=?,persona=? WHERE id=?`,
+		next.label,
+		next.providerId,
+		next.model,
+		next.enabled ? 1 : 0,
+		next.temperature,
+		JSON.stringify(next.persona),
+		id
+	);
+	return getJudge(id)!;
+}
+
+/** Copy of a judge (label + " (copy)", same provider/model/temperature/persona), enabled. */
+export function duplicateJudge(id: string): JudgeConfig {
+	const cur = getJudge(id);
+	if (!cur) throw new RepoError('Judge not found', 404);
+	return createJudge({
+		label: `${cur.label} (copy)`,
+		providerId: cur.providerId,
+		model: cur.model,
+		temperature: cur.temperature,
+		persona: cur.persona,
+		enabled: true
+	});
+}
+
+/**
+ * Number of done grades (cells) of this judge, across all rubrics, that are stale because their
+ * judgeHash differs from the judge's current configHash.
+ */
+export function countJudgeStaleGrades(judgeId: string): number {
+	const jc = getJudge(judgeId);
+	if (!jc) return 0;
+	const r = one(
+		"SELECT COUNT(*) AS n FROM grades WHERE judge_id = ? AND status = 'done' AND judge_hash != ?",
+		judgeId,
+		jc.configHash
+	);
+	return Number(r?.n ?? 0);
+}
+
+export function deleteJudge(id: string): void {
+	run('DELETE FROM judges WHERE id = ?', id);
+}
+
+/** Redacted judge for the browser. Pass the provider to avoid a lookup. */
+export function toPublicJudge(jc: JudgeConfig, provider?: ProviderConfig): PublicJudgeConfig {
+	const { apiKey, ...rest } = jc;
+	const p = provider && provider.id === jc.providerId ? provider : getProvider(jc.providerId);
+	return {
+		...rest,
+		providerLabel: p?.label ?? jc.provider,
+		...keyFlags(jc.provider, apiKey)
+	};
+}
+
+// ---------------------------------------------------------------- settings
+
+export const DEFAULT_SETTINGS: AppSettings = {
+	assistant: DEFAULT_ASSISTANT,
+	globalConcurrency: 4,
+	disagreementThreshold: 0.2
+};
+
+export const ASSISTANT_PROMPT_MAX = 20_000;
+
+/** Fill missing/invalid assistant fields from DEFAULT_ASSISTANT. */
+function normalizeAssistant(raw: unknown): AssistantConfig {
+	const a = (raw && typeof raw === 'object' ? raw : {}) as Partial<
+		Record<keyof AssistantConfig, unknown>
+	>;
+	const s = (v: unknown) => (typeof v === 'string' && v ? v : null);
+	const t = Number(a.temperature);
+	return {
+		providerId: s(a.providerId),
+		model: s(a.providerId) ? s(a.model) : null,
+		temperature: Number.isFinite(t) ? Math.min(1, Math.max(0, t)) : DEFAULT_ASSISTANT.temperature,
+		promptPresetId:
+			a.promptPresetId === undefined ? DEFAULT_ASSISTANT.promptPresetId : s(a.promptPresetId),
+		systemPrompt:
+			typeof a.systemPrompt === 'string' ? a.systemPrompt : DEFAULT_ASSISTANT.systemPrompt
+	};
+}
+
+export function getSettings(): AppSettings {
+	const r = one("SELECT value FROM settings WHERE key = 'app'");
+	const stored = j<Partial<AppSettings>>(r?.value, {});
+	return {
+		assistant: normalizeAssistant(stored.assistant),
+		globalConcurrency: stored.globalConcurrency ?? DEFAULT_SETTINGS.globalConcurrency,
+		disagreementThreshold: stored.disagreementThreshold ?? DEFAULT_SETTINGS.disagreementThreshold
+	};
+}
+
+export interface SettingsPatch {
+	assistant?: Partial<AssistantConfig>;
+	globalConcurrency?: number;
+	disagreementThreshold?: number;
+}
+
+/**
+ * Patch settings; `assistant` fields are merged. Validates (400) that the assistant's provider exists
+ * and exposes its model, temperature is 0..1 and the prompt fits. `providerId: null` clears provider
+ * and model; changing the provider without a model keeps the model only if the new provider exposes it.
+ */
+export function updateSettings(patch: SettingsPatch): AppSettings {
+	const cur = getSettings();
+	const next: AppSettings = { ...cur, assistant: { ...cur.assistant } };
+	if (patch.globalConcurrency !== undefined) next.globalConcurrency = patch.globalConcurrency;
+	if (patch.disagreementThreshold !== undefined)
+		next.disagreementThreshold = patch.disagreementThreshold;
+	const ap = patch.assistant;
+	if (ap) {
+		const a = next.assistant;
+		if (ap.temperature !== undefined) {
+			if (!(ap.temperature >= 0 && ap.temperature <= 1))
+				throw new RepoError('Assistant temperature must be between 0 and 1', 400);
+			a.temperature = ap.temperature;
+		}
+		if (ap.systemPrompt !== undefined) {
+			if (ap.systemPrompt.length > ASSISTANT_PROMPT_MAX)
+				throw new RepoError(
+					`Assistant system prompt is too long (max ${ASSISTANT_PROMPT_MAX} characters)`,
+					400
+				);
+			a.systemPrompt = ap.systemPrompt;
+		}
+		if (ap.promptPresetId !== undefined) a.promptPresetId = ap.promptPresetId || null;
+		if (ap.providerId !== undefined || ap.model !== undefined) {
+			if (ap.providerId === null) {
+				if (ap.model) throw new RepoError('Choose a provider for the assistant model', 400);
+				a.providerId = null;
+				a.model = null;
+			} else {
+				const providerId = ap.providerId ?? a.providerId;
+				if (!providerId) throw new RepoError('Choose a provider for the assistant model', 400);
+				const p = getProvider(providerId);
+				if (!p)
+					throw new RepoError('Assistant providerId does not refer to a configured provider', 400);
+				let model = ap.model !== undefined ? ap.model || null : a.model;
+				if (ap.model === undefined && model && !p.exposedModels.includes(model)) model = null;
+				if (model && !p.exposedModels.includes(model))
+					throw new RepoError(
+						`Model "${model}" is not exposed by provider "${p.label}"` +
+							(p.exposedModels.length
+								? ` (exposed: ${quoteList(p.exposedModels)})`
+								: ' (no models exposed yet: connect the provider and choose models)'),
+						400
+					);
+				a.providerId = p.id;
+				a.model = model;
+			}
+		}
+	}
+	run(
+		"INSERT INTO settings (key, value) VALUES ('app', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+		JSON.stringify(next)
+	);
+	return next;
+}
+
+// ---------------------------------------------------------------- rubrics
+
+function rowToRubric(r: Row): Rubric {
+	return {
+		id: txt(r.id),
+		name: txt(r.name),
+		description: txt(r.description),
+		context: txt(r.context),
+		version: Number(r.version),
+		assumptions: j<Assumption[]>(r.assumptions, []),
+		createdAt: txt(r.created_at),
+		updatedAt: txt(r.updated_at)
+	};
+}
+
+export function listRubrics(): Rubric[] {
+	return all('SELECT * FROM rubrics ORDER BY updated_at DESC').map(rowToRubric);
+}
+
+export function getRubric(id: string): Rubric | undefined {
+	const r = one('SELECT * FROM rubrics WHERE id = ?', id);
+	return r ? rowToRubric(r) : undefined;
+}
+
+function requireRubric(id: string): Rubric {
+	const r = getRubric(id);
+	if (!r) throw new RepoError('Rubric not found', 404);
+	return r;
+}
+
+function writeRubric(r: Rubric): void {
+	run(
+		`INSERT INTO rubrics (id,name,description,context,version,assumptions,created_at,updated_at)
+		 VALUES (?,?,?,?,?,?,?,?)
+		 ON CONFLICT(id) DO UPDATE SET name=excluded.name, description=excluded.description, context=excluded.context,
+		   version=excluded.version, assumptions=excluded.assumptions, updated_at=excluded.updated_at`,
+		r.id,
+		r.name,
+		r.description,
+		r.context,
+		r.version,
+		JSON.stringify(r.assumptions),
+		r.createdAt,
+		r.updatedAt
+	);
+}
+
+export function createRubric(input: {
+	name: string;
+	description?: string;
+	context?: string;
+	assumptions?: Assumption[];
+}): Rubric {
+	const t = now();
+	const r: Rubric = {
+		id: randomUUID(),
+		name: input.name,
+		description: input.description ?? '',
+		context: input.context ?? '',
+		version: 1,
+		assumptions: input.assumptions ?? [],
+		createdAt: t,
+		updatedAt: t
+	};
+	writeRubric(r);
+	return r;
+}
+
+/** Deletes the rubric and (via FK cascade) its criteria, documents, grades, chat; removes uploaded files. */
+export function deleteRubric(id: string): void {
+	const docs = listDocuments(id);
+	run('DELETE FROM rubrics WHERE id = ?', id);
+	for (const d of docs) rmSync(uploadPath(d.id), { force: true });
+}
+
+// ---------------------------------------------------------------- criteria
+
+type StoredCriterion = Criterion & { measuresAuthoredHash: string | null };
+
+function rowToCriterion(r: Row): StoredCriterion {
+	return {
+		id: txt(r.id),
+		rubricId: txt(r.rubric_id),
+		parentId: str(r.parent_id),
+		order: Number(r.ord),
+		title: txt(r.title),
+		description: txt(r.description),
+		weight: Number(r.weight),
+		scaleMin: Number(r.scale_min),
+		scaleMax: Number(r.scale_max),
+		levels: j<ScoreLevel[]>(r.levels, []),
+		assumptions: j<Assumption[]>(r.assumptions, []),
+		measures: j<Measure[]>(r.measures, []),
+		compileStatus: r.compile_status as Criterion['compileStatus'],
+		hash: txt(r.hash),
+		updatedAt: txt(r.updated_at),
+		measuresAuthoredHash: str(r.measures_authored_hash)
+	};
+}
+
+function strip(c: StoredCriterion): Criterion {
+	const out: Partial<StoredCriterion> = { ...c };
+	delete out.measuresAuthoredHash;
+	return out as Criterion;
+}
+
+function listStoredCriteria(rubricId: string): StoredCriterion[] {
+	return all('SELECT * FROM criteria WHERE rubric_id = ? ORDER BY ord, title', rubricId).map(
+		rowToCriterion
+	);
+}
+
+/** Criteria of a rubric, ordered by `order` (tree structure via parentId). */
+export function listCriteria(rubricId: string): Criterion[] {
+	return listStoredCriteria(rubricId).map(strip);
+}
+
+export function getCriterion(id: string): Criterion | undefined {
+	const r = one('SELECT * FROM criteria WHERE id = ?', id);
+	return r ? strip(rowToCriterion(r)) : undefined;
+}
+
+function writeCriterion(c: StoredCriterion): void {
+	run(
+		`INSERT INTO criteria (id,rubric_id,parent_id,ord,title,description,weight,scale_min,scale_max,levels,assumptions,measures,compile_status,hash,measures_authored_hash,updated_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		 ON CONFLICT(id) DO UPDATE SET parent_id=excluded.parent_id, ord=excluded.ord, title=excluded.title,
+		   description=excluded.description, weight=excluded.weight, scale_min=excluded.scale_min, scale_max=excluded.scale_max,
+		   levels=excluded.levels, assumptions=excluded.assumptions, measures=excluded.measures,
+		   compile_status=excluded.compile_status, hash=excluded.hash, measures_authored_hash=excluded.measures_authored_hash,
+		   updated_at=excluded.updated_at`,
+		c.id,
+		c.rubricId,
+		c.parentId,
+		c.order,
+		c.title,
+		c.description,
+		c.weight,
+		c.scaleMin,
+		c.scaleMax,
+		JSON.stringify(c.levels),
+		JSON.stringify(c.assumptions),
+		JSON.stringify(c.measures),
+		c.compileStatus,
+		c.hash,
+		c.measuresAuthoredHash,
+		c.updatedAt
+	);
+}
+
+/**
+ * Mark a criterion's compile status without changing its content (e.g. engine sets 'error' when
+ * compilation fails). Publishes a `criterion` event. Not a structural edit: no version bump.
+ */
+export function setCompileStatus(
+	criterionId: string,
+	status: Criterion['compileStatus']
+): Criterion {
+	const r = one('SELECT * FROM criteria WHERE id = ?', criterionId);
+	if (!r) throw new RepoError('Criterion not found', 404);
+	const c = rowToCriterion(r);
+	c.compileStatus = status;
+	c.updatedAt = now();
+	writeCriterion(c);
+	const out = strip(c);
+	publish(c.rubricId, { type: 'criterion', criterion: out });
+	return out;
+}
+
+export const DEFAULT_LEVELS: ScoreLevel[] = [
+	{
+		score: 0,
+		label: 'Unacceptable',
+		descriptor: 'Does not address the criterion, or the response is fundamentally deficient.'
+	},
+	{
+		score: 1,
+		label: 'Marginal',
+		descriptor: 'Addresses the criterion only partially; significant weaknesses or omissions.'
+	},
+	{
+		score: 2,
+		label: 'Acceptable',
+		descriptor:
+			'Meets the basic requirements of the criterion; weaknesses are minor and correctable.'
+	},
+	{
+		score: 3,
+		label: 'Good',
+		descriptor: 'Fully meets the criterion with clear, well-supported detail and few weaknesses.'
+	},
+	{
+		score: 4,
+		label: 'Outstanding',
+		descriptor:
+			'Exceeds the criterion with exceptional, specific and well-substantiated detail; no weaknesses.'
+	}
+];
+
+/** Default levels for a scale: the standard 0–4 set, or generic numbered levels for other ranges. */
+export function defaultLevels(scaleMin: number, scaleMax: number): ScoreLevel[] {
+	if (scaleMin === 0 && scaleMax === 4) return DEFAULT_LEVELS.map((l) => ({ ...l }));
+	const lo = Math.ceil(scaleMin);
+	const hi = Math.floor(scaleMax);
+	if (hi - lo > 10 || hi < lo)
+		return [
+			{ score: scaleMin, label: 'Lowest', descriptor: 'Does not meet the criterion.' },
+			{ score: scaleMax, label: 'Highest', descriptor: 'Fully meets or exceeds the criterion.' }
+		];
+	const out: ScoreLevel[] = [];
+	for (let s = lo; s <= hi; s++) out.push({ score: s, label: `Level ${s}`, descriptor: '' });
+	return out;
+}
+
+// ---------------------------------------------------------------- documents
+
+function rowToDocument(r: Row): EvalDocument {
+	return {
+		id: txt(r.id),
+		rubricId: txt(r.rubric_id),
+		filename: txt(r.filename),
+		sizeBytes: Number(r.size_bytes),
+		pageCount: Number(r.page_count),
+		sha256: txt(r.sha256),
+		status: r.status as EvalDocument['status'],
+		error: str(r.error),
+		uploadedAt: txt(r.uploaded_at)
+	};
+}
+
+export function listDocuments(rubricId: string): EvalDocument[] {
+	return all(
+		'SELECT * FROM documents WHERE rubric_id = ? ORDER BY uploaded_at, filename',
+		rubricId
+	).map(rowToDocument);
+}
+
+export function getDocument(id: string): EvalDocument | undefined {
+	const r = one('SELECT * FROM documents WHERE id = ?', id);
+	return r ? rowToDocument(r) : undefined;
+}
+
+export function getDocumentPages(id: string): DocumentPage[] {
+	return all('SELECT page, text FROM document_pages WHERE document_id = ? ORDER BY page', id).map(
+		(r) => ({
+			page: Number(r.page),
+			text: txt(r.text)
+		})
+	);
+}
+
+export function createDocument(input: {
+	id?: string;
+	rubricId: string;
+	filename: string;
+	sizeBytes: number;
+	sha256: string;
+	status?: EvalDocument['status'];
+}): EvalDocument {
+	requireRubric(input.rubricId);
+	const d: EvalDocument = {
+		id: input.id ?? randomUUID(),
+		rubricId: input.rubricId,
+		filename: input.filename,
+		sizeBytes: input.sizeBytes,
+		pageCount: 0,
+		sha256: input.sha256,
+		status: input.status ?? 'processing',
+		error: null,
+		uploadedAt: now()
+	};
+	run(
+		`INSERT INTO documents (id,rubric_id,filename,size_bytes,page_count,sha256,status,error,uploaded_at)
+		 VALUES (?,?,?,?,?,?,?,?,?)`,
+		d.id,
+		d.rubricId,
+		d.filename,
+		d.sizeBytes,
+		d.pageCount,
+		d.sha256,
+		d.status,
+		d.error,
+		d.uploadedAt
+	);
+	return d;
+}
+
+export function updateDocument(
+	id: string,
+	patch: Partial<Pick<EvalDocument, 'filename' | 'pageCount' | 'status' | 'error'>>
+): EvalDocument {
+	const cur = getDocument(id);
+	if (!cur) throw new RepoError('Document not found', 404);
+	const d: EvalDocument = { ...cur };
+	for (const [k, v] of Object.entries(patch)) {
+		if (v !== undefined) (d as unknown as Record<string, unknown>)[k] = v;
+	}
+	run(
+		'UPDATE documents SET filename=?, page_count=?, status=?, error=? WHERE id=?',
+		d.filename,
+		d.pageCount,
+		d.status,
+		d.error,
+		id
+	);
+	return d;
+}
+
+/** Replace a document's per-page text. */
+export function setDocumentPages(id: string, pages: DocumentPage[]): void {
+	tx(() => {
+		run('DELETE FROM document_pages WHERE document_id = ?', id);
+		const ins = db().prepare('INSERT INTO document_pages (document_id, page, text) VALUES (?,?,?)');
+		for (const p of pages) ins.run(id, p.page, p.text);
+	});
+}
+
+/** Deletes the document, its pages and grades (FK cascade) and its uploaded file. */
+export function deleteDocument(id: string): void {
+	run('DELETE FROM documents WHERE id = ?', id);
+	rmSync(uploadPath(id), { force: true });
+}
+
+// ---------------------------------------------------------------- grades
+
+function rowToGrade(r: Row): Grade {
+	const num = (v: unknown) => (v == null ? null : Number(v));
+	return {
+		id: txt(r.id),
+		rubricId: txt(r.rubric_id),
+		documentId: txt(r.document_id),
+		criterionId: txt(r.criterion_id),
+		judgeId: txt(r.judge_id),
+		criterionHash: txt(r.criterion_hash),
+		judgeHash: txt(r.judge_hash),
+		rubricVersion: Number(r.rubric_version),
+		status: r.status as Grade['status'],
+		measureResults: j(r.measure_results, []),
+		score: num(r.score),
+		normalized: num(r.normalized),
+		confidence: num(r.confidence),
+		summary: txt(r.summary),
+		error: str(r.error),
+		durationMs: num(r.duration_ms),
+		createdAt: txt(r.created_at),
+		updatedAt: txt(r.updated_at)
+	};
+}
+
+export function listGrades(rubricId: string): Grade[] {
+	return all('SELECT * FROM grades WHERE rubric_id = ?', rubricId).map(rowToGrade);
+}
+
+export function getGrade(
+	documentId: string,
+	criterionId: string,
+	judgeId: string
+): Grade | undefined {
+	const r = one(
+		'SELECT * FROM grades WHERE document_id = ? AND criterion_id = ? AND judge_id = ?',
+		documentId,
+		criterionId,
+		judgeId
+	);
+	return r ? rowToGrade(r) : undefined;
+}
+
+/**
+ * Insert or replace the grade for (documentId, criterionId, judgeId). Only the latest is kept;
+ * the stored row takes g.id. Does NOT publish events (the engine publishes `grade`).
+ */
+export function upsertGrade(g: Grade): Grade {
+	run(
+		`INSERT INTO grades (id,rubric_id,document_id,criterion_id,judge_id,criterion_hash,judge_hash,rubric_version,status,measure_results,score,normalized,confidence,summary,error,duration_ms,created_at,updated_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		 ON CONFLICT(document_id, criterion_id, judge_id) DO UPDATE SET id=excluded.id, rubric_id=excluded.rubric_id,
+		   criterion_hash=excluded.criterion_hash, judge_hash=excluded.judge_hash, rubric_version=excluded.rubric_version, status=excluded.status,
+		   measure_results=excluded.measure_results, score=excluded.score, normalized=excluded.normalized,
+		   confidence=excluded.confidence, summary=excluded.summary, error=excluded.error, duration_ms=excluded.duration_ms,
+		   created_at=excluded.created_at, updated_at=excluded.updated_at`,
+		g.id,
+		g.rubricId,
+		g.documentId,
+		g.criterionId,
+		g.judgeId,
+		g.criterionHash,
+		g.judgeHash ?? '',
+		g.rubricVersion,
+		g.status,
+		JSON.stringify(g.measureResults ?? []),
+		g.score,
+		g.normalized,
+		g.confidence,
+		g.summary ?? '',
+		g.error,
+		g.durationMs,
+		g.createdAt,
+		g.updatedAt
+	);
+	return g;
+}
+
+export function deleteGradesForCriterion(criterionId: string): void {
+	run('DELETE FROM grades WHERE criterion_id = ?', criterionId);
+}
+
+/** Housekeeping: grades left 'queued'/'running' by a crashed process are marked as errors. */
+export function failInterruptedGrades(): number {
+	const r = run(
+		"UPDATE grades SET status='error', error='Interrupted (server restarted)', updated_at=? WHERE status IN ('queued','running')",
+		now()
+	);
+	return Number(r.changes);
+}
+
+// ---------------------------------------------------------------- changes
+
+function rowToChange(r: Row): RubricChange {
+	return {
+		id: txt(r.id),
+		rubricId: txt(r.rubric_id),
+		version: Number(r.version),
+		summary: txt(r.summary),
+		source: r.source as RubricChange['source'],
+		affectedCriterionIds: j<string[]>(r.affected_criterion_ids, []),
+		createdAt: txt(r.created_at)
+	};
+}
+
+/** Newest first. */
+export function listChanges(rubricId: string): RubricChange[] {
+	return all(
+		'SELECT * FROM rubric_changes WHERE rubric_id = ? ORDER BY version DESC, created_at DESC',
+		rubricId
+	).map(rowToChange);
+}
+
+// ---------------------------------------------------------------- applyEdits
+
+function wouldCycle(
+	byId: Map<string, StoredCriterion>,
+	id: string,
+	newParent: string | null
+): boolean {
+	let p = newParent;
+	const seen = new Set<string>();
+	while (p) {
+		if (p === id || seen.has(p)) return true;
+		seen.add(p);
+		p = byId.get(p)?.parentId ?? null;
+	}
+	return false;
+}
+
+function cleanLevels(levels: ScoreLevel[]): ScoreLevel[] {
+	return [...levels]
+		.map((l) => ({ score: Number(l.score), label: l.label ?? '', descriptor: l.descriptor ?? '' }))
+		.sort((a, b) => a.score - b.score);
+}
+
+/**
+ * The single mutation path for rubric structure (editor, chat proposals and the compiler).
+ * Applies all edits in one transaction; recomputes hashes; maintains compileStatus; bumps version;
+ * records a RubricChange; publishes `rubric` + `criterion` events after commit.
+ * affectedCriterionIds = surviving criteria whose grading hash changed (new criteria included).
+ */
+export function applyEdits(
+	rubricId: string,
+	edits: RubricEdit[],
+	meta: { summary: string; source: RubricChange['source'] }
+): { rubric: Rubric; criteria: Criterion[]; change: RubricChange; affectedCriterionIds: string[] } {
+	const result = tx(() => {
+		const rubric = requireRubric(rubricId);
+		const existing = listStoredCriteria(rubricId);
+		const before = new Map(existing.map((c) => [c.id, JSON.stringify(c)]));
+		const oldHash = new Map(existing.map((c) => [c.id, c.hash]));
+		const byId = new Map(existing.map((c) => [c.id, structuredClone(c)]));
+		const removed = new Set<string>();
+		const compiledNow = new Set<string>();
+		const t = now();
+		const assumptionSource: Assumption['source'] = meta.source === 'chat' ? 'chat' : 'user';
+
+		const need = (id: string) => {
+			const c = byId.get(id);
+			if (!c) throw new RepoError(`Criterion not found: ${id}`, 404);
+			return c;
+		};
+		const checkParent = (parentId: string | null | undefined) => {
+			if (parentId && !byId.has(parentId))
+				throw new RepoError(`Parent criterion not found: ${parentId}`, 400);
+		};
+		const nextOrder = (parentId: string | null) => {
+			let max = -1;
+			for (const c of byId.values()) if (c.parentId === parentId) max = Math.max(max, c.order);
+			return max + 1;
+		};
+
+		for (const e of edits) {
+			switch (e.op) {
+				case 'update_rubric': {
+					if (e.patch.name !== undefined) rubric.name = e.patch.name;
+					if (e.patch.description !== undefined) rubric.description = e.patch.description;
+					if (e.patch.context !== undefined) rubric.context = e.patch.context;
+					break;
+				}
+				case 'add_rubric_assumption':
+					rubric.assumptions.push({
+						id: randomUUID(),
+						text: e.text,
+						source: assumptionSource,
+						createdAt: t
+					});
+					break;
+				case 'remove_rubric_assumption': {
+					const n = rubric.assumptions.length;
+					rubric.assumptions = rubric.assumptions.filter((a) => a.id !== e.assumptionId);
+					if (rubric.assumptions.length === n)
+						throw new RepoError(`Assumption not found: ${e.assumptionId}`, 404);
+					break;
+				}
+				case 'add_criterion': {
+					const parentId = e.criterion.parentId ?? null;
+					checkParent(parentId);
+					const scaleMin = e.criterion.scaleMin ?? 0;
+					const scaleMax = e.criterion.scaleMax ?? 4;
+					if (scaleMax <= scaleMin) throw new RepoError('scaleMax must be greater than scaleMin');
+					const c: StoredCriterion = {
+						id: randomUUID(),
+						rubricId,
+						parentId,
+						order: nextOrder(parentId),
+						title: e.criterion.title,
+						description: e.criterion.description ?? '',
+						weight: e.criterion.weight ?? 1,
+						scaleMin,
+						scaleMax,
+						levels: e.criterion.levels?.length
+							? cleanLevels(e.criterion.levels)
+							: defaultLevels(scaleMin, scaleMax),
+						assumptions: [],
+						measures: [],
+						compileStatus: 'uncompiled',
+						hash: '',
+						updatedAt: t,
+						measuresAuthoredHash: null
+					};
+					byId.set(c.id, c);
+					break;
+				}
+				case 'update_criterion': {
+					const c = need(e.criterionId);
+					const p = e.patch;
+					if (p.parentId !== undefined) {
+						checkParent(p.parentId);
+						if (wouldCycle(byId, c.id, p.parentId))
+							throw new RepoError('Cannot move a criterion under itself');
+						if (p.parentId !== c.parentId && p.order === undefined) c.order = nextOrder(p.parentId);
+						c.parentId = p.parentId;
+					}
+					if (p.title !== undefined) c.title = p.title;
+					if (p.description !== undefined) c.description = p.description;
+					if (p.weight !== undefined) c.weight = p.weight;
+					if (p.scaleMin !== undefined) c.scaleMin = p.scaleMin;
+					if (p.scaleMax !== undefined) c.scaleMax = p.scaleMax;
+					if (c.scaleMax <= c.scaleMin)
+						throw new RepoError('scaleMax must be greater than scaleMin');
+					if (p.levels !== undefined) c.levels = cleanLevels(p.levels);
+					if (p.order !== undefined) c.order = p.order;
+					break;
+				}
+				case 'remove_criterion': {
+					need(e.criterionId);
+					const stack = [e.criterionId];
+					while (stack.length) {
+						const id = stack.pop()!;
+						removed.add(id);
+						byId.delete(id);
+						for (const c of byId.values()) if (c.parentId === id) stack.push(c.id);
+					}
+					break;
+				}
+				case 'add_criterion_assumption':
+					need(e.criterionId).assumptions.push({
+						id: randomUUID(),
+						text: e.text,
+						source: assumptionSource,
+						createdAt: t
+					});
+					break;
+				case 'remove_criterion_assumption': {
+					const c = need(e.criterionId);
+					const n = c.assumptions.length;
+					c.assumptions = c.assumptions.filter((a) => a.id !== e.assumptionId);
+					if (c.assumptions.length === n)
+						throw new RepoError(`Assumption not found: ${e.assumptionId}`, 404);
+					break;
+				}
+				case 'set_measures': {
+					const c = need(e.criterionId);
+					c.measures = e.measures.map((m, i) => {
+						const clean: Omit<Measure, 'id'> = {
+							question: m.question,
+							kind: m.kind,
+							anchors: (m.anchors ?? []).map((a) => ({
+								value: Number(a.value),
+								descriptor: a.descriptor
+							})),
+							maxValue: m.kind === 'boolean' ? 1 : Math.max(1, Number(m.maxValue) || 1),
+							weight: Number.isFinite(m.weight) && m.weight > 0 ? m.weight : 1,
+							evidenceGuidance: m.evidenceGuidance ?? ''
+						};
+						return { id: measureId(clean, i), ...clean };
+					});
+					compiledNow.add(c.id);
+					break;
+				}
+				default: {
+					const never: never = e;
+					throw new RepoError(`Unknown edit op: ${JSON.stringify(never)}`);
+				}
+			}
+		}
+
+		// Recompute compile status + hashes.
+		const affected: string[] = [];
+		const changedCriteria: StoredCriterion[] = [];
+		for (const c of byId.values()) {
+			const ah = authoredHash(c);
+			if (compiledNow.has(c.id)) {
+				c.measuresAuthoredHash = ah;
+				c.compileStatus = c.measures.length ? 'compiled' : 'uncompiled';
+			} else if (c.measures.length) {
+				c.compileStatus = c.measuresAuthoredHash === ah ? 'compiled' : 'stale';
+			} else if (!(c.compileStatus === 'error' && c.measuresAuthoredHash === ah)) {
+				c.compileStatus = 'uncompiled';
+			}
+			c.hash = criterionHash(c, rubric);
+			if (oldHash.get(c.id) !== c.hash) affected.push(c.id);
+			const prev = before.get(c.id);
+			const prevCmp = prev
+				? JSON.stringify({ ...(JSON.parse(prev) as StoredCriterion), updatedAt: '' })
+				: null;
+			if (prevCmp !== JSON.stringify({ ...c, updatedAt: '' })) {
+				c.updatedAt = t;
+				changedCriteria.push(c);
+			}
+		}
+
+		// Write parents before children (FK on parent_id), then delete removed subtrees
+		// (FK cascade would also remove descendants and grades; done explicitly for clarity).
+		const depth = (c: StoredCriterion) => {
+			let d = 0;
+			for (let p = c.parentId; p && d < 1000; p = byId.get(p)?.parentId ?? null) d++;
+			return d;
+		};
+		for (const c of [...changedCriteria].sort((a, b) => depth(a) - depth(b))) writeCriterion(c);
+		if (removed.size) {
+			const del = db().prepare('DELETE FROM criteria WHERE id = ?');
+			const delGrades = db().prepare('DELETE FROM grades WHERE criterion_id = ?');
+			for (const id of removed) {
+				if (!before.has(id)) continue;
+				delGrades.run(id);
+				del.run(id);
+			}
+		}
+
+		// The version tracks changes that can affect grades. Renaming / re-describing the rubric is
+		// recorded in history but does not bump it.
+		const cosmeticOnly = edits.every(
+			(e) =>
+				e.op === 'update_rubric' &&
+				Object.keys(e.patch).every((k) => k === 'name' || k === 'description')
+		);
+		if (edits.length) {
+			if (!cosmeticOnly) rubric.version += 1;
+			rubric.updatedAt = t;
+		}
+		writeRubric(rubric);
+
+		const change: RubricChange = {
+			id: randomUUID(),
+			rubricId,
+			version: rubric.version,
+			summary: meta.summary,
+			source: meta.source,
+			affectedCriterionIds: affected,
+			createdAt: t
+		};
+		if (edits.length) {
+			run(
+				`INSERT INTO rubric_changes (id,rubric_id,version,summary,source,affected_criterion_ids,created_at) VALUES (?,?,?,?,?,?,?)`,
+				change.id,
+				change.rubricId,
+				change.version,
+				change.summary,
+				change.source,
+				JSON.stringify(change.affectedCriterionIds),
+				change.createdAt
+			);
+		}
+		return { rubric, changedCriteria: changedCriteria.map(strip), change, affected };
+	});
+
+	// Publish after commit.
+	publish(rubricId, { type: 'rubric', rubric: result.rubric });
+	for (const c of result.changedCriteria) publish(rubricId, { type: 'criterion', criterion: c });
+
+	return {
+		rubric: result.rubric,
+		criteria: listCriteria(rubricId),
+		change: result.change,
+		affectedCriterionIds: result.affected
+	};
+}
+
+// ---------------------------------------------------------------- chat
+
+function rowToMessage(r: Row): ChatMessage {
+	return {
+		id: txt(r.id),
+		rubricId: txt(r.rubric_id),
+		role: r.role as ChatMessage['role'],
+		content: txt(r.content),
+		proposalIds: j<string[]>(r.proposal_ids, []),
+		questions: j<string[]>(r.questions, []),
+		createdAt: txt(r.created_at)
+	};
+}
+
+export function listMessages(rubricId: string): ChatMessage[] {
+	return all(
+		'SELECT * FROM chat_messages WHERE rubric_id = ? ORDER BY created_at, rowid',
+		rubricId
+	).map(rowToMessage);
+}
+
+export function getMessage(id: string): ChatMessage | undefined {
+	const r = one('SELECT * FROM chat_messages WHERE id = ?', id);
+	return r ? rowToMessage(r) : undefined;
+}
+
+/** Fields omitted get defaults (id, proposalIds, questions, createdAt). Does not publish. */
+export function addMessage(
+	m: Pick<ChatMessage, 'rubricId' | 'role' | 'content'> & Partial<ChatMessage>
+): ChatMessage {
+	const msg: ChatMessage = {
+		id: m.id ?? randomUUID(),
+		rubricId: m.rubricId,
+		role: m.role,
+		content: m.content ?? '',
+		proposalIds: m.proposalIds ?? [],
+		questions: m.questions ?? [],
+		createdAt: m.createdAt ?? now()
+	};
+	run(
+		'INSERT INTO chat_messages (id,rubric_id,role,content,proposal_ids,questions,created_at) VALUES (?,?,?,?,?,?,?)',
+		msg.id,
+		msg.rubricId,
+		msg.role,
+		msg.content,
+		JSON.stringify(msg.proposalIds),
+		JSON.stringify(msg.questions),
+		msg.createdAt
+	);
+	return msg;
+}
+
+export function updateMessage(
+	id: string,
+	patch: Partial<Pick<ChatMessage, 'content' | 'proposalIds' | 'questions'>>
+): ChatMessage {
+	const cur = getMessage(id);
+	if (!cur) throw new RepoError('Message not found', 404);
+	const m: ChatMessage = {
+		...cur,
+		content: patch.content ?? cur.content,
+		proposalIds: patch.proposalIds ?? cur.proposalIds,
+		questions: patch.questions ?? cur.questions
+	};
+	run(
+		'UPDATE chat_messages SET content=?, proposal_ids=?, questions=? WHERE id=?',
+		m.content,
+		JSON.stringify(m.proposalIds),
+		JSON.stringify(m.questions),
+		id
+	);
+	return m;
+}
+
+// ---------------------------------------------------------------- proposals
+
+function rowToProposal(r: Row): EditProposal {
+	return {
+		id: txt(r.id),
+		rubricId: txt(r.rubric_id),
+		messageId: txt(r.message_id),
+		summary: txt(r.summary),
+		rationale: txt(r.rationale),
+		edits: j<RubricEdit[]>(r.edits, []),
+		status: r.status as EditProposal['status'],
+		affectedCriterionIds: j<string[]>(r.affected_criterion_ids, []),
+		createdAt: txt(r.created_at)
+	};
+}
+
+export function listProposals(rubricId: string): EditProposal[] {
+	return all(
+		'SELECT * FROM proposals WHERE rubric_id = ? ORDER BY created_at, rowid',
+		rubricId
+	).map(rowToProposal);
+}
+
+export function getProposal(id: string): EditProposal | undefined {
+	const r = one('SELECT * FROM proposals WHERE id = ?', id);
+	return r ? rowToProposal(r) : undefined;
+}
+
+/** Fields omitted get defaults (id, status 'pending', affectedCriterionIds [], createdAt). Does not publish. */
+export function addProposal(
+	p: Pick<EditProposal, 'rubricId' | 'messageId' | 'summary' | 'edits'> & Partial<EditProposal>
+): EditProposal {
+	const prop: EditProposal = {
+		id: p.id ?? randomUUID(),
+		rubricId: p.rubricId,
+		messageId: p.messageId,
+		summary: p.summary,
+		rationale: p.rationale ?? '',
+		edits: p.edits,
+		status: p.status ?? 'pending',
+		affectedCriterionIds: p.affectedCriterionIds ?? [],
+		createdAt: p.createdAt ?? now()
+	};
+	run(
+		'INSERT INTO proposals (id,rubric_id,message_id,summary,rationale,edits,status,affected_criterion_ids,created_at) VALUES (?,?,?,?,?,?,?,?,?)',
+		prop.id,
+		prop.rubricId,
+		prop.messageId,
+		prop.summary,
+		prop.rationale,
+		JSON.stringify(prop.edits),
+		prop.status,
+		JSON.stringify(prop.affectedCriterionIds),
+		prop.createdAt
+	);
+	return prop;
+}
+
+export function updateProposal(
+	id: string,
+	patch: Partial<
+		Pick<EditProposal, 'status' | 'affectedCriterionIds' | 'summary' | 'rationale' | 'edits'>
+	>
+): EditProposal {
+	const cur = getProposal(id);
+	if (!cur) throw new RepoError('Proposal not found', 404);
+	const p: EditProposal = { ...cur };
+	for (const [k, v] of Object.entries(patch)) {
+		if (v !== undefined) (p as unknown as Record<string, unknown>)[k] = v;
+	}
+	run(
+		'UPDATE proposals SET status=?, affected_criterion_ids=?, summary=?, rationale=?, edits=? WHERE id=?',
+		p.status,
+		JSON.stringify(p.affectedCriterionIds),
+		p.summary,
+		p.rationale,
+		JSON.stringify(p.edits),
+		id
+	);
+	return p;
+}
+
+// ---------------------------------------------------------------- export / import
+
+/** Portable rubric JSON (GET /api/rubrics/[id]/export?format=json, POST /api/rubrics/import). */
+export interface RubricExport {
+	format: 'evalbot-rubric';
+	formatVersion: 1;
+	exportedAt: string;
+	rubric: Pick<Rubric, 'name' | 'description' | 'context' | 'assumptions'>;
+	criteria: Pick<
+		Criterion,
+		| 'id'
+		| 'parentId'
+		| 'order'
+		| 'title'
+		| 'description'
+		| 'weight'
+		| 'scaleMin'
+		| 'scaleMax'
+		| 'levels'
+		| 'assumptions'
+		| 'measures'
+	>[];
+}
+
+export function exportRubric(rubricId: string): RubricExport {
+	const r = requireRubric(rubricId);
+	return {
+		format: 'evalbot-rubric',
+		formatVersion: 1,
+		exportedAt: now(),
+		rubric: {
+			name: r.name,
+			description: r.description,
+			context: r.context,
+			assumptions: r.assumptions
+		},
+		criteria: listCriteria(rubricId).map((c) => ({
+			id: c.id,
+			parentId: c.parentId,
+			order: c.order,
+			title: c.title,
+			description: c.description,
+			weight: c.weight,
+			scaleMin: c.scaleMin,
+			scaleMax: c.scaleMax,
+			levels: c.levels,
+			assumptions: c.assumptions,
+			measures: c.measures
+		}))
+	};
+}
+
+/**
+ * Create a new rubric from an export. Criterion ids are re-generated (parent links remapped).
+ * Imported measures are kept and treated as compiled for the imported text.
+ */
+export function importRubric(data: Omit<RubricExport, 'exportedAt'> & { exportedAt?: string }): {
+	rubric: Rubric;
+	criteria: Criterion[];
+} {
+	const rubricId = tx(() => {
+		const t = now();
+		const fresh = (as: Assumption[] | undefined) =>
+			(as ?? []).map((a) => ({ ...a, id: randomUUID(), createdAt: a.createdAt || t }));
+		const rubric = createRubric({
+			name: data.rubric.name,
+			description: data.rubric.description,
+			context: data.rubric.context,
+			assumptions: fresh(data.rubric.assumptions)
+		});
+		const idMap = new Map(data.criteria.map((c) => [c.id, randomUUID()]));
+		const byOld = new Map(data.criteria.map((c) => [c.id, c]));
+		const depth = (id: string) => {
+			let d = 0;
+			for (let p = byOld.get(id)?.parentId; p && d < 1000; p = byOld.get(p)?.parentId) d++;
+			return d;
+		};
+		const sorted = [...data.criteria].sort((a, b) => depth(a.id) - depth(b.id));
+		for (const src of sorted) {
+			const parentId = src.parentId && idMap.has(src.parentId) ? idMap.get(src.parentId)! : null;
+			const measures = (src.measures ?? []).map((m, i) => {
+				const rest: Omit<Measure, 'id'> = {
+					question: m.question,
+					kind: m.kind,
+					anchors: m.anchors ?? [],
+					maxValue: m.maxValue,
+					weight: m.weight,
+					evidenceGuidance: m.evidenceGuidance ?? ''
+				};
+				return { id: measureId(rest, i), ...rest };
+			});
+			const c: StoredCriterion = {
+				id: idMap.get(src.id)!,
+				rubricId: rubric.id,
+				parentId,
+				order: src.order ?? 0,
+				title: src.title,
+				description: src.description ?? '',
+				weight: src.weight ?? 1,
+				scaleMin: src.scaleMin ?? 0,
+				scaleMax: src.scaleMax ?? 4,
+				levels: src.levels?.length
+					? cleanLevels(src.levels)
+					: defaultLevels(src.scaleMin ?? 0, src.scaleMax ?? 4),
+				assumptions: fresh(src.assumptions),
+				measures,
+				compileStatus: measures.length ? 'compiled' : 'uncompiled',
+				hash: '',
+				updatedAt: t,
+				measuresAuthoredHash: null
+			};
+			if (measures.length) c.measuresAuthoredHash = authoredHash(c);
+			c.hash = criterionHash(c, rubric);
+			writeCriterion(c);
+		}
+		run(
+			`INSERT INTO rubric_changes (id,rubric_id,version,summary,source,affected_criterion_ids,created_at) VALUES (?,?,?,?,?,?,?)`,
+			randomUUID(),
+			rubric.id,
+			rubric.version,
+			'Imported rubric',
+			'editor',
+			'[]',
+			t
+		);
+		return rubric.id;
+	});
+	return { rubric: requireRubric(rubricId), criteria: listCriteria(rubricId) };
+}

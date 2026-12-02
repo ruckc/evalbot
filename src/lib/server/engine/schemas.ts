@@ -1,0 +1,164 @@
+// zod schemas for LLM structured outputs and tool inputs.
+// Structured-output schemas use .nullable() (never .optional()) so they stay valid under OpenAI strict mode.
+import { z } from 'zod';
+import type { Criterion, RubricEdit } from '#lib/types';
+
+// ---------------------------------------------------------------- compile
+
+export const anchorSchema = z.object({
+	value: z.number().describe('Integer score value, 0..maxValue'),
+	descriptor: z
+		.string()
+		.describe('Observable condition in the document that earns exactly this value')
+});
+
+export const measureDraftSchema = z.object({
+	question: z.string().describe('One unambiguous question about observable document content'),
+	kind: z.enum(['boolean', 'scale']),
+	maxValue: z.number().describe('1 for boolean; 2..5 for scale'),
+	anchors: z
+		.array(anchorSchema)
+		.describe('Boolean: values 0 and 1. Scale: every integer 0..maxValue.'),
+	weight: z.number().describe('Relative importance within the criterion, > 0'),
+	evidenceGuidance: z
+		.string()
+		.describe('What the judge must quote/cite to award credit, and where it is typically found')
+});
+
+export const compileOutputSchema = z.object({
+	ambiguities: z
+		.array(z.string())
+		.describe(
+			'Terms or thresholds in the criterion that remain ambiguous, each with the interpretation you assumed'
+		),
+	measures: z.array(measureDraftSchema).min(1).max(10)
+});
+export type CompileOutput = z.infer<typeof compileOutputSchema>;
+
+// ---------------------------------------------------------------- grade
+
+export const evidenceSchema = z.object({
+	page: z
+		.number()
+		.nullable()
+		.describe('Page number from the === Page N === marker, or null if unknown'),
+	quote: z.string().describe('Verbatim excerpt copied exactly from the document (max ~40 words)')
+});
+
+/** Measure-based grade schema; measureId constrained to the criterion's measure ids. */
+export function measureGradeSchema(c: Criterion) {
+	const ids = c.measures.map((m) => m.id) as [string, ...string[]];
+	return z.object({
+		measures: z.array(
+			z.object({
+				measureId: z.enum(ids),
+				evidence: z.array(evidenceSchema),
+				rationale: z.string(),
+				value: z.number()
+			})
+		),
+		confidence: z.number().describe('Your confidence in this grading, 0..1'),
+		summary: z.string().describe('2-4 sentence overall justification')
+	});
+}
+export type MeasureGradeOutput = z.infer<ReturnType<typeof measureGradeSchema>>;
+
+/** Direct-score schema for criteria that have not been compiled into measures. */
+export const directGradeSchema = z.object({
+	evidence: z.array(evidenceSchema),
+	rationale: z.string(),
+	directScore: z.number().describe('Score on the criterion scale'),
+	confidence: z.number().describe('Your confidence in this grading, 0..1'),
+	summary: z.string().describe('2-4 sentence overall justification')
+});
+export type DirectGradeOutput = z.infer<typeof directGradeSchema>;
+
+// ---------------------------------------------------------------- rubric edits (chat tool input)
+
+const levelSchema = z.object({ score: z.number(), label: z.string(), descriptor: z.string() });
+const measureInputSchema = z.object({
+	question: z.string().min(1),
+	kind: z.enum(['boolean', 'scale']),
+	anchors: z.array(anchorSchema),
+	maxValue: z.number().positive(),
+	weight: z.number().positive(),
+	evidenceGuidance: z.string()
+});
+
+const criterionFields = {
+	parentId: z.string().nullable().optional(),
+	title: z.string().min(1).optional(),
+	description: z.string().optional(),
+	weight: z.number().positive().optional(),
+	scaleMin: z.number().optional(),
+	scaleMax: z.number().optional(),
+	levels: z.array(levelSchema).optional()
+};
+
+export const rubricEditSchema = z.discriminatedUnion('op', [
+	z.object({
+		op: z.literal('update_rubric'),
+		patch: z.object({
+			name: z.string().optional(),
+			description: z.string().optional(),
+			context: z.string().optional()
+		})
+	}),
+	z.object({ op: z.literal('add_rubric_assumption'), text: z.string().min(1) }),
+	z.object({ op: z.literal('remove_rubric_assumption'), assumptionId: z.string() }),
+	z.object({
+		op: z.literal('add_criterion'),
+		criterion: z.object({ ...criterionFields, title: z.string().min(1) })
+	}),
+	z.object({
+		op: z.literal('update_criterion'),
+		criterionId: z.string(),
+		patch: z.object({ ...criterionFields, order: z.number().optional() })
+	}),
+	z.object({ op: z.literal('remove_criterion'), criterionId: z.string() }),
+	z.object({
+		op: z.literal('add_criterion_assumption'),
+		criterionId: z.string(),
+		text: z.string().min(1)
+	}),
+	z.object({
+		op: z.literal('remove_criterion_assumption'),
+		criterionId: z.string(),
+		assumptionId: z.string()
+	}),
+	z.object({
+		op: z.literal('set_measures'),
+		criterionId: z.string(),
+		measures: z.array(measureInputSchema)
+	})
+]);
+
+export const proposeEditsSchema = z.object({
+	summary: z.string().min(1).describe('One-line summary of the change, shown on the proposal card'),
+	rationale: z
+		.string()
+		.describe('Why this change makes grading more precise; reference the user answers it encodes'),
+	edits: z.array(rubricEditSchema).min(1)
+});
+
+export const askQuestionsSchema = z.object({
+	questions: z
+		.array(z.string().min(1))
+		.min(1)
+		.max(6)
+		.describe('Short, specific questions; each answerable in a sentence')
+});
+
+export const searchDocumentsSchema = z.object({
+	query: z.string().min(1).describe('Keywords to search for (case-insensitive)'),
+	maxResults: z.number().int().positive().max(30).optional()
+});
+
+export const getGradesSchema = z.object({
+	criterionId: z.string().optional().describe('Limit to one criterion')
+});
+
+/** Compile-time check that the zod union stays assignable to the contract's RubricEdit. */
+export function asRubricEdits(edits: z.infer<typeof rubricEditSchema>[]): RubricEdit[] {
+	return edits;
+}

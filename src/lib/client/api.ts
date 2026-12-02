@@ -1,0 +1,385 @@
+// Typed fetch wrappers for the EvalBot HTTP API (see docs/ARCHITECTURE.md → HTTP API).
+// Every function throws an `ApiError` with a readable message on failure.
+// Response shapes are normalised defensively (bare arrays or `{ key: [...] }` wrappers both work).
+
+import type {
+	AppSettings,
+	AssistantConfig,
+	ChatMessage,
+	Criterion,
+	DocumentPage,
+	EditProposal,
+	EvalDocument,
+	JudgePersona,
+	ModelInfo,
+	ProviderKind,
+	PublicJudgeConfig,
+	PublicProviderConfig,
+	ResultsMatrix,
+	Rubric,
+	RubricChange,
+	RubricEdit
+} from '#lib/types';
+
+export class ApiError extends Error {
+	status: number;
+	constructor(message: string, status: number) {
+		super(message);
+		this.name = 'ApiError';
+		this.status = status;
+	}
+}
+
+type Fetch = typeof fetch;
+
+async function readError(res: Response): Promise<string> {
+	const text = await res.text().catch(() => '');
+	if (text) {
+		try {
+			const j = JSON.parse(text) as { message?: string; error?: string };
+			if (j.message || j.error) return String(j.message ?? j.error);
+		} catch {
+			/* not JSON */
+		}
+		if (text.length < 400) return text;
+	}
+	return `${res.status} ${res.statusText || 'Request failed'}`;
+}
+
+/** `PATCH /api/settings` body: `assistant` is merged field by field; `providerId: null` clears provider + model. */
+export type SettingsPatch = {
+	assistant?: Partial<AssistantConfig>;
+	globalConcurrency?: number;
+	disagreementThreshold?: number;
+};
+
+async function request<T>(
+	method: string,
+	url: string,
+	body?: unknown,
+	f: Fetch = fetch
+): Promise<T> {
+	let res: Response;
+	try {
+		res = await f(url, {
+			method,
+			headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+			body: body === undefined ? undefined : JSON.stringify(body)
+		});
+	} catch (e) {
+		throw new ApiError(`Network error: ${e instanceof Error ? e.message : String(e)}`, 0);
+	}
+	if (!res.ok) throw new ApiError(await readError(res), res.status);
+	if (res.status === 204) return undefined as T;
+	const text = await res.text();
+	return (text ? JSON.parse(text) : undefined) as T;
+}
+
+/** Accepts `[...]` or `{ [key]: [...] }`. */
+function list<T>(json: unknown, key: string): T[] {
+	if (Array.isArray(json)) return json as T[];
+	if (json && typeof json === 'object' && Array.isArray((json as Record<string, unknown>)[key]))
+		return (json as Record<string, T[]>)[key];
+	return [];
+}
+
+/** Accepts `obj` or `{ [key]: obj }`. */
+function one<T>(json: unknown, key: string): T {
+	if (json && typeof json === 'object' && key in json) return (json as Record<string, T>)[key];
+	return json as T;
+}
+
+export function errorMessage(e: unknown): string {
+	return e instanceof Error ? e.message : String(e);
+}
+
+// ---------- providers, judges & settings ----------
+
+export interface ProviderInput {
+	label: string;
+	kind: ProviderKind;
+	baseUrl?: string | null;
+	apiKey?: string | null;
+	/** Max parallel calls shared by every judge using the provider. */
+	maxConcurrency?: number;
+}
+
+export interface ProviderPatch {
+	label?: string;
+	baseUrl?: string | null;
+	maxConcurrency?: number;
+	/** `null` clears the stored key; omitted keeps it. */
+	apiKey?: string | null;
+	exposedModels?: string[];
+}
+
+export interface JudgeInput {
+	label: string;
+	providerId: string;
+	model: string;
+	enabled?: boolean;
+	temperature?: number;
+	persona?: JudgePersona;
+}
+
+export type JudgePatch = Partial<JudgeInput>;
+
+export interface JudgeUpdateResult {
+	judge: PublicJudgeConfig;
+	/** Already-graded cells this change made outdated. */
+	staleCells: number;
+}
+
+export interface ConnectResult {
+	ok: boolean;
+	latencyMs: number;
+	provider: PublicProviderConfig;
+	error?: string;
+}
+
+export interface ProviderTestResult {
+	ok: boolean;
+	latencyMs: number;
+	models?: ModelInfo[];
+	error?: string;
+}
+
+const pid = (id: string) => `/api/providers/${encodeURIComponent(id)}`;
+
+export const api = {
+	// providers
+	async listProviders(f?: Fetch) {
+		return list<PublicProviderConfig>(
+			await request('GET', '/api/providers', undefined, f),
+			'providers'
+		);
+	},
+	async getProvider(id: string, f?: Fetch) {
+		return one<PublicProviderConfig>(await request('GET', pid(id), undefined, f), 'provider');
+	},
+	async createProvider(input: ProviderInput) {
+		return one<PublicProviderConfig>(await request('POST', '/api/providers', input), 'provider');
+	},
+	async updateProvider(id: string, patch: ProviderPatch) {
+		return one<PublicProviderConfig>(await request('PATCH', pid(id), patch), 'provider');
+	},
+	async deleteProvider(id: string) {
+		await request('DELETE', pid(id));
+	},
+	/** Connects, fetches and stores the provider's model list. */
+	async connectProvider(id: string) {
+		return request<ConnectResult>('POST', `${pid(id)}/connect`);
+	},
+	/** Checks an unsaved draft provider without storing anything. */
+	async testProviderDraft(input: { kind: ProviderKind; baseUrl?: string | null; apiKey?: string }) {
+		return request<ProviderTestResult>('POST', '/api/providers/test', input);
+	},
+
+	// judges
+	async listJudges(f?: Fetch) {
+		return list<PublicJudgeConfig>(await request('GET', '/api/judges', undefined, f), 'judges');
+	},
+	async createJudge(input: JudgeInput) {
+		return one<PublicJudgeConfig>(await request('POST', '/api/judges', input), 'judge');
+	},
+	async updateJudge(id: string, patch: JudgePatch): Promise<JudgeUpdateResult> {
+		const json = await request<unknown>('PATCH', `/api/judges/${encodeURIComponent(id)}`, patch);
+		const staleCells =
+			json && typeof json === 'object' && 'staleCells' in json ? Number(json.staleCells) || 0 : 0;
+		return { judge: one<PublicJudgeConfig>(json, 'judge'), staleCells };
+	},
+	/** Copies a judge (label "… (copy)"). */
+	async duplicateJudge(id: string) {
+		return one<PublicJudgeConfig>(
+			await request('POST', `/api/judges/${encodeURIComponent(id)}/duplicate`),
+			'judge'
+		);
+	},
+	async deleteJudge(id: string) {
+		await request('DELETE', `/api/judges/${encodeURIComponent(id)}`);
+	},
+	async getSettings(f?: Fetch) {
+		return one<AppSettings>(await request('GET', '/api/settings', undefined, f), 'settings');
+	},
+	async updateSettings(patch: SettingsPatch) {
+		return one<AppSettings>(await request('PATCH', '/api/settings', patch), 'settings');
+	},
+
+	// rubrics
+	async listRubrics(f?: Fetch) {
+		return list<Rubric>(await request('GET', '/api/rubrics', undefined, f), 'rubrics');
+	},
+	async createRubric(input: { name: string; description?: string; context?: string }) {
+		return one<Rubric>(await request('POST', '/api/rubrics', input), 'rubric');
+	},
+	/** GET /api/rubrics/[id]: normalised to `{ rubric, criteria }`. */
+	async getRubric(id: string, f?: Fetch): Promise<{ rubric: Rubric; criteria: Criterion[] }> {
+		const json = await request<Record<string, unknown>>(
+			'GET',
+			`/api/rubrics/${encodeURIComponent(id)}`,
+			undefined,
+			f
+		);
+		const rubric = (json.rubric ?? json) as Rubric;
+		const criteria = (json.criteria ?? (rubric as unknown as Record<string, unknown>).criteria) as
+			Criterion[] | undefined;
+		if (criteria) return { rubric, criteria };
+		// Fallback: the results matrix always carries the criteria.
+		const matrix = await api.results(id, f);
+		return { rubric, criteria: matrix.criteria };
+	},
+	async deleteRubric(id: string) {
+		await request('DELETE', `/api/rubrics/${encodeURIComponent(id)}`);
+	},
+	async importRubric(json: unknown) {
+		return one<Rubric>(await request('POST', '/api/rubrics/import', json), 'rubric');
+	},
+	async applyEdits(rubricId: string, edits: RubricEdit[], summary: string) {
+		return request<{
+			rubric?: Rubric;
+			criteria?: Criterion[];
+			change?: RubricChange;
+			affectedCriterionIds: string[];
+		}>('POST', `/api/rubrics/${encodeURIComponent(rubricId)}/edits`, { edits, summary });
+	},
+	async compile(rubricId: string, criterionIds?: string[]) {
+		return request<unknown>(
+			'POST',
+			`/api/rubrics/${encodeURIComponent(rubricId)}/compile`,
+			criterionIds ? { criterionIds } : {}
+		);
+	},
+	async listChanges(rubricId: string, f?: Fetch) {
+		return list<RubricChange>(
+			await request('GET', `/api/rubrics/${encodeURIComponent(rubricId)}/changes`, undefined, f),
+			'changes'
+		);
+	},
+
+	// documents
+	async listDocuments(rubricId: string, f?: Fetch) {
+		return list<EvalDocument>(
+			await request('GET', `/api/rubrics/${encodeURIComponent(rubricId)}/documents`, undefined, f),
+			'documents'
+		);
+	},
+	/** Multipart upload (field "files") with upload progress. */
+	uploadDocuments(
+		rubricId: string,
+		files: File[],
+		onProgress?: (pct: number) => void,
+		signal?: AbortSignal
+	): Promise<EvalDocument[]> {
+		return new Promise((resolve, reject) => {
+			const fd = new FormData();
+			for (const file of files) fd.append('files', file, file.name);
+			const xhr = new XMLHttpRequest();
+			xhr.open('POST', `/api/rubrics/${encodeURIComponent(rubricId)}/documents`);
+			xhr.upload.onprogress = (e) => {
+				if (e.lengthComputable) onProgress?.(Math.round((e.loaded / e.total) * 100));
+			};
+			xhr.onload = () => {
+				if (xhr.status >= 200 && xhr.status < 300) {
+					try {
+						resolve(list<EvalDocument>(JSON.parse(xhr.responseText || '[]'), 'documents'));
+					} catch {
+						resolve([]);
+					}
+				} else {
+					let msg = `${xhr.status} ${xhr.statusText || 'Upload failed'}`;
+					try {
+						const j = JSON.parse(xhr.responseText) as { message?: string; error?: string };
+						msg = j.message ?? j.error ?? msg;
+					} catch {
+						/* keep status text */
+					}
+					reject(new ApiError(msg, xhr.status));
+				}
+			};
+			xhr.onerror = () => reject(new ApiError('Network error during upload', 0));
+			xhr.onabort = () => reject(new ApiError('Upload cancelled', 0));
+			signal?.addEventListener('abort', () => xhr.abort());
+			xhr.send(fd);
+		});
+	},
+	async deleteDocument(id: string) {
+		await request('DELETE', `/api/documents/${encodeURIComponent(id)}`);
+	},
+	async documentPages(id: string) {
+		return list<DocumentPage>(
+			await request('GET', `/api/documents/${encodeURIComponent(id)}/pages`),
+			'pages'
+		);
+	},
+	documentFileUrl(id: string) {
+		return `/api/documents/${encodeURIComponent(id)}/file`;
+	},
+
+	// results & grading
+	async results(rubricId: string, f?: Fetch) {
+		return request<ResultsMatrix>(
+			'GET',
+			`/api/rubrics/${encodeURIComponent(rubricId)}/results`,
+			undefined,
+			f
+		);
+	},
+	async grade(
+		rubricId: string,
+		opts: {
+			documentIds?: string[];
+			criterionIds?: string[];
+			judgeIds?: string[];
+			onlyStale?: boolean;
+		} = {}
+	) {
+		return request<{ queued: number }>(
+			'POST',
+			`/api/rubrics/${encodeURIComponent(rubricId)}/grade`,
+			opts
+		);
+	},
+	async cancelGrading(rubricId: string) {
+		await request('POST', `/api/rubrics/${encodeURIComponent(rubricId)}/grade/cancel`);
+	},
+	exportUrl(rubricId: string, format: 'csv' | 'json') {
+		return `/api/rubrics/${encodeURIComponent(rubricId)}/export?format=${format}`;
+	},
+	eventsUrl(rubricId: string) {
+		return `/api/rubrics/${encodeURIComponent(rubricId)}/events`;
+	},
+
+	// chat
+	/** GET /api/rubrics/[id]/chat: normalised to `{ messages, proposals }`. */
+	async chatHistory(
+		rubricId: string,
+		f?: Fetch
+	): Promise<{ messages: ChatMessage[]; proposals: EditProposal[] }> {
+		const json = await request<unknown>(
+			'GET',
+			`/api/rubrics/${encodeURIComponent(rubricId)}/chat`,
+			undefined,
+			f
+		);
+		return {
+			messages: list<ChatMessage>(json, 'messages'),
+			proposals: list<EditProposal>(json, 'proposals')
+		};
+	},
+	async sendChat(rubricId: string, text: string) {
+		return request<{ ok?: boolean; messageId?: string }>(
+			'POST',
+			`/api/rubrics/${encodeURIComponent(rubricId)}/chat`,
+			{ text }
+		);
+	},
+	async applyProposal(id: string) {
+		return request<{ affectedCriterionIds: string[]; regradeQueued: number }>(
+			'POST',
+			`/api/proposals/${encodeURIComponent(id)}/apply`
+		);
+	},
+	async rejectProposal(id: string) {
+		await request('POST', `/api/proposals/${encodeURIComponent(id)}/reject`);
+	}
+};

@@ -1,0 +1,401 @@
+import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import type { ProviderKind } from '#lib/types';
+import { DEFAULT_PERSONA } from '#lib/personas';
+import { DEFAULT_ASSISTANT } from '#lib/assistant';
+import { judgeConfigHash } from './hash';
+
+/** Root data directory (`data/`, override with EVALBOT_DATA_DIR). */
+export function dataDir(): string {
+	return resolve(process.env.EVALBOT_DATA_DIR || 'data');
+}
+
+export function uploadsDir(): string {
+	return join(dataDir(), 'uploads');
+}
+
+export function uploadPath(documentId: string): string {
+	return join(uploadsDir(), `${documentId}.pdf`);
+}
+
+type Migration = string | ((d: DatabaseSync) => void);
+
+const KIND_LABELS: Record<string, string> = {
+	anthropic: 'Anthropic',
+	openai: 'OpenAI',
+	gemini: 'Google Gemini',
+	'openai-compatible': 'Local'
+};
+
+function hostOf(url: string | null): string | null {
+	if (!url) return null;
+	try {
+		return new URL(url).host;
+	} catch {
+		return url;
+	}
+}
+
+/**
+ * v2: providers become first-class. One provider is created per distinct (kind, baseUrl, apiKey)
+ * of the existing judges, exposing the models those judges use; judges then reference it via
+ * provider_id and lose their own provider/base_url/api_key columns.
+ */
+function migrateV2(d: DatabaseSync): void {
+	d.exec(`
+	CREATE TABLE providers (
+		id TEXT PRIMARY KEY,
+		label TEXT NOT NULL,
+		kind TEXT NOT NULL,
+		base_url TEXT,
+		api_key TEXT,
+		available_models TEXT NOT NULL DEFAULT '[]',
+		exposed_models TEXT NOT NULL DEFAULT '[]',
+		status TEXT NOT NULL DEFAULT 'unknown',
+		last_error TEXT,
+		models_fetched_at TEXT,
+		created_at TEXT NOT NULL
+	);
+	ALTER TABLE judges ADD COLUMN provider_id TEXT REFERENCES providers(id) ON DELETE RESTRICT;
+	`);
+	type Old = {
+		id: string;
+		provider: string;
+		model: string;
+		base_url: string | null;
+		api_key: string | null;
+		created_at: string;
+	};
+	const judges = d
+		.prepare(
+			'SELECT id, provider, model, base_url, api_key, created_at FROM judges ORDER BY created_at'
+		)
+		.all() as unknown as Old[];
+	const groups = new Map<
+		string,
+		{
+			id: string;
+			kind: string;
+			baseUrl: string | null;
+			apiKey: string | null;
+			models: string[];
+			createdAt: string;
+		}
+	>();
+	const assign: [judgeId: string, providerId: string][] = [];
+	for (const j of judges) {
+		const baseUrl = j.base_url || null;
+		const apiKey = j.api_key || null;
+		const key = JSON.stringify([j.provider, baseUrl, apiKey]);
+		let g = groups.get(key);
+		if (!g) {
+			g = {
+				id: randomUUID(),
+				kind: j.provider,
+				baseUrl,
+				apiKey,
+				models: [],
+				createdAt: j.created_at
+			};
+			groups.set(key, g);
+		}
+		if (!g.models.includes(j.model)) g.models.push(j.model);
+		assign.push([j.id, g.id]);
+	}
+	const used = new Map<string, number>();
+	const insert = d.prepare(
+		`INSERT INTO providers (id,label,kind,base_url,api_key,available_models,exposed_models,status,created_at)
+		 VALUES (?,?,?,?,?,'[]',?,'unknown',?)`
+	);
+	for (const g of groups.values()) {
+		const base = KIND_LABELS[g.kind] ?? g.kind;
+		const host = hostOf(g.baseUrl);
+		let label = g.kind === 'openai-compatible' && host ? `${base} (${host})` : base;
+		const n = (used.get(label) ?? 0) + 1;
+		used.set(label, n);
+		if (n > 1) label = `${label} ${n}`;
+		insert.run(g.id, label, g.kind, g.baseUrl, g.apiKey, JSON.stringify(g.models), g.createdAt);
+	}
+	const point = d.prepare('UPDATE judges SET provider_id = ? WHERE id = ?');
+	for (const [judgeId, providerId] of assign) point.run(providerId, judgeId);
+	d.exec(`
+	ALTER TABLE judges DROP COLUMN provider;
+	ALTER TABLE judges DROP COLUMN base_url;
+	ALTER TABLE judges DROP COLUMN api_key;
+	CREATE INDEX judges_provider ON judges(provider_id);
+	`);
+}
+
+/**
+ * v3: judge personas + per-provider concurrency.
+ * - judges.persona (JSON, defaults to DEFAULT_PERSONA) and grades.judge_hash. Existing grades are
+ *   backfilled with their judge's current configHash (default persona) so they are not all marked
+ *   stale by the new judge-config staleness rule.
+ * - providers.max_concurrency = MAX of its judges' old max_concurrency (kind default — 1 for
+ *   openai-compatible, else 4 — when it has no judges); judges.max_concurrency is dropped.
+ */
+function migrateV3(d: DatabaseSync): void {
+	const def = JSON.stringify(DEFAULT_PERSONA).replace(/'/g, "''");
+	d.exec(`
+	ALTER TABLE judges ADD COLUMN persona TEXT NOT NULL DEFAULT '${def}';
+	ALTER TABLE grades ADD COLUMN judge_hash TEXT NOT NULL DEFAULT '';
+	CREATE INDEX grades_judge ON grades(judge_id);
+	`);
+	const judges = d
+		.prepare(
+			'SELECT j.id, j.model, j.temperature, p.kind FROM judges j JOIN providers p ON p.id = j.provider_id'
+		)
+		.all() as unknown as { id: string; model: string; temperature: number; kind: string }[];
+	const set = d.prepare('UPDATE grades SET judge_hash = ? WHERE judge_id = ?');
+	for (const j of judges) {
+		const hash = judgeConfigHash({
+			provider: j.kind as ProviderKind,
+			model: j.model,
+			temperature: Number(j.temperature),
+			persona: DEFAULT_PERSONA
+		});
+		set.run(hash, j.id);
+	}
+	d.exec(`
+	ALTER TABLE providers ADD COLUMN max_concurrency INTEGER NOT NULL DEFAULT 4;
+	UPDATE providers SET max_concurrency = COALESCE(
+		(SELECT MAX(j.max_concurrency) FROM judges j WHERE j.provider_id = providers.id),
+		CASE kind WHEN 'openai-compatible' THEN 1 ELSE 4 END);
+	ALTER TABLE judges DROP COLUMN max_concurrency;
+	`);
+}
+
+/**
+ * v4: the refinement assistant is configured independently of judges. The stored app settings lose
+ * `assistantJudgeId` and gain `assistant` (AssistantConfig): provider/model/temperature are copied
+ * from the judge it pointed at, else from the first enabled judge (the old runtime fallback), else
+ * DEFAULT_ASSISTANT (unconfigured). The prompt starts from the default preset.
+ */
+function migrateV4(d: DatabaseSync): void {
+	const row = d.prepare("SELECT value FROM settings WHERE key = 'app'").get() as
+		{ value: string } | undefined;
+	let stored: Record<string, unknown> = {};
+	try {
+		const parsed: unknown = row ? JSON.parse(row.value) : {};
+		if (parsed && typeof parsed === 'object' && !Array.isArray(parsed))
+			stored = parsed as Record<string, unknown>;
+	} catch {
+		/* corrupt settings → defaults */
+	}
+	type J = { provider_id: string; model: string; temperature: number };
+	const byId = d.prepare('SELECT provider_id, model, temperature FROM judges WHERE id = ?');
+	const firstEnabled = d.prepare(
+		'SELECT provider_id, model, temperature FROM judges WHERE enabled = 1 ORDER BY created_at, rowid LIMIT 1'
+	);
+	const ref = typeof stored.assistantJudgeId === 'string' ? stored.assistantJudgeId : null;
+	const judge = ((ref ? byId.get(ref) : undefined) ?? firstEnabled.get()) as J | undefined;
+	const { assistantJudgeId: _drop, ...rest } = stored;
+	void _drop;
+	const assistant = judge
+		? {
+				...DEFAULT_ASSISTANT,
+				providerId: judge.provider_id,
+				model: judge.model,
+				temperature: Math.min(1, Math.max(0, Number(judge.temperature) || 0))
+			}
+		: { ...DEFAULT_ASSISTANT };
+	if (!row && !judge) return; // nothing stored, nothing to carry over: defaults apply
+	d.prepare(
+		"INSERT INTO settings (key, value) VALUES ('app', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+	).run(JSON.stringify({ ...rest, assistant }));
+}
+
+export const MIGRATIONS: Migration[] = [
+	// v1
+	`
+	CREATE TABLE judges (
+		id TEXT PRIMARY KEY,
+		label TEXT NOT NULL,
+		provider TEXT NOT NULL,
+		model TEXT NOT NULL,
+		base_url TEXT,
+		api_key TEXT,
+		enabled INTEGER NOT NULL DEFAULT 1,
+		temperature REAL NOT NULL DEFAULT 0,
+		max_concurrency INTEGER NOT NULL DEFAULT 2,
+		created_at TEXT NOT NULL
+	);
+	CREATE TABLE settings (
+		key TEXT PRIMARY KEY,
+		value TEXT NOT NULL
+	);
+	CREATE TABLE rubrics (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL,
+		description TEXT NOT NULL DEFAULT '',
+		context TEXT NOT NULL DEFAULT '',
+		version INTEGER NOT NULL DEFAULT 1,
+		assumptions TEXT NOT NULL DEFAULT '[]',
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL
+	);
+	CREATE TABLE criteria (
+		id TEXT PRIMARY KEY,
+		rubric_id TEXT NOT NULL REFERENCES rubrics(id) ON DELETE CASCADE,
+		parent_id TEXT REFERENCES criteria(id) ON DELETE CASCADE,
+		ord INTEGER NOT NULL DEFAULT 0,
+		title TEXT NOT NULL,
+		description TEXT NOT NULL DEFAULT '',
+		weight REAL NOT NULL DEFAULT 1,
+		scale_min REAL NOT NULL DEFAULT 0,
+		scale_max REAL NOT NULL DEFAULT 4,
+		levels TEXT NOT NULL DEFAULT '[]',
+		assumptions TEXT NOT NULL DEFAULT '[]',
+		measures TEXT NOT NULL DEFAULT '[]',
+		compile_status TEXT NOT NULL DEFAULT 'uncompiled',
+		hash TEXT NOT NULL DEFAULT '',
+		measures_authored_hash TEXT,
+		updated_at TEXT NOT NULL
+	);
+	CREATE INDEX criteria_rubric ON criteria(rubric_id);
+	CREATE TABLE documents (
+		id TEXT PRIMARY KEY,
+		rubric_id TEXT NOT NULL REFERENCES rubrics(id) ON DELETE CASCADE,
+		filename TEXT NOT NULL,
+		size_bytes INTEGER NOT NULL,
+		page_count INTEGER NOT NULL DEFAULT 0,
+		sha256 TEXT NOT NULL,
+		status TEXT NOT NULL,
+		error TEXT,
+		uploaded_at TEXT NOT NULL
+	);
+	CREATE INDEX documents_rubric ON documents(rubric_id);
+	CREATE TABLE document_pages (
+		document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+		page INTEGER NOT NULL,
+		text TEXT NOT NULL,
+		PRIMARY KEY (document_id, page)
+	);
+	CREATE TABLE grades (
+		id TEXT PRIMARY KEY,
+		rubric_id TEXT NOT NULL REFERENCES rubrics(id) ON DELETE CASCADE,
+		document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+		criterion_id TEXT NOT NULL REFERENCES criteria(id) ON DELETE CASCADE,
+		judge_id TEXT NOT NULL REFERENCES judges(id) ON DELETE CASCADE,
+		criterion_hash TEXT NOT NULL,
+		rubric_version INTEGER NOT NULL,
+		status TEXT NOT NULL,
+		measure_results TEXT NOT NULL DEFAULT '[]',
+		score REAL,
+		normalized REAL,
+		confidence REAL,
+		summary TEXT NOT NULL DEFAULT '',
+		error TEXT,
+		duration_ms INTEGER,
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL,
+		UNIQUE (document_id, criterion_id, judge_id)
+	);
+	CREATE INDEX grades_rubric ON grades(rubric_id);
+	CREATE INDEX grades_criterion ON grades(criterion_id);
+	CREATE TABLE rubric_changes (
+		id TEXT PRIMARY KEY,
+		rubric_id TEXT NOT NULL REFERENCES rubrics(id) ON DELETE CASCADE,
+		version INTEGER NOT NULL,
+		summary TEXT NOT NULL,
+		source TEXT NOT NULL,
+		affected_criterion_ids TEXT NOT NULL DEFAULT '[]',
+		created_at TEXT NOT NULL
+	);
+	CREATE INDEX changes_rubric ON rubric_changes(rubric_id);
+	CREATE TABLE chat_messages (
+		id TEXT PRIMARY KEY,
+		rubric_id TEXT NOT NULL REFERENCES rubrics(id) ON DELETE CASCADE,
+		role TEXT NOT NULL,
+		content TEXT NOT NULL DEFAULT '',
+		proposal_ids TEXT NOT NULL DEFAULT '[]',
+		questions TEXT NOT NULL DEFAULT '[]',
+		created_at TEXT NOT NULL
+	);
+	CREATE INDEX messages_rubric ON chat_messages(rubric_id);
+	CREATE TABLE proposals (
+		id TEXT PRIMARY KEY,
+		rubric_id TEXT NOT NULL REFERENCES rubrics(id) ON DELETE CASCADE,
+		message_id TEXT NOT NULL,
+		summary TEXT NOT NULL DEFAULT '',
+		rationale TEXT NOT NULL DEFAULT '',
+		edits TEXT NOT NULL DEFAULT '[]',
+		status TEXT NOT NULL DEFAULT 'pending',
+		affected_criterion_ids TEXT NOT NULL DEFAULT '[]',
+		created_at TEXT NOT NULL
+	);
+	CREATE INDEX proposals_rubric ON proposals(rubric_id);
+	`,
+	// v2
+	migrateV2,
+	// v3
+	migrateV3,
+	// v4
+	migrateV4
+];
+
+/** Apply pending migrations (each in its own transaction). `upTo` limits the target version (tests). */
+export function migrate(d: DatabaseSync, upTo = MIGRATIONS.length): void {
+	const row = d.prepare('PRAGMA user_version').get() as { user_version: number };
+	let v = Number(row.user_version);
+	while (v < upTo) {
+		d.exec('BEGIN');
+		try {
+			const m = MIGRATIONS[v];
+			if (typeof m === 'string') d.exec(m);
+			else m(d);
+			d.exec(`PRAGMA user_version = ${v + 1}`);
+			d.exec('COMMIT');
+		} catch (e) {
+			d.exec('ROLLBACK');
+			throw e;
+		}
+		v++;
+	}
+}
+
+// Singleton on globalThis so HMR / duplicate module instances share one connection.
+const KEY = Symbol.for('evalbot.db');
+type G = typeof globalThis & { [KEY]?: DatabaseSync };
+
+/** Lazily opens (and migrates) the SQLite database. */
+export function db(): DatabaseSync {
+	const g = globalThis as G;
+	if (g[KEY]) return g[KEY];
+	mkdirSync(uploadsDir(), { recursive: true });
+	const d = new DatabaseSync(join(dataDir(), 'evalbot.db'));
+	d.exec('PRAGMA journal_mode = WAL');
+	d.exec('PRAGMA foreign_keys = ON');
+	d.exec('PRAGMA busy_timeout = 5000');
+	migrate(d);
+	g[KEY] = d;
+	return d;
+}
+
+/** Close the connection (tests). */
+export function closeDb(): void {
+	const g = globalThis as G;
+	g[KEY]?.close();
+	delete g[KEY];
+}
+
+let depth = 0;
+/** Run fn in a transaction (nested calls join the outer transaction). */
+export function tx<T>(fn: () => T): T {
+	const d = db();
+	if (depth > 0) return fn();
+	d.exec('BEGIN IMMEDIATE');
+	depth++;
+	try {
+		const out = fn();
+		d.exec('COMMIT');
+		return out;
+	} catch (e) {
+		d.exec('ROLLBACK');
+		throw e;
+	} finally {
+		depth--;
+	}
+}

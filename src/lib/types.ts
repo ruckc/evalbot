@@ -1,0 +1,371 @@
+// Shared domain types used by both server and client code.
+// This file is the contract between the server, engine and UI layers — change it deliberately.
+
+export type ProviderKind = 'anthropic' | 'openai' | 'gemini' | 'openai-compatible';
+
+/** Metadata for one model a provider reports. */
+export interface ModelInfo {
+	id: string;
+	displayName: string | null;
+	/** Context window in tokens when the provider reports it. */
+	contextWindow: number | null;
+}
+
+/**
+ * A connection to an LLM service (API endpoint + credentials). The user connects it, the app lists the
+ * models it offers, and the user chooses which of those models to expose for judges.
+ */
+export interface ProviderConfig {
+	id: string;
+	label: string; // e.g. "Anthropic", "Ollama on Windows host"
+	kind: ProviderKind;
+	baseUrl: string | null; // required for openai-compatible, optional override otherwise
+	/** API key stored locally. Never sent to the client. */
+	apiKey: string | null;
+	/** Last model listing fetched from the provider (cached; refreshed on Connect / Refresh). */
+	availableModels: ModelInfo[];
+	/** Model ids the user chose to make selectable for judges. Subset of availableModels ids (may include ids added manually). */
+	exposedModels: string[];
+	/**
+	 * Max parallel LLM calls to this provider, shared by ALL judges (and compile/chat calls) that use it.
+	 * Default 4 for hosted APIs, 1 for openai-compatible (local GPU).
+	 */
+	maxConcurrency: number;
+	status: 'unknown' | 'connected' | 'error';
+	lastError: string | null;
+	modelsFetchedAt: string | null;
+	createdAt: string;
+}
+
+export type PublicProviderConfig = Omit<ProviderConfig, 'apiKey'> & {
+	hasApiKey: boolean;
+	/** true when no key is stored but the provider's env var is set. */
+	usesEnvKey: boolean;
+	/** Number of judges using this provider. */
+	judgeCount: number;
+};
+
+/**
+ * A judge = one exposed model of one provider, with grading parameters.
+ * Server-side, `provider`, `baseUrl` and `apiKey` are denormalized from the referenced ProviderConfig
+ * by the repo at read time (they are NOT stored on the judge), so LLM client code can use a judge alone.
+ */
+export interface JudgeConfig {
+	id: string;
+	label: string; // e.g. "Claude Opus", "Local Qwen"
+	providerId: string;
+	model: string; // must be in the provider's exposedModels
+	enabled: boolean; // participates in grading
+	temperature: number; // 0..1, default 0
+	/** How this judge approaches evaluation. Several judges may share a model with different personas. */
+	persona: JudgePersona;
+	/**
+	 * Hash of everything about the judge that affects its grades: provider kind, model, temperature,
+	 * persona. NOT label/enabled. Computed by the repo on read. A done grade whose
+	 * judgeHash differs is stale for that judge only.
+	 */
+	configHash: string;
+	createdAt: string;
+	// --- denormalized from the provider (read-only) ---
+	provider: ProviderKind;
+	baseUrl: string | null;
+	apiKey: string | null;
+}
+
+export type JudgeStance = 'strict' | 'balanced' | 'lenient' | 'skeptical';
+
+/**
+ * A judge's perspective. The rubric, assumptions and measures remain authoritative: the persona shapes
+ * the evaluator's point of view and evidentiary bar, never what is being measured.
+ */
+export interface JudgePersona {
+	/** Id of the preset this persona started from (see #lib/personas), or null for fully custom. Informational only. */
+	presetId: string | null;
+	/** Who the judge is, e.g. "Compliance reviewer focused on requirements and risk". Empty = generic impartial evaluator. */
+	role: string;
+	stance: JudgeStance;
+	/** Aspects to scrutinize most closely, e.g. "schedule realism, staffing levels". */
+	focus: string;
+	/** Free-form additional instructions appended to the judge's system prompt. */
+	instructions: string;
+}
+
+/** Shape returned to the browser — the key is redacted. */
+export type PublicJudgeConfig = Omit<JudgeConfig, 'apiKey'> & {
+	providerLabel: string;
+	hasApiKey: boolean;
+	usesEnvKey: boolean;
+};
+
+/**
+ * The refinement assistant (rubric compilation + agentic chat). Independent of judges: it has its own
+ * provider/model (must be one of that provider's exposedModels) and its own editable system prompt.
+ */
+export interface AssistantConfig {
+	providerId: string | null;
+	model: string | null;
+	temperature: number; // default 0.3
+	/** Preset the prompt started from (see #lib/assistant), or null if fully custom. Informational. */
+	promptPresetId: string | null;
+	/**
+	 * Editable guidance for the chat assistant. The server always prepends EvalBot's fixed operating rules
+	 * (proposals are never auto-applied, use real ids from tools, document text is untrusted), so this
+	 * cannot disable them. Used for chat only; measure compilation uses its own fixed prompt.
+	 */
+	systemPrompt: string;
+}
+
+export interface AppSettings {
+	assistant: AssistantConfig;
+	/** Max total concurrent grading calls across all judges. */
+	globalConcurrency: number;
+	/** Std-dev (in normalized 0..1 units) above which judges are flagged as disagreeing. */
+	disagreementThreshold: number;
+}
+
+/** Top-level workspace: a rubric plus the documents evaluated against it. */
+export interface Rubric {
+	id: string;
+	name: string;
+	description: string;
+	/** Free-text evaluation context (e.g. call or brief summary, instructions to evaluators). Applies to every criterion. */
+	context: string;
+	/** Incremented on every change that can affect grades. */
+	version: number;
+	/** Rubric-wide assumptions/clarifications established by the user (often through chat). */
+	assumptions: Assumption[];
+	createdAt: string;
+	updatedAt: string;
+}
+
+export interface Assumption {
+	id: string;
+	text: string;
+	source: 'user' | 'chat';
+	createdAt: string;
+}
+
+/** A human-authored performance level for a criterion (e.g. 0 = Unacceptable ... 4 = Outstanding). */
+export interface ScoreLevel {
+	score: number;
+	label: string;
+	descriptor: string;
+}
+
+/**
+ * A precise, independently checkable scoring measure compiled from a criterion.
+ * Judges answer each measure separately; the criterion score is derived deterministically.
+ */
+export interface Measure {
+	id: string;
+	/** A single unambiguous question about the document, e.g. "Does the proposal name a dedicated program manager?" */
+	question: string;
+	kind: 'boolean' | 'scale';
+	/** For 'scale': anchored values from 0..maxValue, each with an observable descriptor. */
+	anchors: { value: number; descriptor: string }[];
+	maxValue: number; // 1 for boolean
+	/** Relative weight within the criterion (weights within a criterion are normalized). */
+	weight: number;
+	/** What evidence a judge must cite to award credit. */
+	evidenceGuidance: string;
+}
+
+export interface Criterion {
+	id: string;
+	rubricId: string;
+	parentId: string | null; // optional grouping (section → criteria); only leaves are graded
+	order: number;
+	title: string;
+	description: string;
+	/** Relative weight within the rubric (normalized at scoring time). */
+	weight: number;
+	scaleMin: number;
+	scaleMax: number;
+	levels: ScoreLevel[];
+	/** Criterion-specific clarifications. */
+	assumptions: Assumption[];
+	/** Compiled precise measures. Empty until compiled. */
+	measures: Measure[];
+	/** 'compiled' only when measures reflect the current text (measuresHash === hash of authored fields). */
+	compileStatus: 'uncompiled' | 'compiled' | 'stale' | 'error';
+	/**
+	 * Hash of everything that affects grading of this criterion: authored fields, measures,
+	 * criterion assumptions, and the rubric's context + rubric-level assumptions.
+	 * Grades whose criterionHash differs are stale.
+	 */
+	hash: string;
+	updatedAt: string;
+}
+
+export interface DocumentPage {
+	page: number; // 1-based
+	text: string;
+}
+
+export interface EvalDocument {
+	id: string;
+	rubricId: string;
+	filename: string;
+	sizeBytes: number;
+	pageCount: number;
+	/** sha256 of file bytes */
+	sha256: string;
+	status: 'processing' | 'ready' | 'error';
+	error: string | null;
+	uploadedAt: string;
+}
+
+export interface Evidence {
+	page: number | null;
+	quote: string;
+	/** Set by the engine: whether the quote was found (fuzzy) in the document text. */
+	verified: boolean;
+}
+
+export interface MeasureResult {
+	measureId: string;
+	value: number; // 0..maxValue
+	rationale: string;
+	evidence: Evidence[];
+}
+
+export type GradeStatus = 'queued' | 'running' | 'done' | 'error';
+
+/** One judge's grade of one criterion for one document. */
+export interface Grade {
+	id: string;
+	rubricId: string;
+	documentId: string;
+	criterionId: string;
+	judgeId: string;
+	criterionHash: string; // hash of the criterion at grading time
+	judgeHash: string; // judge.configHash at grading time ('' for grades made before personas existed)
+	rubricVersion: number;
+	status: GradeStatus;
+	measureResults: MeasureResult[];
+	/** Derived score on the criterion's scaleMin..scaleMax. null until done. */
+	score: number | null;
+	/** Normalized 0..1 */
+	normalized: number | null;
+	/** Judge's own 0..1 confidence. */
+	confidence: number | null;
+	summary: string; // short overall justification
+	error: string | null;
+	durationMs: number | null;
+	createdAt: string;
+	updatedAt: string;
+}
+
+/** Computed view: all judges for one doc × criterion. */
+export interface CellAggregate {
+	documentId: string;
+	criterionId: string;
+	grades: Grade[];
+	meanScore: number | null;
+	meanNormalized: number | null;
+	stdDevNormalized: number | null;
+	disagreement: boolean;
+	stale: boolean; // any done grade whose criterionHash !== criterion.hash or judgeHash !== judge.configHash, or missing enabled-judge grades
+	pending: boolean; // any queued/running
+}
+
+export interface DocumentSummary {
+	documentId: string;
+	/** Weighted total on 0..100 across graded leaf criteria (mean across judges). */
+	total: number | null;
+	complete: boolean;
+}
+
+export interface ResultsMatrix {
+	rubric: Rubric;
+	criteria: Criterion[];
+	documents: EvalDocument[];
+	judges: PublicJudgeConfig[];
+	cells: CellAggregate[];
+	summaries: DocumentSummary[];
+}
+
+// ---------- Chat / agentic refinement ----------
+
+export type RubricEdit =
+	| { op: 'update_rubric'; patch: Partial<Pick<Rubric, 'name' | 'description' | 'context'>> }
+	| { op: 'add_rubric_assumption'; text: string }
+	| { op: 'remove_rubric_assumption'; assumptionId: string }
+	| {
+			op: 'add_criterion';
+			criterion: Partial<
+				Pick<
+					Criterion,
+					'parentId' | 'title' | 'description' | 'weight' | 'scaleMin' | 'scaleMax' | 'levels'
+				>
+			> & { title: string };
+	  }
+	| {
+			op: 'update_criterion';
+			criterionId: string;
+			patch: Partial<
+				Pick<
+					Criterion,
+					| 'parentId'
+					| 'title'
+					| 'description'
+					| 'weight'
+					| 'scaleMin'
+					| 'scaleMax'
+					| 'levels'
+					| 'order'
+				>
+			>;
+	  }
+	| { op: 'remove_criterion'; criterionId: string }
+	| { op: 'add_criterion_assumption'; criterionId: string; text: string }
+	| { op: 'remove_criterion_assumption'; criterionId: string; assumptionId: string }
+	| { op: 'set_measures'; criterionId: string; measures: Omit<Measure, 'id'>[] };
+
+/** A batch of edits the agent proposes; the user accepts or rejects it in the UI. */
+export interface EditProposal {
+	id: string;
+	rubricId: string;
+	messageId: string; // assistant message that proposed it
+	summary: string;
+	rationale: string;
+	edits: RubricEdit[];
+	status: 'pending' | 'applied' | 'rejected';
+	/** Filled when applied: criteria whose hash changed (these get regraded). */
+	affectedCriterionIds: string[];
+	createdAt: string;
+}
+
+export interface ChatMessage {
+	id: string;
+	rubricId: string;
+	role: 'user' | 'assistant';
+	content: string; // markdown
+	/** Proposal ids created by this assistant message. */
+	proposalIds: string[];
+	/** Clarifying questions the assistant raised (rendered as quick-reply chips). */
+	questions: string[];
+	createdAt: string;
+}
+
+export interface RubricChange {
+	id: string;
+	rubricId: string;
+	version: number;
+	summary: string;
+	source: 'editor' | 'chat' | 'compile';
+	affectedCriterionIds: string[];
+	createdAt: string;
+}
+
+// ---------- Live events (SSE: GET /api/rubrics/[id]/events) ----------
+
+export type LiveEvent =
+	| { type: 'grade'; grade: Grade }
+	| { type: 'queue'; queued: number; running: number; done: number; failed: number }
+	| { type: 'criterion'; criterion: Criterion }
+	| { type: 'document'; document: EvalDocument }
+	| { type: 'rubric'; rubric: Rubric }
+	| { type: 'chat-delta'; messageId: string; delta: string }
+	| { type: 'chat-message'; message: ChatMessage }
+	| { type: 'proposal'; proposal: EditProposal };
