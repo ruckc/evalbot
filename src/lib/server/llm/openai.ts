@@ -7,7 +7,7 @@ import type {
 } from 'openai/resources/chat/completions';
 import type { CompletionUsage } from 'openai/resources/completions';
 import type { JudgeConfig, TokenUsage } from '#lib/types';
-import { runStructured, schemaInstruction, strictify, toJsonSchema } from './json';
+import { extractJson, runStructured, schemaInstruction, strictify, toJsonSchema } from './json';
 import { errorStatus, withRetry } from './retry';
 import { captureFetch, markAttempt, noteAttemptError } from './capture';
 import { addUsage, StructuredOutputError, type CallMeta } from './types';
@@ -311,7 +311,7 @@ export function openaiClient(judge: JudgeConfig): LlmClient {
 						.map(([i, c]) => {
 							let input: unknown;
 							try {
-								input = c.args ? JSON.parse(c.args) : {};
+								input = c.args ? extractJson(c.args) : {};
 							} catch {
 								input = { __invalid_json: c.args };
 							}

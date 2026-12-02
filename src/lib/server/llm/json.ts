@@ -37,48 +37,162 @@ export function strictify(schema: unknown): unknown {
 }
 
 /** Pull a JSON value out of model text: strips ``` fences and leading/trailing prose. */
-export function extractJson(text: string): unknown {
-	const trimmed = text.trim();
-	try {
-		return JSON.parse(trimmed);
-	} catch {
-		/* fall through */
+/**
+ * Every plausible JSON value in a model's text output, most likely first. Handles bare JSON, fenced
+ * blocks (``` or ~~~, any info string such as json/JSON/jsonc, closed or not), several blocks, prose
+ * around the JSON (including brackets in that prose), backticks inside JSON strings, and — as a last
+ * resort — line and block comments plus trailing commas. Each candidate is returned once.
+ */
+export function extractJsonCandidates(text: string): unknown[] {
+	const out: unknown[] = [];
+	const seen = new Set<string>();
+	const tryParse = (raw: string) => {
+		const t = raw.trim();
+		if (!t || seen.has(t)) return;
+		seen.add(t);
+		for (const attempt of [t, relaxJson(t)]) {
+			try {
+				out.push(JSON.parse(attempt));
+				return;
+			} catch {
+				/* next */
+			}
+		}
+	};
+	const trimmed = text.replace(/^\uFEFF/, '').trim();
+	tryParse(trimmed);
+	for (const block of fencedBlocks(trimmed)) {
+		tryParse(block);
+		for (const span of balancedSpans(block)) tryParse(span);
 	}
-	const fence = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-	if (fence) {
-		try {
-			return JSON.parse(fence[1].trim());
-		} catch {
-			/* fall through */
+	for (const span of balancedSpans(trimmed)) tryParse(span);
+	return out;
+}
+
+/** Backwards-compatible: the first JSON value found, or a SyntaxError. */
+export function extractJson(text: string): unknown {
+	const c = extractJsonCandidates(text);
+	if (c.length) return c[0];
+	throw new SyntaxError('No JSON object found in model output');
+}
+
+/** Contents of fenced code blocks; an unclosed final fence runs to the end of the text. */
+function fencedBlocks(text: string): string[] {
+	const blocks: string[] = [];
+	const re = /(^|\n)[ \t]*(`{3,}|~{3,})[^\n]*\n/g;
+	let m: RegExpExecArray | null;
+	while ((m = re.exec(text))) {
+		const fence = m[2];
+		const bodyStart = m.index + m[0].length;
+		// closing fence: same char, at least as long, on its own line
+		const closeRe = new RegExp(
+			`\\n[ \\t]*${fence[0] === '`' ? '`' : '~'}{${fence.length},}[ \\t]*(?=\\n|$)`,
+			'g'
+		);
+		closeRe.lastIndex = bodyStart - 1;
+		const close = closeRe.exec(text);
+		const bodyEnd = close ? close.index : text.length;
+		blocks.push(text.slice(bodyStart, bodyEnd));
+		re.lastIndex = close ? close.index + close[0].length : text.length;
+	}
+	// single-line ```json {...}``` form
+	const inline = /`{3,}(?:json[a-z]*)?\s*([[{][\s\S]*?[\]}])\s*`{3,}/gi;
+	while ((m = inline.exec(text))) blocks.push(m[1]);
+	return blocks;
+}
+
+/**
+ * Top-level balanced {...} / [...] spans, scanning with string/escape awareness so braces and
+ * backticks inside strings don't confuse it. Objects first, then arrays; longest first within each.
+ */
+function balancedSpans(text: string, max = 20): string[] {
+	const spans: string[] = [];
+	for (let i = 0; i < text.length && spans.length < max; i++) {
+		const ch = text[i];
+		if (ch !== '{' && ch !== '[') continue;
+		const end = matchClose(text, i);
+		if (end > i) {
+			spans.push(text.slice(i, end + 1));
+			i = end;
 		}
 	}
-	const start = trimmed.search(/[[{]/);
-	if (start >= 0) {
-		const open = trimmed[start];
-		const close = open === '{' ? '}' : ']';
-		const end = trimmed.lastIndexOf(close);
-		if (end > start) return JSON.parse(trimmed.slice(start, end + 1));
+	return [...spans.filter((x) => x[0] === '{'), ...spans.filter((x) => x[0] === '[')].sort(
+		(a, b) => (a[0] === b[0] ? b.length - a.length : 0)
+	);
+}
+
+function matchClose(text: string, start: number): number {
+	const stack: string[] = [];
+	let inStr = false;
+	for (let i = start; i < text.length; i++) {
+		const c = text[i];
+		if (inStr) {
+			if (c === '\\') i++;
+			else if (c === '"') inStr = false;
+			continue;
+		}
+		if (c === '"') inStr = true;
+		else if (c === '{') stack.push('}');
+		else if (c === '[') stack.push(']');
+		else if (c === '}' || c === ']') {
+			if (stack.pop() !== c) return -1;
+			if (!stack.length) return i;
+		}
 	}
-	throw new SyntaxError('No JSON object found in model output');
+	return -1;
+}
+
+/** Remove // and block comments (outside strings) and trailing commas before } or ]. */
+export function relaxJson(text: string): string {
+	let out = '';
+	let inStr = false;
+	for (let i = 0; i < text.length; i++) {
+		const c = text[i];
+		if (inStr) {
+			out += c;
+			if (c === '\\' && i + 1 < text.length) out += text[++i];
+			else if (c === '"') inStr = false;
+			continue;
+		}
+		if (c === '"') {
+			inStr = true;
+			out += c;
+		} else if (c === '/' && text[i + 1] === '/') {
+			while (i < text.length && text[i] !== '\n') i++;
+			out += '\n';
+		} else if (c === '/' && text[i + 1] === '*') {
+			const e = text.indexOf('*/', i + 2);
+			i = e < 0 ? text.length : e + 1;
+		} else out += c;
+	}
+	return out.replace(/,(\s*[}\]])/g, '$1');
 }
 
 export type ParseResult<T> = { ok: true; value: T } | { ok: false; error: string };
 
 export function parseStructured<T>(text: string, schema: z.ZodType<T>): ParseResult<T> {
-	let data: unknown;
-	try {
-		data = extractJson(text);
-	} catch (e) {
-		return { ok: false, error: `Invalid JSON: ${(e as Error).message}` };
+	const values = extractJsonCandidates(text);
+	if (!values.length) {
+		const fenced = /`{3,}|~{3,}/.test(text) ? ' (a code fence was present)' : '';
+		return { ok: false, error: `Invalid JSON: no parseable JSON found in model output${fenced}` };
 	}
-	const r = schema.safeParse(data);
-	if (r.success) return { ok: true, value: r.data };
-	// Models often return the right object wrapped or keyed differently; try those readings before failing.
-	for (const candidate of unwrapCandidates(data)) {
-		const c = schema.safeParse(candidate);
-		if (c.success) return { ok: true, value: c.data };
+	// Try every JSON value found, as-is and in its common wrapped/re-keyed forms.
+	for (const data of values) {
+		const r = schema.safeParse(data);
+		if (r.success) return { ok: true, value: r.data };
+		for (const candidate of unwrapCandidates(data)) {
+			const c = schema.safeParse(candidate);
+			if (c.success) return { ok: true, value: c.data };
+		}
 	}
-	return { ok: false, error: `${z.prettifyError(r.error)}${describeShape(data)}` };
+	const first = values[0];
+	const r = schema.safeParse(first);
+	const more =
+		values.length > 1 ? `\n(${values.length} JSON values were found; none matched.)` : '';
+	return {
+		ok: false,
+		error: `${r.success ? 'Unexpected' : z.prettifyError(r.error)}${describeShape(first)}${more}`
+	};
 }
 
 const WRAPPER_KEYS = [
