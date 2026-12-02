@@ -1,2 +1,7 @@
 [tools]
 node = "lts"
+uv = "latest"
+
+[tasks."datasets:injection"]
+description = "Download public prompt-injection PDF datasets into test-data/injection (git-ignored). Args: all | bento | cracked"
+run = "bash scripts/download-injection-datasets.sh"

@@ -25,3 +25,6 @@ vite.config.ts.timestamp-*
 
 # App data
 /data
+
+# Downloaded test datasets (adversarial; never commit)
+/test-data
