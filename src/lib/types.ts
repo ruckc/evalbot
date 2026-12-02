@@ -115,8 +115,20 @@ export interface AssistantConfig {
 	systemPrompt: string;
 }
 
+export interface DiagnosticsSettings {
+	/**
+	 * Raw HTTP payload capture for LLM requests (Activity tab).
+	 * 'failures' = keep payloads only for requests that errored, retried, or needed a structured-output
+	 * repair/fallback; 'all' = every request. Credential headers are never stored.
+	 */
+	capturePayloads: 'off' | 'failures' | 'all';
+	/** Storage cap for captured payloads (compressed); oldest are pruned first. Default 500. */
+	maxPayloadMB: number;
+}
+
 export interface AppSettings {
 	assistant: AssistantConfig;
+	diagnostics: DiagnosticsSettings;
 	/** Max total concurrent grading calls across all judges. */
 	globalConcurrency: number;
 	/** Std-dev (in normalized 0..1 units) above which judges are flagged as disagreeing. */
@@ -466,6 +478,8 @@ export interface LlmRequestLog {
 	/** Total time spent waiting between retries. */
 	retryWaitMs: number;
 	usage: TokenUsage;
+	/** Number of captured HTTP exchanges (attempts) stored for this request; 0 = none captured. */
+	payloadCount: number;
 	/** Resolved at query time (GET /api/activity); absent/null once the item was deleted. */
 	rubricName?: string | null;
 	documentName?: string | null;
@@ -484,4 +498,30 @@ export interface UsageTotals {
 	cacheWriteTokens?: number;
 	/** Requests that were cancelled (not counted in errors). */
 	cancelled?: number;
+}
+
+/**
+ * One captured HTTP exchange (attempt) of an LLM request: GET /api/activity/[id]/payloads.
+ * A logical request may have several (retries, structured-output repair, json-mode fallbacks).
+ */
+export interface LlmPayload {
+	requestId: string;
+	attempt: number; // 1-based, in order sent
+	/** Why this attempt happened: first try, retry after error, repair after invalid output, fallback mode. */
+	reason: 'initial' | 'retry' | 'repair' | 'fallback';
+	method: string;
+	url: string; // query-string keys (e.g. key=) redacted
+	requestHeaders: Record<string, string>; // credential headers removed
+	requestBody: string | null; // raw text as sent (JSON)
+	responseStatus: number | null; // null if no response (network error/abort)
+	responseHeaders: Record<string, string>;
+	responseBody: string | null; // raw text; for streams, the full SSE text
+	/** Transport error or our parse/validation error for this attempt. */
+	error: string | null;
+	startedAt: string;
+	durationMs: number | null;
+	/** Bodies longer than the per-body limit are cut; this is the original size in bytes. */
+	requestBytes: number;
+	responseBytes: number;
+	truncated: boolean;
 }
