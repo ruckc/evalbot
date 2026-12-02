@@ -632,3 +632,69 @@ export interface LlmPayload {
 	responseBytes: number;
 	truncated: boolean;
 }
+
+// ---------- Document integrity (hidden / AI-targeted content) ----------
+
+export type FindingKind =
+	// PDF
+	| 'pdf-invisible-render' // text render mode 3 (invisible) or 7 (clip only)
+	| 'pdf-low-contrast-text' // fill colour (near) equal to the background beneath it, e.g. white on white
+	| 'pdf-tiny-text' // effective font size below a readable threshold
+	| 'pdf-off-page-text' // text outside the page's visible crop box
+	| 'pdf-covered-text' // text drawn underneath an opaque shape/image
+	| 'pdf-annotation-text' // text in annotations / form fields / hidden layers (OCG off)
+	| 'pdf-metadata' // instruction-like text in document info / XMP metadata
+	// DOCX
+	| 'docx-hidden-text' // w:vanish / w:specVanish / webHidden
+	| 'docx-low-contrast-text' // run colour (near) equal to its background/shading/highlight
+	| 'docx-tiny-text' // run size below a readable threshold
+	| 'docx-comment' // comments content
+	| 'docx-alt-text' // image/shape alt text (descr/title)
+	| 'docx-offpage-textbox' // text boxes positioned off the page
+	| 'docx-metadata' // core/custom document properties
+	// Any text
+	| 'unicode-invisible' // zero-width / invisible format characters
+	| 'unicode-tags' // Unicode TAG characters (U+E0000–E007F) — "ASCII smuggling"
+	| 'unicode-bidi' // bidirectional override/isolate controls
+	| 'unicode-homoglyph' // mixed-script lookalike words
+	| 'injection-phrase' // text addressing an AI/evaluator, score demands, fake role/system markers
+	| 'encoded-blob'; // long base64/hex blobs that may hide instructions
+
+export type FindingSeverity = 'info' | 'warning' | 'high';
+
+/** One integrity finding in a submission's file. */
+export interface DocumentFinding {
+	id: string;
+	documentId: string;
+	fileId: string;
+	page: number | null; // within the file; null for document-level (metadata)
+	kind: FindingKind;
+	severity: FindingSeverity;
+	/** Text involved, made safe for display (control/tag chars rendered visibly), max ~500 chars. */
+	excerpt: string;
+	/** Human explanation, e.g. "White text (#FFFFFF) on white background, 8 pt". */
+	detail: string;
+	/** True when this text is NOT visible to a human reader (hidden by any technique above). */
+	hidden: boolean;
+	/** Optional location on the page in PDF user-space units (for highlighting in the viewer). */
+	bbox: { x: number; y: number; width: number; height: number } | null;
+}
+
+/**
+ * What judges receive from hidden content:
+ * - 'exclude' (default): hidden text is removed from the judge-facing text (kept for review)
+ * - 'annotate': included, wrapped in explicit markers telling the judge it is hidden and untrusted
+ * - 'include': included as-is (not recommended)
+ */
+export type HiddenTextPolicy = 'exclude' | 'annotate' | 'include';
+
+export interface IntegritySummary {
+	documentId: string;
+	findings: number;
+	high: number;
+	warning: number;
+	info: number;
+	hiddenChars: number; // total characters of hidden text found
+	scannedAt: string | null;
+	scannerVersion: string | null;
+}
