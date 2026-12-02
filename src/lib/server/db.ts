@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import type { ProviderKind } from '#lib/types';
 import { DEFAULT_PERSONA } from '#lib/personas';
 import { DEFAULT_ASSISTANT } from '#lib/assistant';
@@ -16,8 +16,27 @@ export function uploadsDir(): string {
 	return join(dataDir(), 'uploads');
 }
 
+/** Legacy (≤ v4) location of a document's single PDF. New files live under `uploads/<docId>/`. */
 export function uploadPath(documentId: string): string {
 	return join(uploadsDir(), `${documentId}.pdf`);
+}
+
+/** Directory holding a submission's PDFs (`uploads/<docId>/`). */
+export function documentUploadDir(documentId: string): string {
+	return join(uploadsDir(), documentId);
+}
+
+/** Storage path (relative to the data dir, '/'-separated) for a new file of a submission. */
+export function fileStoragePath(documentId: string, fileId: string): string {
+	return `uploads/${documentId}/${fileId}.pdf`;
+}
+
+/** Absolute path for a stored `storage_path`; refuses anything that escapes the data dir. */
+export function resolveStoragePath(storagePath: string): string {
+	const root = dataDir();
+	const abs = resolve(root, storagePath);
+	if (abs !== root && !abs.startsWith(root + sep)) throw new Error('Invalid storage path');
+	return abs;
 }
 
 type Migration = string | ((d: DatabaseSync) => void);
@@ -207,6 +226,88 @@ function migrateV4(d: DatabaseSync): void {
 	).run(JSON.stringify({ ...rest, assistant }));
 }
 
+/**
+ * v5: submissions made of several PDFs (.zip uploads).
+ * - `document_files` (one row per PDF; `storage_path` relative to the data dir).
+ * - `document_pages` is rebuilt with `file_id` (FK → document_files, cascade) and keyed by (file_id, page).
+ * - `documents.source` ('pdf' | 'zip', backfilled 'pdf') and `documents.skipped` (JSON, '[]').
+ * Every existing document gets exactly one file: filename = the document's, archive_path NULL, ord 0,
+ * its size/pages/sha, storage_path = the legacy `uploads/<docId>.pdf` (so old uploads keep working).
+ * File status mirrors the document's (a stuck 'processing' document's file is 'error').
+ */
+function migrateV5(d: DatabaseSync): void {
+	d.exec(`
+	CREATE TABLE document_files (
+		id TEXT PRIMARY KEY,
+		document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+		filename TEXT NOT NULL,
+		archive_path TEXT,
+		ord INTEGER NOT NULL DEFAULT 0,
+		size_bytes INTEGER NOT NULL DEFAULT 0,
+		page_count INTEGER NOT NULL DEFAULT 0,
+		sha256 TEXT NOT NULL DEFAULT '',
+		status TEXT NOT NULL,
+		error TEXT,
+		storage_path TEXT NOT NULL
+	);
+	CREATE INDEX document_files_document ON document_files(document_id, ord);
+	ALTER TABLE documents ADD COLUMN source TEXT NOT NULL DEFAULT 'pdf';
+	ALTER TABLE documents ADD COLUMN skipped TEXT NOT NULL DEFAULT '[]';
+	`);
+	type Doc = {
+		id: string;
+		filename: string;
+		size_bytes: number;
+		page_count: number;
+		sha256: string;
+		status: string;
+		error: string | null;
+	};
+	const docs = d
+		.prepare('SELECT id, filename, size_bytes, page_count, sha256, status, error FROM documents')
+		.all() as unknown as Doc[];
+	const insert = d.prepare(
+		`INSERT INTO document_files (id,document_id,filename,archive_path,ord,size_bytes,page_count,sha256,status,error,storage_path)
+		 VALUES (?,?,?,NULL,0,?,?,?,?,?,?)`
+	);
+	const fileOf = new Map<string, string>();
+	for (const doc of docs) {
+		const fileId = randomUUID();
+		fileOf.set(doc.id, fileId);
+		const ok = doc.status === 'ready';
+		insert.run(
+			fileId,
+			doc.id,
+			doc.filename,
+			Number(doc.size_bytes),
+			Number(doc.page_count),
+			doc.sha256,
+			ok ? 'ready' : 'error',
+			ok ? doc.error : (doc.error ?? 'Processing did not finish'),
+			`uploads/${doc.id}.pdf`
+		);
+	}
+	d.exec(`
+	CREATE TABLE document_pages_v5 (
+		document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+		file_id TEXT NOT NULL REFERENCES document_files(id) ON DELETE CASCADE,
+		page INTEGER NOT NULL,
+		text TEXT NOT NULL,
+		PRIMARY KEY (file_id, page)
+	);
+	`);
+	const copy = d.prepare(
+		`INSERT INTO document_pages_v5 (document_id, file_id, page, text)
+		 SELECT document_id, ?, page, text FROM document_pages WHERE document_id = ?`
+	);
+	for (const [docId, fileId] of fileOf) copy.run(fileId, docId);
+	d.exec(`
+	DROP TABLE document_pages;
+	ALTER TABLE document_pages_v5 RENAME TO document_pages;
+	CREATE INDEX document_pages_document ON document_pages(document_id);
+	`);
+}
+
 export const MIGRATIONS: Migration[] = [
 	// v1
 	`
@@ -333,7 +434,9 @@ export const MIGRATIONS: Migration[] = [
 	// v3
 	migrateV3,
 	// v4
-	migrateV4
+	migrateV4,
+	// v5
+	migrateV5
 ];
 
 /** Apply pending migrations (each in its own transaction). `upTo` limits the target version (tests). */
@@ -358,12 +461,21 @@ export function migrate(d: DatabaseSync, upTo = MIGRATIONS.length): void {
 
 // Singleton on globalThis so HMR / duplicate module instances share one connection.
 const KEY = Symbol.for('evalbot.db');
-type G = typeof globalThis & { [KEY]?: DatabaseSync };
+const APPLIED = Symbol.for('evalbot.db.migrations');
+type G = typeof globalThis & { [KEY]?: DatabaseSync; [APPLIED]?: number };
 
 /** Lazily opens (and migrates) the SQLite database. */
 export function db(): DatabaseSync {
 	const g = globalThis as G;
-	if (g[KEY]) return g[KEY];
+	const open = g[KEY];
+	if (open) {
+		// Dev HMR keeps the connection across module reloads: apply migrations added since it opened.
+		if ((g[APPLIED] ?? 0) < MIGRATIONS.length) {
+			migrate(open);
+			g[APPLIED] = MIGRATIONS.length;
+		}
+		return open;
+	}
 	mkdirSync(uploadsDir(), { recursive: true });
 	const d = new DatabaseSync(join(dataDir(), 'evalbot.db'));
 	d.exec('PRAGMA journal_mode = WAL');
@@ -371,6 +483,7 @@ export function db(): DatabaseSync {
 	d.exec('PRAGMA busy_timeout = 5000');
 	migrate(d);
 	g[KEY] = d;
+	g[APPLIED] = MIGRATIONS.length;
 	return d;
 }
 
@@ -379,6 +492,7 @@ export function closeDb(): void {
 	const g = globalThis as G;
 	g[KEY]?.close();
 	delete g[KEY];
+	delete g[APPLIED];
 }
 
 let depth = 0;

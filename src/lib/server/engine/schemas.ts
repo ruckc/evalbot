@@ -37,22 +37,38 @@ export type CompileOutput = z.infer<typeof compileOutputSchema>;
 
 // ---------------------------------------------------------------- grade
 
-export const evidenceSchema = z.object({
-	page: z
-		.number()
-		.nullable()
-		.describe('Page number from the === Page N === marker, or null if unknown'),
-	quote: z.string().describe('Verbatim excerpt copied exactly from the document (max ~40 words)')
-});
+/**
+ * Evidence citation. With several files, `file` is constrained to the submission's file names;
+ * otherwise any string is accepted (the engine normalizes it to the single file's name).
+ */
+export function evidenceSchemaFor(fileNames: string[] = []) {
+	const file =
+		fileNames.length > 1
+			? z.enum(fileNames as [string, ...string[]]).nullable()
+			: z.string().nullable();
+	return z.object({
+		file: file.describe(
+			'File name from the "=== File: … ===" / page marker the quote appears under; null if the document is a single file'
+		),
+		page: z
+			.number()
+			.nullable()
+			.describe(
+				'Page number (within that file) from the nearest preceding page marker, or null if unknown'
+			),
+		quote: z.string().describe('Verbatim excerpt copied exactly from the document (max ~40 words)')
+	});
+}
+export const evidenceSchema = evidenceSchemaFor();
 
 /** Measure-based grade schema; measureId constrained to the criterion's measure ids. */
-export function measureGradeSchema(c: Criterion) {
+export function measureGradeSchema(c: Criterion, fileNames: string[] = []) {
 	const ids = c.measures.map((m) => m.id) as [string, ...string[]];
 	return z.object({
 		measures: z.array(
 			z.object({
 				measureId: z.enum(ids),
-				evidence: z.array(evidenceSchema),
+				evidence: z.array(evidenceSchemaFor(fileNames)),
 				rationale: z.string(),
 				value: z.number()
 			})
@@ -64,13 +80,16 @@ export function measureGradeSchema(c: Criterion) {
 export type MeasureGradeOutput = z.infer<ReturnType<typeof measureGradeSchema>>;
 
 /** Direct-score schema for criteria that have not been compiled into measures. */
-export const directGradeSchema = z.object({
-	evidence: z.array(evidenceSchema),
-	rationale: z.string(),
-	directScore: z.number().describe('Score on the criterion scale'),
-	confidence: z.number().describe('Your confidence in this grading, 0..1'),
-	summary: z.string().describe('2-4 sentence overall justification')
-});
+export function directGradeSchemaFor(fileNames: string[] = []) {
+	return z.object({
+		evidence: z.array(evidenceSchemaFor(fileNames)),
+		rationale: z.string(),
+		directScore: z.number().describe('Score on the criterion scale'),
+		confidence: z.number().describe('Your confidence in this grading, 0..1'),
+		summary: z.string().describe('2-4 sentence overall justification')
+	});
+}
+export const directGradeSchema = directGradeSchemaFor();
 export type DirectGradeOutput = z.infer<typeof directGradeSchema>;
 
 // ---------------------------------------------------------------- rubric edits (chat tool input)

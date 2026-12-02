@@ -8,6 +8,7 @@ import type {
 	Assumption,
 	ChatMessage,
 	Criterion,
+	DocumentFile,
 	DocumentPage,
 	EditProposal,
 	EvalDocument,
@@ -15,6 +16,7 @@ import type {
 	JudgeConfig,
 	JudgePersona,
 	Measure,
+	MeasureResult,
 	ModelInfo,
 	ProviderConfig,
 	ProviderKind,
@@ -25,7 +27,7 @@ import type {
 	RubricEdit,
 	ScoreLevel
 } from '#lib/types';
-import { db, tx, uploadPath } from './db';
+import { db, documentUploadDir, fileStoragePath, resolveStoragePath, tx, uploadPath } from './db';
 import { authoredHash, criterionHash, judgeConfigHash, measureId } from './hash';
 import { DEFAULT_PERSONA, STANCES } from '#lib/personas';
 import { DEFAULT_ASSISTANT } from '#lib/assistant';
@@ -631,7 +633,7 @@ export function createRubric(input: {
 export function deleteRubric(id: string): void {
 	const docs = listDocuments(id);
 	run('DELETE FROM rubrics WHERE id = ?', id);
-	for (const d of docs) rmSync(uploadPath(d.id), { force: true });
+	for (const d of docs) removeUploads(d.id);
 }
 
 // ---------------------------------------------------------------- criteria
@@ -775,14 +777,32 @@ export function defaultLevels(scaleMin: number, scaleMax: number): ScoreLevel[] 
 
 // ---------------------------------------------------------------- documents
 
-function rowToDocument(r: Row): EvalDocument {
+function rowToFile(r: Row): DocumentFile {
+	return {
+		id: txt(r.id),
+		documentId: txt(r.document_id),
+		filename: txt(r.filename),
+		archivePath: str(r.archive_path),
+		order: Number(r.ord),
+		sizeBytes: Number(r.size_bytes),
+		pageCount: Number(r.page_count),
+		sha256: txt(r.sha256),
+		status: r.status === 'ready' ? 'ready' : 'error',
+		error: str(r.error)
+	};
+}
+
+function rowToDocument(r: Row, files: DocumentFile[]): EvalDocument {
 	return {
 		id: txt(r.id),
 		rubricId: txt(r.rubric_id),
 		filename: txt(r.filename),
+		source: r.source === 'zip' ? 'zip' : 'pdf',
 		sizeBytes: Number(r.size_bytes),
 		pageCount: Number(r.page_count),
 		sha256: txt(r.sha256),
+		files,
+		skipped: j<EvalDocument['skipped']>(r.skipped, []),
 		status: r.status as EvalDocument['status'],
 		error: str(r.error),
 		uploadedAt: txt(r.uploaded_at)
@@ -790,24 +810,60 @@ function rowToDocument(r: Row): EvalDocument {
 }
 
 export function listDocuments(rubricId: string): EvalDocument[] {
+	const byDoc = new Map<string, DocumentFile[]>();
+	for (const f of all(
+		`SELECT f.* FROM document_files f JOIN documents d ON d.id = f.document_id
+		 WHERE d.rubric_id = ? ORDER BY f.ord`,
+		rubricId
+	).map(rowToFile)) {
+		const list = byDoc.get(f.documentId);
+		if (list) list.push(f);
+		else byDoc.set(f.documentId, [f]);
+	}
 	return all(
 		'SELECT * FROM documents WHERE rubric_id = ? ORDER BY uploaded_at, filename',
 		rubricId
-	).map(rowToDocument);
+	).map((r) => rowToDocument(r, byDoc.get(txt(r.id)) ?? []));
 }
 
 export function getDocument(id: string): EvalDocument | undefined {
 	const r = one('SELECT * FROM documents WHERE id = ?', id);
-	return r ? rowToDocument(r) : undefined;
+	return r ? rowToDocument(r, listDocumentFiles(id)) : undefined;
 }
 
-export function getDocumentPages(id: string): DocumentPage[] {
-	return all('SELECT page, text FROM document_pages WHERE document_id = ? ORDER BY page', id).map(
-		(r) => ({
-			page: Number(r.page),
-			text: txt(r.text)
-		})
+/** A submission's files in reading order. */
+export function listDocumentFiles(documentId: string): DocumentFile[] {
+	return all('SELECT * FROM document_files WHERE document_id = ? ORDER BY ord', documentId).map(
+		rowToFile
 	);
+}
+
+/** A file of a submission plus the absolute path of its stored PDF. */
+export function getDocumentFile(
+	documentId: string,
+	fileId: string
+): { file: DocumentFile; path: string } | undefined {
+	const r = one(
+		'SELECT * FROM document_files WHERE document_id = ? AND id = ?',
+		documentId,
+		fileId
+	);
+	return r ? { file: rowToFile(r), path: resolveStoragePath(txt(r.storage_path)) } : undefined;
+}
+
+/** All pages of a submission, ordered by file order then page (page numbers are per file). */
+export function getDocumentPages(id: string): DocumentPage[] {
+	return all(
+		`SELECT p.file_id, f.filename, p.page, p.text FROM document_pages p
+		 JOIN document_files f ON f.id = p.file_id
+		 WHERE p.document_id = ? ORDER BY f.ord, p.page`,
+		id
+	).map((r) => ({
+		fileId: txt(r.file_id),
+		fileName: txt(r.filename),
+		page: Number(r.page),
+		text: txt(r.text)
+	}));
 }
 
 export function createDocument(input: {
@@ -816,6 +872,8 @@ export function createDocument(input: {
 	filename: string;
 	sizeBytes: number;
 	sha256: string;
+	source?: EvalDocument['source'];
+	skipped?: EvalDocument['skipped'];
 	status?: EvalDocument['status'];
 }): EvalDocument {
 	requireRubric(input.rubricId);
@@ -823,22 +881,27 @@ export function createDocument(input: {
 		id: input.id ?? randomUUID(),
 		rubricId: input.rubricId,
 		filename: input.filename,
+		source: input.source ?? 'pdf',
 		sizeBytes: input.sizeBytes,
 		pageCount: 0,
 		sha256: input.sha256,
+		files: [],
+		skipped: input.skipped ?? [],
 		status: input.status ?? 'processing',
 		error: null,
 		uploadedAt: now()
 	};
 	run(
-		`INSERT INTO documents (id,rubric_id,filename,size_bytes,page_count,sha256,status,error,uploaded_at)
-		 VALUES (?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO documents (id,rubric_id,filename,source,size_bytes,page_count,sha256,skipped,status,error,uploaded_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
 		d.id,
 		d.rubricId,
 		d.filename,
+		d.source,
 		d.sizeBytes,
 		d.pageCount,
 		d.sha256,
+		JSON.stringify(d.skipped),
 		d.status,
 		d.error,
 		d.uploadedAt
@@ -867,22 +930,108 @@ export function updateDocument(
 	return d;
 }
 
-/** Replace a document's per-page text. */
-export function setDocumentPages(id: string, pages: DocumentPage[]): void {
+/**
+ * Add a file to a submission. `storagePath` is relative to the data dir (default
+ * `uploads/<docId>/<fileId>.pdf`, see db.fileStoragePath).
+ */
+export function addDocumentFile(input: {
+	id?: string;
+	documentId: string;
+	filename: string;
+	archivePath?: string | null;
+	order: number;
+	sizeBytes: number;
+	sha256: string;
+	storagePath?: string;
+	status?: DocumentFile['status'];
+	error?: string | null;
+}): DocumentFile {
+	const id = input.id ?? randomUUID();
+	const f: DocumentFile = {
+		id,
+		documentId: input.documentId,
+		filename: input.filename,
+		archivePath: input.archivePath ?? null,
+		order: input.order,
+		sizeBytes: input.sizeBytes,
+		pageCount: 0,
+		sha256: input.sha256,
+		status: input.status ?? 'ready',
+		error: input.error ?? null
+	};
+	run(
+		`INSERT INTO document_files (id,document_id,filename,archive_path,ord,size_bytes,page_count,sha256,status,error,storage_path)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+		f.id,
+		f.documentId,
+		f.filename,
+		f.archivePath,
+		f.order,
+		f.sizeBytes,
+		f.pageCount,
+		f.sha256,
+		f.status,
+		f.error,
+		input.storagePath ?? fileStoragePath(input.documentId, id)
+	);
+	return f;
+}
+
+export function updateDocumentFile(
+	id: string,
+	patch: Partial<Pick<DocumentFile, 'pageCount' | 'status' | 'error'>>
+): void {
+	const r = one('SELECT * FROM document_files WHERE id = ?', id);
+	if (!r) throw new RepoError('File not found', 404);
+	const f = {
+		...rowToFile(r),
+		...Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined))
+	};
+	run(
+		'UPDATE document_files SET page_count=?, status=?, error=? WHERE id=?',
+		f.pageCount,
+		f.status,
+		f.error,
+		id
+	);
+}
+
+/** Replace one file's per-page text (1-based pages within the file). */
+export function setFilePages(
+	documentId: string,
+	fileId: string,
+	pages: { page: number; text: string }[]
+): void {
 	tx(() => {
-		run('DELETE FROM document_pages WHERE document_id = ?', id);
-		const ins = db().prepare('INSERT INTO document_pages (document_id, page, text) VALUES (?,?,?)');
-		for (const p of pages) ins.run(id, p.page, p.text);
+		run('DELETE FROM document_pages WHERE file_id = ?', fileId);
+		const ins = db().prepare(
+			'INSERT INTO document_pages (document_id, file_id, page, text) VALUES (?,?,?,?)'
+		);
+		for (const p of pages) ins.run(documentId, fileId, p.page, p.text);
 	});
 }
 
-/** Deletes the document, its pages and grades (FK cascade) and its uploaded file. */
+/** Remove a submission's stored PDFs: `uploads/<docId>/` and the legacy `uploads/<docId>.pdf`. */
+function removeUploads(documentId: string): void {
+	rmSync(documentUploadDir(documentId), { recursive: true, force: true });
+	rmSync(uploadPath(documentId), { force: true });
+}
+
+/** Deletes the document, its files, pages and grades (FK cascade) and its uploaded files. */
 export function deleteDocument(id: string): void {
 	run('DELETE FROM documents WHERE id = ?', id);
-	rmSync(uploadPath(id), { force: true });
+	removeUploads(id);
 }
 
 // ---------------------------------------------------------------- grades
+
+/** Grades stored before v5 have evidence without `file` → null. */
+function normalizeMeasureResults(list: MeasureResult[]): MeasureResult[] {
+	return list.map((m) => ({
+		...m,
+		evidence: (m.evidence ?? []).map((e) => ({ ...e, file: e.file ?? null }))
+	}));
+}
 
 function rowToGrade(r: Row): Grade {
 	const num = (v: unknown) => (v == null ? null : Number(v));
@@ -896,7 +1045,7 @@ function rowToGrade(r: Row): Grade {
 		judgeHash: txt(r.judge_hash),
 		rubricVersion: Number(r.rubric_version),
 		status: r.status as Grade['status'],
-		measureResults: j(r.measure_results, []),
+		measureResults: normalizeMeasureResults(j<MeasureResult[]>(r.measure_results, [])),
 		score: num(r.score),
 		normalized: num(r.normalized),
 		confidence: num(r.confidence),

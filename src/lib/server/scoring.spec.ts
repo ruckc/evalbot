@@ -136,9 +136,12 @@ describe('computeMatrix', () => {
 		id: 'd',
 		rubricId: 'r',
 		filename: 'd.pdf',
+		source: 'pdf',
 		sizeBytes: 1,
 		pageCount: 1,
 		sha256: 'x',
+		files: [],
+		skipped: [],
 		status: 'ready',
 		error: null,
 		uploadedAt: T

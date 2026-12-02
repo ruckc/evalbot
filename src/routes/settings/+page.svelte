@@ -601,7 +601,7 @@
 
 					<Panel
 						title="Judges"
-						subtitle="Each enabled judge grades every document × criterion cell"
+						subtitle="Each enabled judge grades every submission × criterion cell"
 					>
 						{#snippet actions()}
 							<Button

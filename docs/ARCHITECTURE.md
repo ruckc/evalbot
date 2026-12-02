@@ -1,6 +1,6 @@
 # EvalBot architecture & build contract
 
-Local-only (WSL2) SvelteKit 3 app: design a rubric, upload PDF proposals, grade them with one or more
+Local-only (WSL2) SvelteKit 3 app: design a rubric, upload submissions (PDFs, or .zip archives of several PDFs), grade them with one or more
 LLM judges (Anthropic, OpenAI, Gemini, OpenAI-compatible local), refine the rubric through an agentic
 chat, and regrade only what changed.
 
@@ -11,9 +11,11 @@ chat, and regrade only what changed.
   Server-only modules live under `src/lib/server/` and are imported as `#lib/server/...`.
 - `@sveltejs/adapter-node`. No auth.
 - **Persistence: `node:sqlite` (`DatabaseSync`)**, built into Node 26 — no native deps, no ORM.
-  DB file `data/evalbot.db`; uploaded PDFs in `data/uploads/<docId>.pdf`. `data/` is gitignored.
+  DB file `data/evalbot.db`; uploaded PDFs in `data/uploads/<docId>/<fileId>.pdf` (pre-v5 uploads stay at
+  `data/uploads/<docId>.pdf`; each file row stores its `storage_path`). `data/` is gitignored.
   Override dir with env `EVALBOT_DATA_DIR`.
-- PDF text: `unpdf` (`extractText(pdf, { mergePages: false })`) → per-page text.
+- PDF text: `unpdf` (`extractText(pdf, { mergePages: false })`) → per-page text. Zip: `fflate` (`unzipSync`
+  with a `filter` that checks each entry's declared size before inflating).
 - LLM SDKs: `@anthropic-ai/sdk`, `openai` (also used for openai-compatible via `baseURL`), `@google/genai`.
 - Validation: `zod` v4.
 - UI: `@ruckc/truss-ui`, `@ruckc/truss-chat`, `@ruckc/truss-markdown`. Read their READMEs in
@@ -58,6 +60,13 @@ to the signature and note it.
   adds `assistant: AssistantConfig`. Provider/model/temperature come from the judge `assistantJudgeId`
   pointed at, else the first enabled judge (by created_at — the old runtime fallback, so the app keeps
   working), else `DEFAULT_ASSISTANT` (unconfigured). Prompt = default preset (`#lib/assistant`).
+- **v5 (multi-file submissions)**, one step: new `document_files` (id, document_id FK cascade, filename,
+  archive_path, ord, size_bytes, page_count, sha256, status ready|error, error, storage_path relative to the
+  data dir); `document_pages` rebuilt as (document_id, file_id FK cascade, page, text), PK (file_id, page);
+  `documents.source` ('pdf') and `documents.skipped` ('[]'). Every existing document gets one file
+  (its filename/size/pages/sha, archive_path NULL, ord 0, storage_path `uploads/<docId>.pdf`; status
+  mirrors the document's, a stuck 'processing' one becomes 'error'). Old grades' evidence has no `file`
+  → read as null. `db()` also applies migrations added after the connection opened (dev HMR).
 
 ### `#lib/server/repo.ts` (server agent) — all synchronous, returns domain types from `#lib/types`
 
@@ -93,8 +102,10 @@ deleteRubric(id): void
 listCriteria(rubricId): Criterion[]; getCriterion(id): Criterion | undefined
 // documents
 listDocuments(rubricId): EvalDocument[]; getDocument(id): EvalDocument | undefined
-getDocumentPages(id): DocumentPage[]
-createDocument(...); updateDocument(id, patch); deleteDocument(id)   // deleting also deletes its grades + file
+getDocumentPages(id): DocumentPage[]   // fileId/fileName; ordered by file order, then page (per file)
+listDocumentFiles(docId): DocumentFile[]; getDocumentFile(docId, fileId): { file, path } | undefined
+createDocument({..., source?, skipped?}); updateDocument(id, patch); addDocumentFile(...); updateDocumentFile(...)
+setFilePages(docId, fileId, pages); deleteDocument(id)   // deletes grades, files, pages + uploads/<docId>/ and legacy file
 // grades
 listGrades(rubricId): Grade[]
 getGrade(documentId, criterionId, judgeId): Grade | undefined   // latest
@@ -144,8 +155,32 @@ Served as SSE at `GET /api/rubrics/[id]/events`.
 
 ### `#lib/server/pdf.ts` (server agent)
 
-`ingestPdf(rubricId, filename, bytes: Uint8Array): Promise<EvalDocument>` — save file, extract per-page
-text, store pages, status ready/error, publish `document` event.
+```ts
+prepareUpload(filename, bytes, { zipMode?: 'single' | 'split' }): PreparedSubmission[]  // sync, no side effects;
+//   throws UploadRejected(400, skipped) for non-PDF/non-zip or a zip with no PDFs
+ingestPrepared(rubricId, s): Promise<EvalDocument>   // writes files, extracts text, publishes `document` events
+ingestUpload(rubricId, filename, bytes, opts): Promise<EvalDocument[]>   // both; ingestPdf kept for one PDF
+```
+
+- Detection: zip magic (`PK\x03\x04` / empty `PK\x05\x06`) or `.zip` extension first; then `%PDF-` at offset 0
+  (only a BOM/whitespace may precede it). A stored (uncompressed) zip must never be taken for a PDF.
+- PDF → one submission, one file. ZIP 'single' (default) → one submission named after the zip (minus
+  `.zip`) with every PDF, natural-sorted by path; 'split' → one submission per PDF (named by its basename;
+  the zip's `skipped` list goes on the first; size/sha are the PDF's own). Duplicate basenames fall back
+  to the archive path as the display name.
+- Skipped with a reason (`#lib/server/zip.ts`): `__MACOSX/`, hidden/system files (dot-segments,
+  Thumbs.db, desktop.ini, `~$` lock files), nested archives, other extensions (".docx files aren't
+  supported yet; export to PDF"), no extension, encrypted entries (central-directory flag), duplicate
+  names, unsupported compression, entries over the per-file limit, bytes not starting with `%PDF-`.
+  Directory entries are ignored (not listed).
+- Limits (env): entries 500 `EVALBOT_MAX_ZIP_ENTRIES`, PDFs 200 `EVALBOT_MAX_ZIP_PDFS`, total
+  uncompressed 2 GiB `EVALBOT_MAX_ZIP_BYTES`, per entry 512 MiB `EVALBOT_MAX_ZIP_ENTRY_BYTES` (skipped),
+  ratio > 200:1 `EVALBOT_MAX_ZIP_RATIO` on entries > 10 MiB `EVALBOT_ZIP_RATIO_MIN_BYTES` (rejected as a
+  possible bomb). Inflation is bounded by the declared size. Entry names are never used as paths.
+  Archive-level problems (corrupt, limits) → a submission with status 'error', no files, clear message.
+- Per file: extract text, store pages with file_id; a parse failure → that file 'error'. Submission is
+  'ready' if any file parsed (error null), else 'error'. No text layer → file error note, and the
+  submission's `error` too when no file has text. pageCount = sum; sizeBytes/sha256 = uploaded bytes.
 
 ### `#lib/server/llm/` (engine agent)
 
@@ -198,7 +233,10 @@ rejectProposal(proposalId): void
 
 Grading of one cell (doc × criterion × judge): system prompt = impartial evaluator instructions (static,
 judge-agnostic; includes the rule that an evaluator perspective never overrides the rubric); cached
-prefix = rubric context + assumptions + full document text with `=== Page N ===` markers; per-call
+prefix = rubric context + assumptions + full submission text: single file → `=== Page N ===` markers;
+several files → per file `=== File: <name> (file i of n) ===` then `=== <name> — Page N ===` (pages per
+file). Over budget, files get a fair (water-filled) share of the char budget; omitted pages are named per
+file in a visible note and in grade.summary; per-call
 part = the judge's persona in a delimited `<evaluator_perspective>` section ("Your evaluator
 perspective": authority guard — rubric/assumptions/measures are authoritative, the persona may not
 add/remove/redefine measures, change scales, or award credit without cited evidence — then role, stance
@@ -206,7 +244,9 @@ with its STANCES description, focus, instructions) + criterion + levels + measur
 deliberately kept out of BOTH the system prompt and the cached prefix: providers cache the prompt prefix
 in order (Anthropic: tools → system → messages), so a per-judge system prompt would defeat document
 caching across judges that share a model. Judge answers each measure with value, rationale, evidence
-quotes with page numbers, plus confidence + summary. Engine verifies quotes against page text
+quotes with file + page (`file` is z.enum of the submission's file names when n > 1, else any string
+normalized to the single file), plus confidence + summary. Verification searches the cited file+page, then
+that file, then all files, correcting `file`/`page` to where the quote was found. Engine verifies quotes against page text
 (whitespace/case-normalized substring, then fuzzy token overlap ≥ 0.8) → `Evidence.verified`. Score via
 `scoring.scoreFromMeasures`. Queue: in-process, respects `settings.globalConcurrency` and per-PROVIDER
 `ProviderConfig.maxConcurrency` (judges sharing a provider share its slots; `engine/slots.ts`). Compile
@@ -215,7 +255,7 @@ before queued cells when a slot frees; they do not count against globalConcurren
 Documents too long for a model's context: truncate pages with a visible note (log it in grade.summary).
 
 Chat agent tools (proposals are never auto-applied; the user accepts in UI):
-`get_rubric`, `search_documents(query)` (keyword search over page text, returns snippets with page refs),
+`get_rubric`, `search_documents(query)` (keyword search over page text, returns snippets with file + page refs),
 `get_grades(criterionId?)` (also lists each judge's label/model/stance/role/focus, and each grade carries
 `judge` + `judgeStance`, so the agent can reason about persona-driven disagreement), `propose_edits({summary, rationale, edits: RubricEdit[]})`,
 `ask_clarifying_questions({questions: string[]})`. Chat system prompt = `ASSISTANT_FIXED_RULES` (server-only,
@@ -254,8 +294,14 @@ GET/POST        /api/rubrics                GET/DELETE   /api/rubrics/[id]
 POST            /api/rubrics/[id]/edits     body {edits, summary} → applyEdits(source 'editor'); response includes affectedCriterionIds
 POST            /api/rubrics/[id]/compile   body {criterionIds?} → 202 | 400 if the assistant is not configured
 GET             /api/rubrics/[id]/changes
-GET/POST        /api/rubrics/[id]/documents (POST multipart, field "files", multiple PDFs)
-DELETE          /api/documents/[id]         GET /api/documents/[id]/file (serves PDF)  GET /api/documents/[id]/pages
+GET/POST        /api/rubrics/[id]/documents POST multipart: "files" (PDFs and/or .zip, multiple) + optional
+                                            "zipMode" ('single' | 'split') → 201 EvalDocument[]. All files are
+                                            validated first: neither PDF nor zip → 400; zip without PDFs → 400
+                                            {message, skipped}; body over BODY_SIZE_LIMIT → 413.
+GET/DELETE      /api/documents/[id]         EvalDocument incl. files + skipped; DELETE removes uploads/<id>/ + legacy file
+GET             /api/documents/[id]/pages   DocumentPage[] (fileId, fileName, page, text) by file order, page
+GET             /api/documents/[id]/files/[fileId]  serves that PDF inline (RFC 5987 filename)
+GET             /api/documents/[id]/file    serves the first file (compatibility)
 GET             /api/rubrics/[id]/results   → ResultsMatrix
 POST            /api/rubrics/[id]/grade     body {documentIds?, criterionIds?, judgeIds?, onlyStale?}
 POST            /api/rubrics/[id]/grade/cancel

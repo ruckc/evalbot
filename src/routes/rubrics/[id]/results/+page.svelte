@@ -65,7 +65,7 @@
 		enabledJudges.length === 0
 			? 'Enable at least one judge in Settings'
 			: docs.length === 0
-				? 'Upload documents first'
+				? 'Upload submissions first'
 				: cols.length === 0
 					? 'Add criteria first'
 					: undefined
@@ -216,8 +216,8 @@
 	{:else if docs.length === 0}
 		<EmptyState
 			icon="file"
-			title="No documents to grade"
-			description="Upload proposal PDFs on the Documents tab."
+			title="No submissions to grade"
+			description="Upload PDFs, or a .zip containing one submission's PDFs, on the Submissions tab."
 		>
 			{#snippet actions()}
 				<Button
@@ -226,7 +226,7 @@
 					intent="primary"
 					icon="upload"
 				>
-					Upload documents
+					Upload submissions
 				</Button>
 			{/snippet}
 		</EmptyState>
@@ -249,7 +249,7 @@
 		</EmptyState>
 	{:else}
 		<div class="stats">
-			<Stat label="Documents" value={String(docs.length)} />
+			<Stat label="Submissions" value={String(docs.length)} />
 			<Stat label="Criteria" value={String(cols.length)} />
 			<Stat label="Judges" value={String(enabledJudges.length)} />
 			<Stat label="Cells graded" value={`${counts.graded} / ${counts.total}`} />
@@ -282,7 +282,7 @@
 			stickyFirstColumn
 			maxHeight="calc(100dvh - 22rem)"
 			columns={[
-				{ header: 'Document', width: '14rem' },
+				{ header: 'Submission', width: '14rem' },
 				...cols.map((c) => ({
 					header: c.criterion.title,
 					align: 'center' as const,
@@ -308,8 +308,23 @@
 			{/snippet}
 			{#each docs as d (d.id)}
 				{@const t = totals[d.id]}
+				{@const nFiles = d.files?.length ?? 0}
 				<tr>
-					<th scope="row" class="docname" title={d.filename}>{d.filename}</th>
+					<th scope="row" class="docname" title={d.filename}>
+						<span class="dnrow">
+							<span class="dntext">{d.filename}</span>
+							{#if nFiles > 1}
+								<Tag
+									size="sm"
+									variant="outlined"
+									icon="archive"
+									title={(d.files ?? []).map((f) => f.filename).join('\n')}
+								>
+									{nFiles} files
+								</Tag>
+							{/if}
+						</span>
+					</th>
 					{#each cols as c (c.criterion.id)}
 						{@const cell = cellIndex[`${d.id}|${c.criterion.id}`]}
 						<td class="cellwrap">
@@ -429,10 +444,22 @@
 	.docname {
 		font-weight: 600;
 		max-width: 14rem;
+		text-align: start;
+	}
+	.dnrow {
+		display: flex;
+		align-items: center;
+		gap: var(--tr-space-1);
+		min-width: 0;
+	}
+	.dntext {
+		min-width: 0;
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
-		text-align: start;
+	}
+	.dnrow :global(> *:not(.dntext)) {
+		flex: none;
 	}
 	.cellwrap {
 		padding: 0 !important;

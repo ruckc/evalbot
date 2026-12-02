@@ -77,19 +77,55 @@ export function quoteMatches(
 }
 
 /**
- * Verify a cited quote. Checks the cited page first, then every page; when found on a different
- * page the page number is corrected. Unverifiable quotes keep their cited page.
+ * Map a judge-cited file name onto one of the submission's file names: exact, then case-insensitive,
+ * then by basename. null when it matches none.
+ */
+export function resolveFileName(
+	cited: string | null | undefined,
+	fileNames: string[]
+): string | null {
+	const c = (cited ?? '').trim();
+	if (!c) return null;
+	if (fileNames.includes(c)) return c;
+	const lower = c.toLowerCase();
+	const ci = fileNames.find((f) => f.toLowerCase() === lower);
+	if (ci) return ci;
+	const base = (s: string) => (s.split(/[\\/]/).pop() ?? s).toLowerCase();
+	return fileNames.find((f) => base(f) === base(c)) ?? null;
+}
+
+/** The submission's distinct file names, in page order. */
+export function fileNamesOf(pages: DocumentPage[]): string[] {
+	return [...new Set(pages.map((p) => p.fileName))];
+}
+
+/**
+ * Verify a cited quote. Searches the cited file + page first, then the rest of that file, then every
+ * page of every file; when found elsewhere, `file` and `page` are corrected to where it actually
+ * occurs. Unverifiable quotes keep their citation (file normalized to one of the submission's file
+ * names, or null). Single-file submissions always get that file's name.
  */
 export function verifyEvidence(
-	ev: { page: number | null; quote: string },
+	ev: { file?: string | null; page: number | null; quote: string },
 	pages: DocumentPage[]
 ): Evidence {
 	const quote = (ev.quote ?? '').trim();
-	const cited = ev.page != null ? pages.find((p) => p.page === ev.page) : undefined;
-	if (cited && quoteMatches(quote, cited.text)) return { page: cited.page, quote, verified: true };
-	for (const p of pages) {
-		if (p === cited) continue;
-		if (quoteMatches(quote, p.text)) return { page: p.page, quote, verified: true };
-	}
-	return { page: ev.page ?? null, quote, verified: false };
+	const names = fileNamesOf(pages);
+	const file = resolveFileName(ev.file, names) ?? (names.length === 1 ? names[0] : null);
+	const tried = new Set<DocumentPage>();
+	const search = (candidates: DocumentPage[]): Evidence | null => {
+		for (const p of candidates) {
+			if (tried.has(p)) continue;
+			tried.add(p);
+			if (quoteMatches(quote, p.text))
+				return { file: p.fileName, page: p.page, quote, verified: true };
+		}
+		return null;
+	};
+	const inFile = file ? pages.filter((p) => p.fileName === file) : pages;
+	return (
+		(ev.page != null ? search(inFile.filter((p) => p.page === ev.page)) : null) ??
+		search(inFile) ??
+		search(pages) ?? { file, page: ev.page ?? null, quote, verified: false }
+	);
 }

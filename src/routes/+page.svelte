@@ -81,7 +81,7 @@
 
 	async function remove(r: Rubric) {
 		const ok = await dialogs.confirm(
-			`Delete “${r.name}” with all of its documents, grades and chat history? This cannot be undone.`,
+			`Delete “${r.name}” with all of its submissions, grades and chat history? This cannot be undone.`,
 			{ title: 'Delete rubric', intent: 'danger', okLabel: 'Delete' }
 		);
 		if (!ok) return;
@@ -95,7 +95,10 @@
 	}
 </script>
 
-<Page title="Rubrics" subtitle="Design a rubric, upload proposals, and grade them with LLM judges">
+<Page
+	title="Rubrics"
+	subtitle="Design a rubric, upload submissions, and grade them with LLM judges"
+>
 	{#snippet actions()}
 		<Button variant="outlined" icon="upload" onclick={() => (importOpen = true)}>
 			Import JSON
@@ -133,7 +136,7 @@
 			<EmptyState
 				icon="book"
 				title="No rubrics yet"
-				description="Create a rubric to describe how proposals should be evaluated, or import one exported from EvalBot."
+				description="Create a rubric to describe how submissions should be evaluated, or import one exported from EvalBot."
 			>
 				{#snippet actions()}
 					<Button variant="filled" intent="primary" icon="plus" onclick={() => (createOpen = true)}>
@@ -181,7 +184,12 @@
 
 <Dialog bind:open={createOpen} title="New rubric" size="md">
 	<form id="create-rubric" class="form" onsubmit={create}>
-		<Input label="Name" bind:value={draft.name} required placeholder="e.g. Spring 2027 proposals" />
+		<Input
+			label="Name"
+			bind:value={draft.name}
+			required
+			placeholder="e.g. Spring 2027 applications"
+		/>
 		<Input label="Description" bind:value={draft.description} placeholder="Optional" />
 		<Textarea
 			label="Evaluation context"

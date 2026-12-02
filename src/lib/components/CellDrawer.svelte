@@ -6,6 +6,8 @@
 		DescriptionList,
 		Drawer,
 		EmptyState,
+		Icon,
+		MenuButton,
 		Panel,
 		Tag,
 		Text,
@@ -14,6 +16,7 @@
 	import { Markdown } from '@ruckc/truss-markdown';
 	import { api, errorMessage } from '#lib/client/api';
 	import { fmtScore } from '#lib/client/criteria';
+	import { evidenceHref, evidenceLabel, filesOf } from '#lib/client/documents';
 	import type { RubricLive } from '#lib/client/live.svelte';
 	import { personaName, stanceIntent, stanceLabel } from '#lib/client/personas';
 	import type { Criterion, EvalDocument, Grade } from '#lib/types';
@@ -205,12 +208,28 @@
 								{#if mr.evidence.length}
 									<ul class="evidence">
 										{#each mr.evidence as ev, i (i)}
+											{@const href = evidenceHref(doc, ev)}
+											{@const where = evidenceLabel(doc, ev)}
 											<li>
 												<blockquote>{ev.quote}</blockquote>
 												<div class="evmeta">
-													<Tag size="sm" variant="outlined" icon="file">
-														{ev.page === null ? 'page ?' : `p. ${ev.page}`}
-													</Tag>
+													{#if href}
+														<!-- eslint-disable svelte/no-navigation-without-resolve -- API file URL, not an app route -->
+														<a
+															class="evlink"
+															{href}
+															target="_blank"
+															rel="noopener"
+															title={`Open ${where} in a new tab`}
+														>
+															<Icon name="file" size={12} />
+															<span>{where}</span>
+															<Icon name="external-link" size={12} />
+														</a>
+														<!-- eslint-enable svelte/no-navigation-without-resolve -->
+													{:else}
+														<Tag size="sm" variant="outlined" icon="file">{where}</Tag>
+													{/if}
 													{#if ev.verified}
 														<Tag size="sm" intent="success" icon="success">Verified</Tag>
 													{:else}
@@ -233,15 +252,33 @@
 	{/if}
 	{#snippet footer()}
 		{#if doc}
-			<Button
-				variant="minimal"
-				icon="external-link"
-				href={api.documentFileUrl(doc.id)}
-				target="_blank"
-				rel="noopener"
-			>
-				Open PDF
-			</Button>
+			{@const files = filesOf(doc)}
+			{#if files.length > 1}
+				<MenuButton
+					label="Open PDF"
+					icon="external-link"
+					variant="minimal"
+					items={files.map((f) => ({
+						label: f.filename,
+						description: f.archivePath ?? undefined,
+						meta: `${f.pageCount} p.`,
+						href: api.documentFilePageUrl(doc.id, f.id),
+						target: '_blank'
+					}))}
+				/>
+			{:else}
+				<Button
+					variant="minimal"
+					icon="external-link"
+					href={files[0]
+						? api.documentFilePageUrl(doc.id, files[0].id)
+						: api.documentFileUrl(doc.id)}
+					target="_blank"
+					rel="noopener"
+				>
+					Open PDF
+				</Button>
+			{/if}
 		{/if}
 		<Button variant="filled" intent="primary" icon="refresh" loading={regrading} onclick={regrade}>
 			Regrade this cell
@@ -305,8 +342,29 @@
 		font-style: italic;
 		white-space: pre-wrap;
 	}
+	.evlink {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.25em;
+		max-width: 100%;
+		padding: 0 var(--tr-space-1);
+		border: 1px solid var(--tr-outline-variant);
+		border-radius: var(--tr-radius-sm);
+		font-size: var(--tr-text-xs);
+		color: var(--tr-primary);
+		text-decoration: none;
+	}
+	.evlink span {
+		overflow-wrap: anywhere;
+	}
+	.evlink:hover {
+		background: var(--tr-surface-container);
+		text-decoration: underline;
+	}
 	.evmeta {
 		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
 		gap: var(--tr-space-1);
 		margin-top: var(--tr-space-1);
 	}

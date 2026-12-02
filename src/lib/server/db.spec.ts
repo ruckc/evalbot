@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -192,8 +192,14 @@ describe('migration v2 → v3 (judge personas, per-provider concurrency)', () =>
 					updatedAt: t
 				});
 			const d = db();
-			// rewind to the v2 schema
+			// rewind to the v2 schema (undo v5, then v3)
 			d.exec(`
+			DROP TABLE document_pages;
+			CREATE TABLE document_pages (document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+				page INTEGER NOT NULL, text TEXT NOT NULL, PRIMARY KEY (document_id, page));
+			DROP TABLE document_files;
+			ALTER TABLE documents DROP COLUMN source;
+			ALTER TABLE documents DROP COLUMN skipped;
 			ALTER TABLE judges ADD COLUMN max_concurrency INTEGER NOT NULL DEFAULT 2;
 			ALTER TABLE judges DROP COLUMN persona;
 			DROP INDEX grades_judge;
@@ -268,7 +274,7 @@ describe('migration v3 → v4 (independent assistant)', () => {
 			],
 			{ assistantJudgeId: 'j2', globalConcurrency: 7, disagreementThreshold: 0.3 }
 		);
-		migrate(d);
+		migrate(d, 4);
 		expect(
 			Number((d.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)
 		).toBe(4);
@@ -308,5 +314,90 @@ describe('migration v3 → v4 (independent assistant)', () => {
 		const empty = v3([]);
 		migrate(empty);
 		expect(read(empty)).toBeUndefined(); // nothing stored → defaults at read time
+	});
+});
+
+describe('migration v4 → v5 (multi-file submissions)', () => {
+	it('gives every document one file, re-keys pages by file and keeps legacy uploads + grades working', () => {
+		closeDb();
+		const dir5 = mkdtempSync(join(tmpdir(), 'evalbot-mig5-'));
+		process.env.EVALBOT_DATA_DIR = dir5;
+		try {
+			const old = new DatabaseSync(join(dir5, 'evalbot.db'));
+			old.exec('PRAGMA foreign_keys = ON');
+			migrate(old, 4);
+			const t = '2026-01-01T00:00:00.000Z';
+			old.exec(`
+			INSERT INTO providers (id,label,kind,exposed_models,created_at) VALUES ('p','A','anthropic','["m"]','${t}');
+			INSERT INTO judges (id,label,provider_id,model,enabled,temperature,created_at) VALUES ('j','J','p','m',1,0,'${t}');
+			INSERT INTO rubrics (id,name,created_at,updated_at) VALUES ('r','R','${t}','${t}');
+			INSERT INTO criteria (id,rubric_id,title,updated_at) VALUES ('c','r','C','${t}');
+			INSERT INTO documents (id,rubric_id,filename,size_bytes,page_count,sha256,status,error,uploaded_at)
+			  VALUES ('d1','r','proposal.pdf',123,2,'sha1','ready',NULL,'${t}'),
+			         ('d2','r','broken.pdf',5,0,'sha2','error','Invalid PDF','${t}'),
+			         ('d3','r','stuck.pdf',7,0,'sha3','processing',NULL,'${t}');
+			INSERT INTO document_pages (document_id,page,text) VALUES ('d1',1,'first page'),('d1',2,'second page');
+			INSERT INTO grades (id,rubric_id,document_id,criterion_id,judge_id,criterion_hash,rubric_version,status,measure_results,created_at,updated_at)
+			  VALUES ('g','r','d1','c','j','h',1,'done','[{"measureId":"direct","value":1,"rationale":"","evidence":[{"page":2,"quote":"second page","verified":true}]}]','${t}','${t}');
+			`);
+			old.close();
+			mkdirSync(join(dir5, 'uploads'), { recursive: true });
+			writeFileSync(join(dir5, 'uploads', 'd1.pdf'), '%PDF-legacy');
+
+			const d = db();
+			expect(
+				Number((d.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)
+			).toBe(5);
+			const doc = repo.getDocument('d1')!;
+			expect(doc).toMatchObject({ source: 'pdf', skipped: [], pageCount: 2, status: 'ready' });
+			expect(doc.files).toEqual([
+				{
+					id: doc.files[0].id,
+					documentId: 'd1',
+					filename: 'proposal.pdf',
+					archivePath: null,
+					order: 0,
+					sizeBytes: 123,
+					pageCount: 2,
+					sha256: 'sha1',
+					status: 'ready',
+					error: null
+				}
+			]);
+			expect(repo.getDocumentPages('d1')).toEqual([
+				{ fileId: doc.files[0].id, fileName: 'proposal.pdf', page: 1, text: 'first page' },
+				{ fileId: doc.files[0].id, fileName: 'proposal.pdf', page: 2, text: 'second page' }
+			]);
+			// legacy storage path still resolves to the old upload
+			expect(repo.getDocumentFile('d1', doc.files[0].id)!.path).toBe(
+				join(dir5, 'uploads', 'd1.pdf')
+			);
+			expect(repo.getDocument('d2')!.files[0]).toMatchObject({
+				status: 'error',
+				error: 'Invalid PDF'
+			});
+			expect(repo.getDocument('d3')!.files[0]).toMatchObject({ status: 'error' });
+			// old evidence has no `file` → null
+			expect(repo.listGrades('r')[0].measureResults[0].evidence).toEqual([
+				{ file: null, page: 2, quote: 'second page', verified: true }
+			]);
+			const pageCols = (
+				d.prepare('PRAGMA table_info(document_pages)').all() as { name: string }[]
+			).map((c) => c.name);
+			expect(pageCols).toEqual(['document_id', 'file_id', 'page', 'text']);
+			expect(d.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+			// cascade: deleting the document removes files, pages and the legacy upload
+			repo.deleteDocument('d1');
+			expect(
+				d.prepare("SELECT COUNT(*) n FROM document_files WHERE document_id='d1'").get()
+			).toEqual(expect.objectContaining({ n: 0 }));
+			expect(
+				d.prepare("SELECT COUNT(*) n FROM document_pages WHERE document_id='d1'").get()
+			).toEqual(expect.objectContaining({ n: 0 }));
+			expect(existsSync(join(dir5, 'uploads', 'd1.pdf'))).toBe(false);
+		} finally {
+			closeDb();
+			rmSync(dir5, { recursive: true, force: true });
+		}
 	});
 });

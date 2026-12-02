@@ -27,7 +27,7 @@
 
 	const tabs = [
 		{ id: 'rubric', label: 'Rubric', icon: 'book' },
-		{ id: 'documents', label: 'Documents', icon: 'file' },
+		{ id: 'documents', label: 'Submissions', icon: 'file' },
 		{ id: 'results', label: 'Results', icon: 'table' },
 		{ id: 'history', label: 'History', icon: 'history' }
 	];

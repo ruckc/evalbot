@@ -46,6 +46,9 @@ async function readError(res: Response): Promise<string> {
 	return `${res.status} ${res.statusText || 'Request failed'}`;
 }
 
+/** How an uploaded .zip becomes submissions: one submission for the whole archive, or one per PDF inside it. */
+export type ZipMode = 'single' | 'split';
+
 /** `PATCH /api/settings` body: `assistant` is merged field by field; `providerId: null` clears provider + model. */
 export type SettingsPatch = {
 	assistant?: Partial<AssistantConfig>;
@@ -263,16 +266,22 @@ export const api = {
 			'documents'
 		);
 	},
-	/** Multipart upload (field "files") with upload progress. */
+	/**
+	 * Multipart upload (field "files": PDFs and/or .zip archives) with upload progress. Resolves to the
+	 * submissions created: one per PDF, and per zip one (`zipMode: 'single'`, default) or one per PDF
+	 * inside it (`'split'`).
+	 */
 	uploadDocuments(
 		rubricId: string,
 		files: File[],
 		onProgress?: (pct: number) => void,
-		signal?: AbortSignal
+		signal?: AbortSignal,
+		zipMode: ZipMode = 'single'
 	): Promise<EvalDocument[]> {
 		return new Promise((resolve, reject) => {
 			const fd = new FormData();
 			for (const file of files) fd.append('files', file, file.name);
+			fd.append('zipMode', zipMode);
 			const xhr = new XMLHttpRequest();
 			xhr.open('POST', `/api/rubrics/${encodeURIComponent(rubricId)}/documents`);
 			xhr.upload.onprogress = (e) => {
@@ -311,8 +320,14 @@ export const api = {
 			'pages'
 		);
 	},
+	/** First file of a submission (legacy single-PDF URL). */
 	documentFileUrl(id: string) {
 		return `/api/documents/${encodeURIComponent(id)}/file`;
+	},
+	/** One file of a submission, served inline; `page` (1-based, within the file) adds `#page=N`. */
+	documentFilePageUrl(id: string, fileId: string, page?: number | null) {
+		const base = `/api/documents/${encodeURIComponent(id)}/files/${encodeURIComponent(fileId)}`;
+		return page ? `${base}#page=${page}` : base;
 	},
 
 	// results & grading

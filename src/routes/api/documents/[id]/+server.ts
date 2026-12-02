@@ -6,7 +6,7 @@ import { json } from '@sveltejs/kit';
 export const GET: RequestHandler = ({ params }) =>
 	respond(() => json(repo.getDocument(params.id) ?? notFound('Document')));
 
-/** Deletes the document, its pages, grades and file. */
+/** Deletes the submission, its files, pages, grades and stored PDFs. */
 export const DELETE: RequestHandler = ({ params }) =>
 	respond(() => {
 		if (!repo.getDocument(params.id)) notFound('Document');
