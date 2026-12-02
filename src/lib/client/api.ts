@@ -5,6 +5,8 @@
 import type {
 	AppSettings,
 	AssistantConfig,
+	CaptureDecision,
+	CaptureSelfTestReport,
 	ChatMessage,
 	Criterion,
 	DiagnosticsSettings,
@@ -628,5 +630,21 @@ export const api = {
 	/** DELETE /api/activity/payloads — drops every captured exchange (the request log stays). */
 	async purgePayloads() {
 		await request('DELETE', '/api/activity/payloads');
+	},
+	/** GET /api/activity/capture-log — in-memory capture decisions (last 200), newest first. */
+	async captureLog(f?: Fetch): Promise<CaptureDecision[]> {
+		return list<CaptureDecision>(
+			await request('GET', '/api/activity/capture-log', undefined, f),
+			'decisions'
+		);
+	},
+	/** POST /api/diagnostics/capture-test — one real call with capture forced on; step report. */
+	async captureSelfTest(providerId: string): Promise<CaptureSelfTestReport> {
+		const json = await request<Partial<CaptureSelfTestReport> | undefined>(
+			'POST',
+			'/api/diagnostics/capture-test',
+			{ providerId }
+		);
+		return { ok: !!json?.ok, requestId: json?.requestId ?? null, steps: json?.steps ?? [] };
 	}
 };

@@ -37,9 +37,13 @@
 		structuredOutputTag
 	} from '#lib/client/providers';
 	import { ASSISTANT_PROMPT_PRESETS, DEFAULT_ASSISTANT, assistantPreset } from '#lib/assistant';
+	import { resolve } from '$app/paths';
+	import { purposeLabel } from '#lib/client/activity-format';
 	import type {
 		AppSettings,
 		AssistantConfig,
+		CaptureDecision,
+		CaptureSelfTestReport,
 		DiagnosticsSettings,
 		PublicJudgeConfig,
 		PublicProviderConfig
@@ -95,8 +99,56 @@
 		}
 	}
 
+	// Capture self-test + recent capture decisions (in-memory on the server)
+	let stProviderId = $state<string | null>(null);
+	let stRunning = $state(false);
+	let stReport = $state<CaptureSelfTestReport | null>(null);
+	let decisions = $state<CaptureDecision[]>([]);
+	let decisionsError = $state<string | null>(null);
+
+	async function loadDecisions() {
+		try {
+			decisions = (await api.captureLog()).slice(0, 20);
+			decisionsError = null;
+		} catch (e) {
+			decisionsError = errorMessage(e);
+		}
+	}
+
+	async function runSelfTest() {
+		if (!stProviderId) return;
+		stRunning = true;
+		stReport = null;
+		try {
+			stReport = await api.captureSelfTest(stProviderId);
+			void loadStats();
+		} catch (e) {
+			toasts.danger(errorMessage(e));
+		} finally {
+			stRunning = false;
+			void loadDecisions();
+		}
+	}
+
+	const DECISION_TAG: Record<
+		CaptureDecision['decision'],
+		{ label: string; intent: 'success' | 'neutral' | 'warning' | 'danger' }
+	> = {
+		stored: { label: 'Stored', intent: 'success' },
+		'dropped-off': { label: 'Capture off', intent: 'neutral' },
+		'dropped-rule': { label: 'Not kept', intent: 'neutral' },
+		'no-exchanges': { label: 'No exchange', intent: 'warning' },
+		error: { label: 'Error', intent: 'danger' }
+	};
+
+	function timeOf(iso: string): string {
+		const d = new Date(iso);
+		return Number.isNaN(d.getTime()) ? iso : d.toLocaleTimeString();
+	}
+
 	async function load() {
 		void loadStats();
+		void loadDecisions();
 		loading = true;
 		loadError = null;
 		try {
@@ -518,6 +570,20 @@
 			purging = false;
 		}
 	}
+
+	const selfTestProviderOptions = $derived(
+		providers.map((p) => ({
+			value: p.id,
+			label: p.label,
+			description: p.exposedModels.length
+				? `${kindLabel[p.kind]} · tests ${p.exposedModels[0]}`
+				: `${kindLabel[p.kind]} · no exposed models: tests the model listing`
+		}))
+	);
+
+	$effect(() => {
+		if (!stProviderId && providers.length) stProviderId = providers[0].id;
+	});
 
 	const usagePercent = $derived(
 		payloadStats && savedDiagnostics.maxPayloadMB > 0
@@ -1056,6 +1122,127 @@
 										<Text size="sm" tone="muted">Unsaved changes</Text>
 									{/if}
 								</Cluster>
+
+								<div class="selftest">
+									<Text><strong>Capture self-test</strong></Text>
+									<Text size="sm" tone="muted">
+										Sends one tiny request to the provider (its first exposed model) through the
+										same path as grading, with capture forced on for that request only, and reports
+										what the capture layer saw. The saved mode is not changed.
+									</Text>
+									<div class="selftest-row">
+										<Select
+											label="Provider"
+											placeholder={providers.length ? 'Choose a provider' : 'No providers yet'}
+											options={selfTestProviderOptions}
+											bind:value={stProviderId}
+											disabled={providers.length === 0}
+										/>
+										<Button
+											variant="outlined"
+											intent="primary"
+											icon="play"
+											loading={stRunning}
+											disabled={!stProviderId}
+											disabledReason="Choose a provider"
+											onclick={runSelfTest}
+										>
+											Run self-test
+										</Button>
+									</div>
+									{#if stReport}
+										<Callout
+											intent={stReport.ok ? 'success' : 'warning'}
+											title={stReport.ok
+												? 'Capture works: payloads were stored'
+												: 'Capture did not store payloads'}
+										>
+											<ol class="steps">
+												{#each stReport.steps as st, i (i)}
+													<li class:bad={!st.ok}>
+														<span class="mark" aria-label={st.ok ? 'passed' : 'failed'}>
+															{st.ok ? '✓' : '✗'}
+														</span>
+														<span><strong>{st.name}</strong> — {st.detail}</span>
+													</li>
+												{/each}
+											</ol>
+											{#if stReport.requestId}
+												<!-- eslint-disable svelte/no-navigation-without-resolve -- resolved path + query -->
+												<a
+													href={`${resolve('/activity')}?request=${encodeURIComponent(stReport.requestId)}`}
+												>
+													Open the request in Activity
+												</a>
+												<!-- eslint-enable svelte/no-navigation-without-resolve -->
+											{/if}
+										</Callout>
+									{/if}
+								</div>
+
+								<div class="decisions">
+									<Cluster gap={2} align="center">
+										<Text><strong>Recent capture decisions</strong></Text>
+										<Button variant="minimal" size="sm" icon="refresh" onclick={loadDecisions}>
+											Refresh
+										</Button>
+									</Cluster>
+									<Text size="sm" tone="muted">
+										Why each recent request's payloads were or were not stored (kept in memory, last
+										200; cleared on restart).
+									</Text>
+									{#if decisionsError}
+										<Text size="sm" tone="danger">{decisionsError}</Text>
+									{:else if decisions.length === 0}
+										<Text size="sm" tone="muted">No LLM requests since the server started.</Text>
+									{:else}
+										<Table
+											dense
+											columns={[
+												'Time',
+												'Purpose',
+												'Provider · model',
+												'Mode',
+												{ header: 'Exch.', align: 'end', width: '3.5rem' },
+												'Decision',
+												'Reason',
+												{ header: '', width: '4rem' }
+											]}
+										>
+											{#each decisions as d (d.requestId)}
+												{@const tag = DECISION_TAG[d.decision]}
+												<tr>
+													<td class="nowrap">{timeOf(d.at)}</td>
+													<td class="nowrap">{purposeLabel(d.purpose)}</td>
+													<td>{d.providerLabel}{d.model ? ` · ${d.model}` : ''}</td>
+													<td class="nowrap">
+														{d.forced
+															? 'forced'
+															: d.modeAtStart === d.modeAtFinish
+																? d.modeAtStart
+																: `${d.modeAtStart} → ${d.modeAtFinish}`}
+													</td>
+													<td class="num">{d.exchangesObserved}</td>
+													<td><Tag size="sm" intent={tag.intent}>{tag.label}</Tag></td>
+													<td class="reason">
+														<Tooltip text={d.reason}>
+															<span class="truncate">{d.reason}</span>
+														</Tooltip>
+													</td>
+													<td>
+														<!-- eslint-disable svelte/no-navigation-without-resolve -- resolved path + query -->
+														<a
+															href={`${resolve('/activity')}?request=${encodeURIComponent(d.requestId)}`}
+														>
+															Open
+														</a>
+														<!-- eslint-enable svelte/no-navigation-without-resolve -->
+													</td>
+												</tr>
+											{/each}
+										</Table>
+									{/if}
+								</div>
 							</div>
 						</Panel>
 					</div>
@@ -1171,5 +1358,58 @@
 		align-items: center;
 		gap: var(--tr-space-2);
 		flex-wrap: wrap;
+	}
+	.selftest,
+	.decisions {
+		display: flex;
+		flex-direction: column;
+		gap: var(--tr-space-2);
+		margin-top: var(--tr-space-4);
+		padding-top: var(--tr-space-4);
+		border-top: 1px solid var(--tr-border, rgba(127, 127, 127, 0.25));
+	}
+	.selftest-row {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: end;
+		gap: var(--tr-space-3);
+	}
+	.selftest-row > :global(:first-child) {
+		flex: 1 1 16rem;
+		max-width: 26rem;
+	}
+	.steps {
+		margin: 0 0 var(--tr-space-2);
+		padding: 0;
+		list-style: none;
+		display: flex;
+		flex-direction: column;
+		gap: var(--tr-space-1);
+	}
+	.steps li {
+		display: flex;
+		gap: var(--tr-space-2);
+		overflow-wrap: anywhere;
+	}
+	.mark {
+		flex: none;
+		font-weight: 700;
+		color: var(--tr-success, #2e7d32);
+	}
+	.steps li.bad .mark {
+		color: var(--tr-danger, #c62828);
+	}
+	.nowrap {
+		white-space: nowrap;
+	}
+	.reason {
+		max-width: 22rem;
+	}
+	.truncate {
+		display: block;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+		max-width: 22rem;
 	}
 </style>

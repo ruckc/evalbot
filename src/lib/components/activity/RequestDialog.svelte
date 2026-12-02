@@ -39,7 +39,7 @@
 		reasonLabel
 	} from '#lib/client/payloads';
 	import AttemptDetail from './AttemptDetail.svelte';
-	import type { LlmPayload } from '#lib/types';
+	import type { CaptureDecision, LlmPayload } from '#lib/types';
 
 	let {
 		open = $bindable(false),
@@ -119,6 +119,45 @@
 			}
 		});
 	});
+
+	// ---------- capture decision (why nothing was captured; in-memory on the server) ----------
+
+	let decision = $state<CaptureDecision | null>(null);
+	let decisionFor: string | null = null;
+
+	$effect(() => {
+		const id = request?.id;
+		const finished = !!request && request.status !== 'running' && request.payloadCount === 0;
+		const isOpen = open;
+		untrack(() => {
+			if (!isOpen || !id || !finished) return;
+			if (request?.captureDecision) {
+				decision = request.captureDecision;
+				decisionFor = id;
+				return;
+			}
+			if (decisionFor === id && decision) return;
+			decisionFor = id;
+			decision = null;
+			// The decision is recorded a moment after the request finishes (bodies settle first).
+			void api
+				.getActivityRequest(id)
+				.then((full) => {
+					if (request?.id === id) decision = full.captureDecision ?? null;
+				})
+				.catch(() => {
+					/* the generic note stays */
+				});
+		});
+	});
+
+	const DECISION_LABEL: Record<CaptureDecision['decision'], string> = {
+		stored: 'Stored',
+		'dropped-off': 'Capture off',
+		'dropped-rule': 'Not kept',
+		'no-exchanges': 'No HTTP exchange seen',
+		error: 'Capture error'
+	};
 
 	const selected = $derived(payloads.find((p) => p.attempt === selectedAttempt) ?? null);
 
@@ -239,6 +278,24 @@
 			<Text tone="muted" size="sm">
 				{#if r.status === 'running'}
 					The request is still running.
+				{:else if decision && decision.requestId === r.id}
+					<Tag
+						size="sm"
+						variant="outlined"
+						intent={decision.decision === 'no-exchanges' || decision.decision === 'error'
+							? 'warning'
+							: 'neutral'}
+					>
+						{DECISION_LABEL[decision.decision]}
+					</Tag>
+					Nothing was captured: {decision.reason}
+					<Text as="span" size="xs" tone="muted">
+						(mode {decision.modeAtStart} at start, {decision.modeAtFinish} at finish; {decision.exchangesObserved}
+						HTTP exchange{decision.exchangesObserved === 1 ? '' : 's'} seen)
+					</Text>
+					<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- resolved path + fragment -->
+					<a href={`${resolve('/settings')}#diagnostics`}>Settings → Diagnostics</a>
+					has a capture self-test.
 				{:else}
 					The raw request and response were not captured for this request.
 					<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- resolved path + fragment -->

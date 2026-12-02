@@ -4,6 +4,8 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { SQLInputValue } from 'node:sqlite';
 import type {
+	CaptureDecision,
+	DiagnosticsSettings,
 	JudgeConfig,
 	LlmPayload,
 	LlmPurpose,
@@ -15,6 +17,7 @@ import type {
 import pkg from '../../../package.json';
 import { db } from './db';
 import { publishGlobal } from './events';
+import { recordCaptureDecision } from './captureDiagnostics';
 import * as repo from './repo';
 import { newCallMeta, type CallMeta, type LlmClient } from './llm/types';
 import { errorStatus, isAbortError } from './llm/retry';
@@ -211,38 +214,189 @@ function diagnostics() {
 	}
 }
 
-/** A capture scope for a new request, or null when capture is off. */
-function captureScopeFor(): { scope: CaptureScope | null; maxPayloadMB: number } {
+type CaptureMode = DiagnosticsSettings['capturePayloads'];
+
+/** Per-request capture options. */
+export interface CaptureOptions {
+	/** Capture this request regardless of the saved mode (capture self-test). */
+	forceCapture?: boolean;
+	/** Called with the request-log id as soon as the row exists. */
+	onStart?: (requestId: string) => void;
+}
+
+interface CaptureState {
+	scope: CaptureScope | null;
+	maxPayloadMB: number;
+	modeAtStart: CaptureMode;
+	forced: boolean;
+}
+
+/** A capture scope for a new request, or null when capture is off (and not forced). */
+function captureScopeFor(opts: CaptureOptions = {}): CaptureState {
 	const d = diagnostics();
+	const forced = !!opts.forceCapture;
 	return {
-		scope: d.capturePayloads === 'off' ? null : newCaptureScope(),
-		maxPayloadMB: d.maxPayloadMB
+		scope: d.capturePayloads === 'off' && !forced ? null : newCaptureScope(),
+		maxPayloadMB: d.maxPayloadMB,
+		modeAtStart: d.capturePayloads,
+		forced
 	};
 }
 
 const pendingWrites = new Set<Promise<void>>();
 
+function hostOf(url: string): string {
+	try {
+		return new URL(url).host;
+	} catch {
+		return '?';
+	}
+}
+
+/** Why the 'failures' rule kept a request (human-readable). */
+function failureReason(outcome: CaptureOutcome, exchanges: CaptureScope['exchanges']): string {
+	if (outcome.status !== 'ok') return `request ended with status ${outcome.status}`;
+	if (outcome.retries > 0)
+		return `request needed ${outcome.retries} retr${outcome.retries === 1 ? 'y' : 'ies'}`;
+	const odd = exchanges.find((e) => e.reason !== 'initial');
+	if (odd) return `an attempt was a ${odd.reason}`;
+	const bad = exchanges.find((e) => e.responseStatus !== null && e.responseStatus >= 400);
+	if (bad) return `an attempt returned HTTP ${bad.responseStatus}`;
+	if (exchanges.some((e) => e.error)) return 'an attempt recorded an error';
+	return 'request succeeded';
+}
+
+type DecisionBase = Omit<
+	CaptureDecision,
+	'decision' | 'reason' | 'stored' | 'error' | 'settleMs' | 'at' | 'modeAtFinish'
+>;
+
+function decide(
+	base: DecisionBase,
+	modeAtFinish: CaptureMode,
+	d: Pick<CaptureDecision, 'decision' | 'reason'> &
+		Partial<Pick<CaptureDecision, 'stored' | 'error' | 'settleMs'>>
+): void {
+	const decision: CaptureDecision = {
+		...base,
+		at: new Date().toISOString(),
+		modeAtFinish,
+		decision: d.decision,
+		reason: d.reason,
+		stored: d.stored ?? 0,
+		error: d.error ?? null,
+		settleMs: d.settleMs ?? 0
+	};
+	recordCaptureDecision(decision);
+	if (
+		(decision.decision === 'no-exchanges' || decision.decision === 'error') &&
+		(base.modeAtStart !== 'off' || base.forced)
+	) {
+		console.warn(
+			`[capture] ${decision.decision}: purpose=${base.purpose} provider=${base.providerKind} model=${base.model || '-'} request=${base.requestId} — ${decision.reason}`
+		);
+	}
+}
+
 /**
  * After a request finished: wait for captured bodies to be read (streams may finish a moment later),
  * apply the capture mode, store, and re-publish the row with its payloadCount. Runs in the background;
- * never throws. The mode is read again here so a change made meanwhile applies.
+ * never throws. The mode is read again here so a change made meanwhile applies. Every path records a
+ * CaptureDecision (captureDiagnostics.ts).
  */
 function finalizeCapture(
 	requestId: string,
-	cap: { scope: CaptureScope | null; maxPayloadMB: number },
+	ctx: Pick<RequestContext, 'purpose' | 'providerKind' | 'providerLabel' | 'model'>,
+	cap: CaptureState,
 	outcome: CaptureOutcome
 ): void {
 	const scope = cap.scope;
-	if (!scope || scope.exchanges.length === 0) return;
+	const summarize = (): DecisionBase => ({
+		requestId,
+		purpose: ctx.purpose,
+		providerKind: ctx.providerKind,
+		providerLabel: ctx.providerLabel,
+		model: ctx.model,
+		modeAtStart: cap.modeAtStart,
+		...(cap.forced ? { forced: true } : {}),
+		exchangesObserved: scope?.exchanges.length ?? 0,
+		exchangesWithResponse: scope?.exchanges.filter((e) => e.responseStatus !== null).length ?? 0,
+		exchanges: (scope?.exchanges ?? []).map((e) => ({
+			host: hostOf(e.url),
+			status: e.responseStatus,
+			responseBytes: e.responseBytes,
+			error: !!e.error
+		}))
+	});
+	try {
+		if (!scope) {
+			decide(summarize(), diagnostics().capturePayloads, {
+				decision: 'dropped-off',
+				reason: 'capture was off when the request started'
+			});
+			return;
+		}
+		if (scope.exchanges.length === 0) {
+			decide(summarize(), diagnostics().capturePayloads, {
+				decision: 'no-exchanges',
+				reason:
+					outcome.status === 'ok'
+						? "no HTTP exchanges were observed — the client's fetch wasn't instrumented or the call didn't go through fetch"
+						: `no HTTP exchanges were observed — the request ended with status ${outcome.status} before reaching the network, or the client's fetch wasn't instrumented`
+			});
+			return;
+		}
+	} catch (e) {
+		console.error('[requestLog] capture decision failed', e);
+		return;
+	}
 	const p = (async () => {
+		const t0 = Date.now();
+		let modeAtFinish: CaptureMode = cap.modeAtStart;
+		let settleMs = 0;
 		try {
 			await settleScope(scope);
+			settleMs = Date.now() - t0;
 			const d = diagnostics();
-			if (!shouldKeep(d.capturePayloads, outcome, scope.exchanges)) return;
-			storePayloads(requestId, scope.exchanges, d.maxPayloadMB);
+			modeAtFinish = d.capturePayloads;
+			const mode: CaptureMode = cap.forced ? 'all' : d.capturePayloads;
+			if (mode === 'off') {
+				decide(summarize(), modeAtFinish, {
+					decision: 'dropped-off',
+					reason: 'capture was turned off before the request finished',
+					settleMs
+				});
+				return;
+			}
+			if (!shouldKeep(mode, outcome, scope.exchanges)) {
+				decide(summarize(), modeAtFinish, {
+					decision: 'dropped-rule',
+					reason: 'failures-only: request succeeded with no retries/repairs/errors',
+					settleMs
+				});
+				return;
+			}
+			const stored = storePayloads(requestId, scope.exchanges, d.maxPayloadMB);
 			publishRow(requestId);
+			decide(summarize(), modeAtFinish, {
+				decision: 'stored',
+				reason: cap.forced
+					? `stored ${stored} exchange(s) (capture forced on by the self-test)`
+					: mode === 'all'
+						? `stored ${stored} exchange(s) (mode all)`
+						: `stored ${stored} exchange(s) (failures-only: ${failureReason(outcome, scope.exchanges)})`,
+				stored,
+				settleMs
+			});
 		} catch (e) {
 			console.error('[requestLog] payload capture failed', e);
+			const msg = messageOf(e);
+			decide(summarize(), modeAtFinish, {
+				decision: 'error',
+				reason: `storing failed: ${msg}`,
+				error: msg,
+				settleMs: settleMs || Date.now() - t0
+			});
 		}
 	})();
 	pendingWrites.add(p);
@@ -259,14 +413,16 @@ export async function trackRequest<T>(
 	ctx: RequestContext,
 	fn: (meta: CallMeta) => Promise<T>,
 	signal?: AbortSignal,
-	meta: CallMeta = newCallMeta()
+	meta: CallMeta = newCallMeta(),
+	opts: CaptureOptions = {}
 ): Promise<T> {
 	const handle = startRequest(ctx);
-	const cap = captureScopeFor();
+	opts.onStart?.(handle.id);
+	const cap = captureScopeFor(opts);
 	try {
 		const out = await runWithCapture(cap.scope, () => fn(meta));
 		finishRequest(handle, { status: 'ok', meta });
-		finalizeCapture(handle.id, cap, { status: 'ok', retries: meta.retries });
+		finalizeCapture(handle.id, ctx, cap, { status: 'ok', retries: meta.retries });
 		return out;
 	} catch (err) {
 		const cancelled = signal?.aborted || isAbortError(err);
@@ -280,38 +436,46 @@ export async function trackRequest<T>(
 		// Errors raised after a successful HTTP exchange (refusal, max_tokens, …) land on the last attempt.
 		if (!cancelled && cap.scope)
 			runWithCapture(cap.scope, () => noteAttemptError(messageOf(err), { onlyIfEmpty: true }));
-		finalizeCapture(handle.id, cap, { status, retries: meta.retries });
+		finalizeCapture(handle.id, ctx, cap, { status, retries: meta.retries });
 		throw err;
 	}
 }
 
 /** Wrap a client so every structured call / chat round is logged with `ctx`. */
-export function withRequestLog(client: LlmClient, ctx: RequestContext): LlmClient {
+export function withRequestLog(
+	client: LlmClient,
+	ctx: RequestContext,
+	opts: CaptureOptions = {}
+): LlmClient {
 	return {
 		structured: (req) =>
-			trackRequest(ctx, (meta) => client.structured({ ...req, meta }), req.signal, req.meta),
-		chat: (req) => trackRequest(ctx, (meta) => client.chat({ ...req, meta }), req.signal, req.meta)
+			trackRequest(ctx, (meta) => client.structured({ ...req, meta }), req.signal, req.meta, opts),
+		chat: (req) =>
+			trackRequest(ctx, (meta) => client.chat({ ...req, meta }), req.signal, req.meta, opts)
 	};
 }
 
 /** Log a provider connectivity check (a model listing; no tokens). Never throws if `fn` doesn't. */
 export async function trackProviderTest<R extends { ok: boolean; error?: string }>(
 	ctx: { providerId: string | null; providerLabel: string; providerKind: ProviderKind },
-	fn: () => Promise<R>
+	fn: () => Promise<R>,
+	opts: CaptureOptions = {}
 ): Promise<R> {
-	const handle = startRequest({ ...ctx, purpose: 'provider-test', model: '' });
-	const cap = captureScopeFor();
+	const full: RequestContext = { ...ctx, purpose: 'provider-test', model: '' };
+	const handle = startRequest(full);
+	opts.onStart?.(handle.id);
+	const cap = captureScopeFor(opts);
 	try {
 		const r = await runWithCapture(cap.scope, fn);
 		finishRequest(handle, {
 			status: r.ok ? 'ok' : 'error',
 			error: r.ok ? null : (r.error ?? null)
 		});
-		finalizeCapture(handle.id, cap, { status: r.ok ? 'ok' : 'error', retries: 0 });
+		finalizeCapture(handle.id, full, cap, { status: r.ok ? 'ok' : 'error', retries: 0 });
 		return r;
 	} catch (err) {
 		finishRequest(handle, { status: 'error', error: messageOf(err) });
-		finalizeCapture(handle.id, cap, { status: 'error', retries: 0 });
+		finalizeCapture(handle.id, full, cap, { status: 'error', retries: 0 });
 		throw err;
 	}
 }

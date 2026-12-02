@@ -247,6 +247,24 @@ pruneRequests(max?)         // keep newest EVALBOT_REQUEST_LOG_MAX (default 50 0
 - `payloads.ts`: `shouldKeep`, `storePayloads(requestId, exchanges, maxMB)`, `prunePayloads(maxBytes)`,
   `purgePayloads()`, `listPayloads(requestId): LlmPayload[]`, `payloadStats()`, `normalizeDiagnostics`.
   `requestLog.requestBundle(id)` builds the debug bundle.
+- **Self-diagnosis** (in memory only — no table, no migration): every finished request records a
+  `CaptureDecision` (`#lib/types`) in `captureDiagnostics.ts` — a ring buffer of the last 200 on `globalThis`
+  (`Symbol.for('evalbot.capture.decisions')`): requestId, purpose, provider kind/label, model, modeAtStart,
+  modeAtFinish, forced?, exchangesObserved, exchangesWithResponse, exchanges[] (host, status, responseBytes,
+  error flag — never paths, bodies or headers), decision `stored | dropped-off | dropped-rule | no-exchanges |
+error`, human-readable `reason`, stored, error, settleMs. When the mode was not off and the decision is
+  no-exchanges / error, one `console.warn('[capture] …')` line names purpose, provider kind, model and request
+  id. The capture AsyncLocalStorage is also a `globalThis` singleton (`Symbol.for('evalbot.capture.als')`), so
+  duplicated module instances (dev SSR / HMR) share scopes; `captureFetchStats()` counts captureFetch calls
+  inside / outside a scope. `trackRequest(ctx, fn, signal?, meta?, {forceCapture?, onStart?})`,
+  `withRequestLog(client, ctx, opts?)` and `trackProviderTest(ctx, fn, opts?)` take the same options
+  (`forceCapture` = capture this request as if mode were 'all', regardless of the saved mode).
+- `captureSelfTest.ts` `runCaptureSelfTest(providerId)`: one tiny `structured` call to the provider's first
+  exposed model via `clientFor` (cache id `capture-self-test`) + `withRequestLog` (purpose provider-test,
+  capture forced), or — with no exposed model — the model listing via `trackProviderTest`; waits for
+  `flushPayloadWrites()` and returns `CaptureSelfTestReport {ok (payloads stored), requestId, steps: {name, ok,
+detail}[]}` (saved mode, client created, HTTP exchange observed (count, host, status; or the in/out-of-scope
+  captureFetch counts), response body captured, payloads stored, model call result). Keys are scrubbed.
 
 Wired in: `engine/grading.ts` (purpose grade: judge, rubric, document, criterion), `engine/compile.ts`
 (compile: rubric, criterion), `engine/chat.ts` (chat: rubric; one row per round), provider
@@ -519,7 +537,11 @@ GET             /api/activity/summary       same filters (+ tzOffset minutes for
                                             cacheWriteTokens + cancelled; null token figures count as 0 in sums;
                                             labels are those of each group's most recent row.
 GET             /api/activity/events        SSE of ActivityEvent (insert + update of each request; heartbeat 15s)
-GET             /api/activity/[id]          → LlmRequestLog (with payloadCount) | 404
+GET             /api/activity/[id]          → LlmRequestLog (with payloadCount, + captureDecision: CaptureDecision | null
+                                            from the in-memory log) | 404
+GET             /api/activity/capture-log   → CaptureDecision[] (in memory, last 200, newest first)
+POST            /api/diagnostics/capture-test {providerId} → CaptureSelfTestReport (one real call, capture forced on
+                                            for that request only; saved mode unchanged) | 404
 GET             /api/activity/[id]/payloads → LlmPayload[] (decompressed, by attempt) | 404 if the request is unknown
 GET             /api/activity/[id]/bundle   → attachment `evalbot-request-<id>.json`: {exportedAt, app: {name, version},
                                             request: LlmRequestLog, payloads: LlmPayload[], provider: {id, kind, label,
@@ -545,5 +567,7 @@ results, rationale, evidence quotes with page & verified badge, regrade buttons)
 (truss-chat; streaming; proposals rendered as diff cards with Accept/Reject; clarifying questions as
 quick replies). `/settings`: providers CRUD (kind, base URL, key, test/connect, choose exposed models), judges CRUD
 (provider + exposed model, persona, enable, duplicate), per-provider max concurrency,
-assistant (provider + exposed model, temperature, system prompt with presets), concurrency. Live updates via `EventSource` to `/api/rubrics/[id]/events`.
+assistant (provider + exposed model, temperature, system prompt with presets), concurrency, diagnostics (capture
+mode, storage cap, purge, capture self-test with a step list, recent capture decisions). The Activity request
+dialog shows the capture decision's reason when nothing was captured. Live updates via `EventSource` to `/api/rubrics/[id]/events`.
 Client helpers in `src/lib/client/` (`api.ts` typed fetch wrappers, `live.svelte.ts` SSE store).

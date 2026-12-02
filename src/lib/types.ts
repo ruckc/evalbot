@@ -511,6 +511,47 @@ export interface LlmRequestLog {
 	rubricName?: string | null;
 	documentName?: string | null;
 	criterionTitle?: string | null;
+	/**
+	 * Why payloads were (not) captured for this request — from the in-memory capture decision log
+	 * (GET /api/activity/[id] only; absent/null once it fell out of the buffer or after a restart).
+	 */
+	captureDecision?: CaptureDecision | null;
+}
+
+/** Outcome of payload capture for one finished request (in-memory diagnostics, never persisted). */
+export interface CaptureDecision {
+	requestId: string;
+	/** When the decision was made (ISO). */
+	at: string;
+	purpose: LlmPurpose;
+	providerKind: ProviderKind;
+	providerLabel: string;
+	model: string;
+	modeAtStart: DiagnosticsSettings['capturePayloads'];
+	modeAtFinish: DiagnosticsSettings['capturePayloads'];
+	/** Capture was forced on for this request (capture self-test), regardless of the saved mode. */
+	forced?: boolean;
+	/** HTTP exchanges recorded by the capture fetch. */
+	exchangesObserved: number;
+	/** Of those, how many got an HTTP response (status known). */
+	exchangesWithResponse: number;
+	/** Host + status per exchange (no paths, bodies or headers). */
+	exchanges?: { host: string; status: number | null; responseBytes: number; error: boolean }[];
+	decision: 'stored' | 'dropped-off' | 'dropped-rule' | 'no-exchanges' | 'error';
+	/** Human-readable explanation. */
+	reason: string;
+	/** Exchanges stored. */
+	stored: number;
+	error: string | null;
+	/** Time spent waiting for response bodies to finish. */
+	settleMs: number;
+}
+
+/** POST /api/diagnostics/capture-test result. */
+export interface CaptureSelfTestReport {
+	ok: boolean;
+	requestId: string | null;
+	steps: { name: string; ok: boolean; detail: string }[];
 }
 
 export interface UsageTotals {

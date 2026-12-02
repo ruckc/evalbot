@@ -51,7 +51,44 @@ export interface CaptureScope {
 	nextReason: PayloadReason | null;
 }
 
-const als = new AsyncLocalStorage<CaptureScope>();
+// Singletons on globalThis (like db.ts): if the module is ever loaded twice (dev-mode SSR module graph,
+// HMR), every copy must share one AsyncLocalStorage — otherwise a scope entered through one copy is
+// invisible to the captureFetch of another and nothing is captured.
+const ALS_KEY = Symbol.for('evalbot.capture.als');
+const STATS_KEY = Symbol.for('evalbot.capture.fetchStats');
+
+/** How often a captureFetch ran inside / outside a capture scope since start (diagnostics). */
+export interface CaptureFetchStats {
+	inScope: number;
+	outOfScope: number;
+}
+
+type G = typeof globalThis & {
+	[ALS_KEY]?: AsyncLocalStorage<CaptureScope>;
+	[STATS_KEY]?: CaptureFetchStats;
+};
+
+function sharedAls(): AsyncLocalStorage<CaptureScope> {
+	const g = globalThis as G;
+	return (g[ALS_KEY] ??= new AsyncLocalStorage<CaptureScope>());
+}
+
+function sharedStats(): CaptureFetchStats {
+	const g = globalThis as G;
+	return (g[STATS_KEY] ??= { inScope: 0, outOfScope: 0 });
+}
+
+const als = sharedAls();
+
+/** The process-wide AsyncLocalStorage behind capture scopes (exported for tests). */
+export function captureStorage(): AsyncLocalStorage<CaptureScope> {
+	return als;
+}
+
+/** A snapshot of the captureFetch call counters. */
+export function captureFetchStats(): CaptureFetchStats {
+	return { ...sharedStats() };
+}
 
 export function newCaptureScope(): CaptureScope {
 	return { exchanges: [], nextReason: null };
@@ -273,7 +310,12 @@ export function captureFetch(opts: CaptureFetchOptions = {}): FetchFn {
 			init = { ...init, dispatcher: noTimeoutDispatcher } as RequestInit;
 		}
 		const scope = als.getStore();
-		if (!scope) return globalThis.fetch(input, init);
+		const stats = sharedStats();
+		if (!scope) {
+			stats.outOfScope++;
+			return globalThis.fetch(input, init);
+		}
+		stats.inScope++;
 		let ex: CapturedExchange | null;
 		let settle: () => void = () => {};
 		const t0 = performance.now();
