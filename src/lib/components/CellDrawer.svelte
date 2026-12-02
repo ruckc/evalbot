@@ -15,13 +15,13 @@
 	} from '@ruckc/truss-ui';
 	import { Markdown } from '@ruckc/truss-markdown';
 	import { api, errorMessage } from '#lib/client/api';
+	import { gradeStaleReason } from '#lib/client/cells';
 	import { fmtScore } from '#lib/client/criteria';
 	import {
 		evidenceFile,
 		evidenceHref,
 		evidenceLabel,
 		filesOf,
-		gradeContentOutdated,
 		textViewerHref
 	} from '#lib/client/documents';
 	import type { RubricLive } from '#lib/client/live.svelte';
@@ -33,13 +33,26 @@
 		open = $bindable(false),
 		live,
 		documentId,
-		criterionId
+		criterionId,
+		judgeId = null
 	}: {
 		open?: boolean;
 		live: RubricLive;
 		documentId: string | null;
 		criterionId: string | null;
+		/** Judge to scroll to and highlight when the drawer opens. */
+		judgeId?: string | null;
 	} = $props();
+
+	let body = $state<HTMLDivElement>();
+	// Scroll to the requested judge's grade once the drawer is open and rendered.
+	$effect(() => {
+		if (!open || !judgeId || !body) return;
+		const el = body.querySelector<HTMLElement>(`[data-judge="${CSS.escape(judgeId)}"]`);
+		if (!el) return;
+		const t = setTimeout(() => el.scrollIntoView({ block: 'start', behavior: 'smooth' }), 60);
+		return () => clearTimeout(t);
+	});
 
 	const doc = $derived<EvalDocument | undefined>(
 		live.documents.find((d) => d.id === documentId) ??
@@ -84,15 +97,7 @@
 
 	/** Why this judge's grade is outdated, or null when current. */
 	function staleReason(g: Grade): string | null {
-		if (g.status !== 'done') return null;
-		if (criterion && g.criterionHash !== criterion.hash)
-			return 'The criterion changed since grading';
-		const j = judgeOf(g.judgeId);
-		if (j && g.judgeHash !== j.configHash)
-			return "The judge's model, temperature or persona changed since grading";
-		if (gradeContentOutdated(g, doc))
-			return "The submission's files changed since grading (files added, removed or reprocessed)";
-		return null;
+		return gradeStaleReason(g, criterion, judgeOf(g.judgeId), doc);
 	}
 
 	function subtitle(g: Grade) {
@@ -129,7 +134,7 @@
 			{/snippet}
 		</EmptyState>
 	{:else}
-		<div class="stack">
+		<div class="stack" bind:this={body}>
 			<div class="summary">
 				<DescriptionList
 					layout="inline"
@@ -159,106 +164,114 @@
 			</div>
 
 			{#each grades as g (g.id)}
-				<Panel title={live.judgeLabel(g.judgeId)} subtitle={subtitle(g)} collapsible>
-					{#snippet actions()}
-						{@const j = judgeOf(g.judgeId)}
-						{@const reason = staleReason(g)}
-						{#if j?.persona}
-							<Tag
-								size="sm"
-								variant="outlined"
-								intent={stanceIntent[j.persona.stance]}
-								title={j.persona.role || undefined}
+				<div class="judge" data-judge={g.judgeId} data-focus={g.judgeId === judgeId || undefined}>
+					<Panel title={live.judgeLabel(g.judgeId)} subtitle={subtitle(g)} collapsible>
+						{#snippet actions()}
+							{@const j = judgeOf(g.judgeId)}
+							{@const reason = staleReason(g)}
+							{#if j?.persona}
+								<Tag
+									size="sm"
+									variant="outlined"
+									intent={stanceIntent[j.persona.stance]}
+									title={j.persona.role || undefined}
+								>
+									{stanceLabel(j.persona.stance)}
+								</Tag>
+							{/if}
+							{#if reason}
+								<Tag size="sm" intent="warning" icon="history" title={reason}>Outdated</Tag>
+							{/if}
+							<Badge
+								status={g.status}
+								statusMap={{
+									queued: 'neutral',
+									running: 'primary',
+									done: 'success',
+									error: 'danger'
+								}}
+								dot
 							>
-								{stanceLabel(j.persona.stance)}
-							</Tag>
-						{/if}
-						{#if reason}
-							<Tag size="sm" intent="warning" icon="history" title={reason}>Outdated</Tag>
-						{/if}
-						<Badge
-							status={g.status}
-							statusMap={{
-								queued: 'neutral',
-								running: 'primary',
-								done: 'success',
-								error: 'danger'
-							}}
-							dot
-						>
-							{g.status}
-						</Badge>
-					{/snippet}
-					<div class="grade">
-						{#if g.error}
-							<Callout intent="danger" title="Grading error">{g.error}</Callout>
-						{/if}
-						{#if g.summary}
-							<div class="md"><Markdown text={g.summary} headingOffset={3} /></div>
-						{/if}
-						{#each g.measureResults as mr (mr.measureId)}
-							{@const m = measureFor(mr.measureId)}
-							<section class="measure">
-								<div class="mq">
-									<span>{m?.question ?? 'Direct criterion score'}</span>
-									<Tag
-										size="sm"
-										intent={m && mr.value >= m.maxValue
-											? 'success'
-											: mr.value === 0
-												? 'danger'
-												: 'warning'}
-									>
-										{mr.value}{m ? ` / ${m.maxValue}` : ''}
-									</Tag>
-								</div>
-								{#if mr.rationale}
-									<div class="md"><Markdown text={mr.rationale} headingOffset={3} /></div>
+								{g.status}
+							</Badge>
+						{/snippet}
+						<div class="grade">
+							{#if g.error}
+								{#if g.error === 'Cancelled'}
+									<Callout intent="neutral" icon="ban" title="Cancelled">
+										Grading was cancelled before this judge finished.
+									</Callout>
+								{:else}
+									<Callout intent="danger" title="Grading error">{g.error}</Callout>
 								{/if}
-								{#if mr.evidence.length}
-									<ul class="evidence">
-										{#each mr.evidence as ev, i (i)}
-											{@const href = evidenceHref(doc, ev)}
-											{@const where = evidenceLabel(doc, ev)}
-											{@const isDocx = evidenceFile(doc, ev.file)?.kind === 'docx'}
-											<li>
-												<blockquote>{ev.quote}</blockquote>
-												<div class="evmeta">
-													{#if href}
-														<!-- eslint-disable svelte/no-navigation-without-resolve -- API file URL, not an app route -->
-														<!-- A plain click opens the in-app viewer; middle/ctrl-click opens the file in a new tab. -->
-														<a
-															class="evlink"
-															{href}
-															target="_blank"
-															rel="noopener"
-															title={`Show ${where} in the document viewer${isDocx ? ' (extracted text)' : ''} — Ctrl+click opens it in a new tab`}
-															onclick={inViewer(() => doc && showEvidence(doc, ev))}
-														>
-															<Icon name="eye" size={12} />
-															<span>{where}</span>
-														</a>
-														<!-- eslint-enable svelte/no-navigation-without-resolve -->
-													{:else}
-														<Tag size="sm" variant="outlined" icon="file">{where}</Tag>
-													{/if}
-													{#if ev.verified}
-														<Tag size="sm" intent="success" icon="success">Verified</Tag>
-													{:else}
-														<Tag size="sm" intent="warning" icon="warning">Unverified quote</Tag>
-													{/if}
-												</div>
-											</li>
-										{/each}
-									</ul>
-								{/if}
-							</section>
-						{/each}
-						{#if g.status === 'done' && g.measureResults.length === 0 && !g.summary}
-							<Text tone="muted" size="sm">No details recorded.</Text>
-						{/if}
-					</div>
-				</Panel>
+							{/if}
+							{#if g.summary}
+								<div class="md"><Markdown text={g.summary} headingOffset={3} /></div>
+							{/if}
+							{#each g.measureResults as mr (mr.measureId)}
+								{@const m = measureFor(mr.measureId)}
+								<section class="measure">
+									<div class="mq">
+										<span>{m?.question ?? 'Direct criterion score'}</span>
+										<Tag
+											size="sm"
+											intent={m && mr.value >= m.maxValue
+												? 'success'
+												: mr.value === 0
+													? 'danger'
+													: 'warning'}
+										>
+											{mr.value}{m ? ` / ${m.maxValue}` : ''}
+										</Tag>
+									</div>
+									{#if mr.rationale}
+										<div class="md"><Markdown text={mr.rationale} headingOffset={3} /></div>
+									{/if}
+									{#if mr.evidence.length}
+										<ul class="evidence">
+											{#each mr.evidence as ev, i (i)}
+												{@const href = evidenceHref(doc, ev)}
+												{@const where = evidenceLabel(doc, ev)}
+												{@const isDocx = evidenceFile(doc, ev.file)?.kind === 'docx'}
+												<li>
+													<blockquote>{ev.quote}</blockquote>
+													<div class="evmeta">
+														{#if href}
+															<!-- eslint-disable svelte/no-navigation-without-resolve -- API file URL, not an app route -->
+															<!-- A plain click opens the in-app viewer; middle/ctrl-click opens the file in a new tab. -->
+															<a
+																class="evlink"
+																{href}
+																target="_blank"
+																rel="noopener"
+																title={`Show ${where} in the document viewer${isDocx ? ' (extracted text)' : ''} — Ctrl+click opens it in a new tab`}
+																onclick={inViewer(() => doc && showEvidence(doc, ev))}
+															>
+																<Icon name="eye" size={12} />
+																<span>{where}</span>
+															</a>
+															<!-- eslint-enable svelte/no-navigation-without-resolve -->
+														{:else}
+															<Tag size="sm" variant="outlined" icon="file">{where}</Tag>
+														{/if}
+														{#if ev.verified}
+															<Tag size="sm" intent="success" icon="success">Verified</Tag>
+														{:else}
+															<Tag size="sm" intent="warning" icon="warning">Unverified quote</Tag>
+														{/if}
+													</div>
+												</li>
+											{/each}
+										</ul>
+									{/if}
+								</section>
+							{/each}
+							{#if g.status === 'done' && g.measureResults.length === 0 && !g.summary}
+								<Text tone="muted" size="sm">No details recorded.</Text>
+							{/if}
+						</div>
+					</Panel>
+				</div>
 			{/each}
 		</div>
 	{/if}
@@ -299,6 +312,13 @@
 </Drawer>
 
 <style>
+	.judge {
+		border-radius: var(--tr-radius-md, 8px);
+		scroll-margin-top: var(--tr-space-2);
+	}
+	.judge[data-focus] {
+		box-shadow: 0 0 0 2px var(--tr-primary);
+	}
 	.stack {
 		display: flex;
 		flex-direction: column;

@@ -8,8 +8,10 @@
 		MenuButton,
 		Panel,
 		ProgressBar,
+		SegmentedControl,
 		Spinner,
 		Table,
+		Tabs,
 		Tag,
 		Toolbar,
 		Tooltip,
@@ -23,10 +25,19 @@
 	import { resolve } from '$app/paths';
 	import CellDrawer from '#lib/components/CellDrawer.svelte';
 	import AddFilesDialog from '#lib/components/submissions/AddFilesDialog.svelte';
+	import JudgeLegend from '#lib/components/submissions/JudgeLegend.svelte';
+	import SubmissionJudges from '#lib/components/submissions/SubmissionJudges.svelte';
+	import SummaryCell from '#lib/components/submissions/SummaryCell.svelte';
 	import SubmissionFiles from '#lib/components/submissions/SubmissionFiles.svelte';
 	import SubmissionUpload from '#lib/components/submissions/SubmissionUpload.svelte';
 	import TextViewerDialog from '#lib/components/submissions/TextViewerDialog.svelte';
 	import { api, errorMessage } from '#lib/client/api';
+	import {
+		cellJudges,
+		effectiveLeafWeights,
+		shortJudgeLabels,
+		type JudgeCell
+	} from '#lib/client/cells';
 	import { fmtScore, leaves } from '#lib/client/criteria';
 	import {
 		NO_SOURCE,
@@ -42,9 +53,9 @@
 	import { downloadUrl } from '#lib/client/download';
 	import type {
 		CellAggregate,
+		Criterion,
 		DocumentFile,
 		EvalDocument,
-		Grade,
 		PublicJudgeConfig
 	} from '#lib/types';
 
@@ -355,43 +366,91 @@
 		if (fileId) expanded.add(d.id);
 		viewText(d, fileId, p);
 		// Drop the deep-link params so a reload doesn't reopen the viewer.
-		void replaceState(resolve('/rubrics/[id]/submissions', { id: live.id }), {});
+		const u = new URL(page.url.href);
+		for (const k of ['view', 'file', 'page']) u.searchParams.delete(k);
+		// eslint-disable-next-line svelte/no-navigation-without-resolve -- the current (already resolved) URL, minus the deep-link params
+		void replaceState(u, {});
 	});
+
+	const weights = $derived(effectiveLeafWeights(m?.criteria ?? []));
+	const shortLabels = $derived(shortJudgeLabels(enabledJudges));
+
+	/** Per cell: one entry per judge with its state (done / outdated / pending / error / cancelled / missing). */
+	const rowsIndex = $derived.by(() => {
+		const idx: Record<string, JudgeCell[]> = {};
+		for (const d of docs)
+			for (const c of cols) {
+				const key = `${d.id}|${c.criterion.id}`;
+				idx[key] = cellJudges(cellIndex[key], enabledJudges, c.criterion, d);
+			}
+		return idx;
+	});
+
+	/** "Claude · SME — Technical SME, Skeptical" */
+	function judgeTitle(j: PublicJudgeConfig) {
+		const base = `${j.label} (${j.providerLabel} · ${j.model})`;
+		if (!j.persona) return base;
+		return `${base} — ${personaShortName(j.persona)}, ${stanceLabel(j.persona.stance)}`;
+	}
+
+	// ---------- view: Summary | Per judge (URL ?judges=per, remembered in localStorage) ----------
+
+	const VIEW_KEY = 'evalbot.submissions.judgesView';
+	type JudgesView = 'summary' | 'per';
+	function initialView(): JudgesView {
+		if (page.url.searchParams.get('judges') === 'per') return 'per';
+		if (page.url.searchParams.get('judges') === 'summary') return 'summary';
+		try {
+			return localStorage.getItem(VIEW_KEY) === 'per' ? 'per' : 'summary';
+		} catch {
+			return 'summary';
+		}
+	}
+	let judgesView = $state<JudgesView>(initialView());
+	const perJudge = $derived(judgesView === 'per' && enabledJudges.length > 0);
+
+	function setView(v: string) {
+		judgesView = v === 'per' ? 'per' : 'summary';
+		try {
+			localStorage.setItem(VIEW_KEY, judgesView);
+		} catch {
+			// storage unavailable: the URL still carries the choice
+		}
+		const u = new URL(page.url.href);
+		if (judgesView === 'per') u.searchParams.set('judges', 'per');
+		else u.searchParams.delete('judges');
+		// eslint-disable-next-line svelte/no-navigation-without-resolve -- the current (already resolved) URL with the view param
+		void replaceState(u, page.state);
+	}
+
+	// ---------- expanded rows: Judges | Files (one choice for the whole page session) ----------
+
+	let detailTab = $state<'judges' | 'files' | null>(null);
+	function tabFor(d: EvalDocument): 'judges' | 'files' {
+		if (detailTab) return detailTab;
+		return m?.cells.some((c) => c.documentId === d.id && c.grades.length > 0) ? 'judges' : 'files';
+	}
 
 	// ---------- cells ----------
 
 	let drawerOpen = $state(false);
-	let sel = $state<{ doc: string; crit: string } | null>(null);
+	let sel = $state<{ doc: string; crit: string; judge?: string } | null>(null);
 
-	function open(doc: string, crit: string) {
-		sel = { doc, crit };
+	function open(doc: string, crit: string, judge?: string) {
+		sel = { doc, crit, judge };
 		drawerOpen = true;
 	}
 
-	const judgeById = $derived(
-		new Map<string, PublicJudgeConfig>((m?.judges ?? live.judges).map((j) => [j.id, j]))
-	);
-
-	function chipIntent(g: Grade, hash: string) {
-		if (g.status === 'error') return 'danger';
-		if (g.status === 'queued' || g.status === 'running') return 'primary';
-		if (g.criterionHash !== hash) return 'warning';
-		const j = judgeById.get(g.judgeId);
-		if (g.status === 'done' && j && g.judgeHash !== j.configHash) return 'warning';
-		return 'neutral';
-	}
-
-	/** "Claude · SME — Technical SME, Skeptical" */
-	function judgeTitle(id: string) {
-		const j = judgeById.get(id);
-		if (!j?.persona) return live.judgeLabel(id);
-		return `${j.label} — ${personaShortName(j.persona)}, ${stanceLabel(j.persona.stance)}`;
-	}
-
-	function initials(label: string) {
-		const parts = label.split(/[\s\-_]+/).filter(Boolean);
-		return (parts.length > 1 ? parts[0][0] + parts[1][0] : label.slice(0, 2)).toUpperCase();
-	}
+	const fmtJudgeScore = (r: JudgeCell | undefined) =>
+		r && (r.state === 'done' || r.state === 'outdated') ? fmtScore(r.grade?.score) : '—';
+	const stateWord: Record<JudgeCell['state'], string> = {
+		done: 'graded',
+		outdated: 'outdated',
+		pending: 'pending',
+		error: 'failed',
+		cancelled: 'cancelled',
+		missing: 'not graded'
+	};
 
 	function heat(n: number | null) {
 		if (n === null) return undefined;
@@ -443,6 +502,16 @@
 				Upload
 			</Button>
 		{/if}
+		<SegmentedControl
+			label="Judges view"
+			size="sm"
+			value={judgesView}
+			options={[
+				{ value: 'summary', label: 'Summary', icon: 'grid' },
+				{ value: 'per', label: 'Per judge', icon: 'columns' }
+			]}
+			onchange={setView}
+		/>
 		<MenuButton
 			label="Export"
 			icon="download"
@@ -526,55 +595,64 @@
 			{/each}
 		</dl>
 
-		<div class="legend" aria-label="Legend">
-			<span><Icon name="history" size={14} /> outdated</span>
-			<span><Icon name="warning" size={14} /> judges disagree</span>
-			<span><Spinner size={12} /> pending</span>
-			<span><Icon name="error" size={14} /> error</span>
-			{#if enabledJudges.length > 1}
-				{#each enabledJudges as j (j.id)}
-					<span>
-						<Tag size="sm" variant="outlined">{initials(j.label)}</Tag>
-						{j.label}
-						{#if j.persona}· {personaShortName(j.persona)} ({stanceLabel(j.persona.stance)}){/if}
-					</span>
-				{/each}
-			{/if}
-		</div>
+		<JudgeLegend
+			judges={enabledJudges}
+			short={perJudge ? shortLabels : undefined}
+			strip={!perJudge}
+		/>
 
 		<Table
-			class="matrix"
+			class={perJudge ? 'matrix perjudge' : 'matrix'}
 			dense
 			borders="all"
-			stickyHeader
+			stickyHeader={!perJudge}
 			stickyFirstColumn
 			maxHeight="max(24rem, calc(100dvh - 20rem))"
 			aria-label="Submissions and results"
-			columns={[
-				{ header: 'Submission', width: 'min(21rem, 62vw)' },
-				...cols.map((c) => ({
-					header: c.criterion.title,
-					align: 'center' as const,
-					width: '8.5rem'
-				})),
-				{ header: 'Total', align: 'end' as const, width: '6rem' }
-			]}
+			columns={perJudge
+				? undefined
+				: [
+						{ header: 'Submission', width: 'min(21rem, 62vw)' },
+						...cols.map((c) => ({
+							header: c.criterion.title,
+							align: 'center' as const,
+							width: '8.5rem'
+						})),
+						{ header: 'Total', align: 'end' as const, width: '6rem' }
+					]}
 		>
 			{#snippet head(col, i)}
 				{#if i === 0 || i === cols.length + 1}
 					{typeof col.header === 'string' ? col.header : ''}
 				{:else}
-					{@const c = cols[i - 1]}
-					<Tooltip
-						text={`${[...c.path, c.criterion.title].join(' › ')} · weight ${c.criterion.weight} · scale ${c.criterion.scaleMin}–${c.criterion.scaleMax}`}
-					>
-						<span class="colhead">
-							{c.criterion.title}
-							{#if c.criterion.compileStatus === 'stale'}<Icon name="warning" size={12} />{/if}
-						</span>
-					</Tooltip>
+					{@render critHead(cols[i - 1])}
 				{/if}
 			{/snippet}
+			{#if perJudge}
+				<tr class="ghead">
+					<th scope="col" class="corner">Submission</th>
+					{#each cols as c (c.criterion.id)}
+						<th scope="colgroup" colspan={enabledJudges.length + 1} class="group">
+							{@render critHead(c)}
+						</th>
+					{/each}
+					<th scope="col" class="corner-end">Total</th>
+				</tr>
+				<tr class="jhead">
+					<td class="corner" aria-hidden="true"></td>
+					{#each cols as c (c.criterion.id)}
+						{#each enabledJudges as j (j.id)}
+							<th scope="col" class="jcol">
+								<Tooltip text={judgeTitle(j)}>
+									<span class="jcode" aria-label={j.label}>{shortLabels.get(j.id)}</span>
+								</Tooltip>
+							</th>
+						{/each}
+						<th scope="col" class="jcol meancol">Mean</th>
+					{/each}
+					<td aria-hidden="true"></td>
+				</tr>
+			{/if}
 			{#each docs as d (d.id)}
 				{@const t = totals[d.id]}
 				{@const st = docState[d.id] ?? { pending: 0, outdated: false }}
@@ -671,47 +749,61 @@
 						</div>
 					</th>
 					{#each cols as c (c.criterion.id)}
-						{@const cell = cellIndex[`${d.id}|${c.criterion.id}`]}
-						<td class="cellwrap">
-							<button
-								type="button"
-								class="cell"
-								data-heat={heat(cell?.meanNormalized ?? null)}
-								aria-label={`${d.filename}, ${c.criterion.title}: ${cell?.meanScore === null || !cell ? 'not graded' : fmtScore(cell.meanScore)}`}
-								onclick={() => open(d.id, c.criterion.id)}
-							>
-								<span class="score">
+						{@const key = `${d.id}|${c.criterion.id}`}
+						{@const cell = cellIndex[key]}
+						{@const jrows = rowsIndex[key] ?? []}
+						{#if perJudge}
+							{#each enabledJudges as j (j.id)}
+								{@const r = jrows.find((x) => x.judgeId === j.id)}
+								<td class="jcell">
+									<button
+										type="button"
+										class="jbtn"
+										data-state={r?.state ?? 'missing'}
+										aria-label={`${d.filename}, ${c.criterion.title}, ${j.label}: ${fmtJudgeScore(r)}, ${stateWord[r?.state ?? 'missing']}`}
+										title={r?.note ?? undefined}
+										onclick={() => open(d.id, c.criterion.id, j.id)}
+									>
+										{fmtJudgeScore(r)}
+										{#if r?.state === 'pending'}<Spinner size={10} />
+										{:else if r?.state === 'outdated'}<span class="ico warn">
+												<Icon name="history" size={10} />
+											</span>
+										{:else if r?.state === 'error'}<span class="ico err">
+												<Icon name="error" size={10} />
+											</span>
+										{:else if r?.state === 'cancelled'}<span class="ico muted">
+												<Icon name="ban" size={10} />
+											</span>
+										{/if}
+									</button>
+								</td>
+							{/each}
+							<td class="jcell meancell">
+								<button
+									type="button"
+									class="jbtn mean"
+									data-heat={heat(cell?.meanNormalized ?? null)}
+									aria-label={`${d.filename}, ${c.criterion.title}: mean ${fmtScore(cell?.meanScore)}${cell?.disagreement ? ', judges disagree' : ''}`}
+									onclick={() => open(d.id, c.criterion.id)}
+								>
 									{fmtScore(cell?.meanScore)}
-									{#if cell?.pending}<Spinner size={12} label="Pending" />{/if}
-									{#if cell?.stale}<Icon name="history" size={12} title="Outdated" />{/if}
-									{#if cell?.disagreement}<Icon
-											name="warning"
-											size={12}
-											title="Judges disagree"
-										/>{/if}
-									{#if cell?.grades.some((g) => g.status === 'error')}<Icon
-											name="error"
-											size={12}
-											title="Error"
-										/>{/if}
-								</span>
-								{#if cell && cell.grades.length > 1}
-									<span class="chips">
-										{#each cell.grades as g (g.id)}
-											<Tag
-												size="sm"
-												variant="outlined"
-												intent={chipIntent(g, c.criterion.hash)}
-												title={judgeTitle(g.judgeId)}
-											>
-												{initials(live.judgeLabel(g.judgeId))}
-												{g.status === 'done' ? fmtScore(g.score) : g.status === 'error' ? '!' : '…'}
-											</Tag>
-										{/each}
-									</span>
-								{/if}
-							</button>
-						</td>
+									{#if cell?.disagreement}<span class="ico warn">
+											<Icon name="warning" size={10} />
+										</span>{/if}
+								</button>
+							</td>
+						{:else}
+							<td class="cellwrap">
+								<SummaryCell
+									{cell}
+									rows={jrows}
+									criterion={c.criterion}
+									name={`${d.filename}, ${c.criterion.title}`}
+									onopen={() => open(d.id, c.criterion.id)}
+								/>
+							</td>
+						{/if}
 					{/each}
 					<td class="total">
 						{#if t?.total !== null && t?.total !== undefined}
@@ -722,22 +814,49 @@
 				</tr>
 				{#if isOpen}
 					<tr class="detail" id={`files-${d.id}`}>
-						<td colspan={cols.length + 2}>
+						<td colspan={perJudge ? cols.length * (enabledJudges.length + 1) + 2 : cols.length + 2}>
 							<div class="detailin">
-								<SubmissionFiles
-									doc={d}
-									outdated={st.outdated && !st.pending}
-									reprocessing={rb === 'reprocess'}
-									regrading={rb === 'grade'}
-									onviewtext={(fileId?: string) => viewText(d, fileId)}
-									onadd={() => (addTarget = d)}
-									onreprocess={() => reprocess(d)}
-									onregrade={() => gradeDoc(d, true)}
-									onchanged={(doc: EvalDocument) => {
-										putDoc(doc);
-										expanded.add(doc.id);
-									}}
-								/>
+								<Tabs
+									label={`Details of ${d.filename}`}
+									value={tabFor(d)}
+									onchange={(v: string) => (detailTab = v === 'files' ? 'files' : 'judges')}
+									tabs={[
+										{ id: 'judges', label: 'Judges', icon: 'users' },
+										{ id: 'files', label: `Files (${filesOf(d).length})`, icon: 'file' }
+									]}
+								>
+									{#snippet panel(tab: string)}
+										<div class="tabpanel">
+											{#if tab === 'judges'}
+												<SubmissionJudges
+													doc={d}
+													{cols}
+													cell={(docId: string, critId: string) => cellIndex[`${docId}|${critId}`]}
+													judges={enabledJudges}
+													{weights}
+													total={t}
+													disagreementThreshold={live.disagreementThreshold}
+													onopen={(critId: string, judgeId?: string) => open(d.id, critId, judgeId)}
+												/>
+											{:else}
+												<SubmissionFiles
+													doc={d}
+													outdated={st.outdated && !st.pending}
+													reprocessing={rb === 'reprocess'}
+													regrading={rb === 'grade'}
+													onviewtext={(fileId?: string) => viewText(d, fileId)}
+													onadd={() => (addTarget = d)}
+													onreprocess={() => reprocess(d)}
+													onregrade={() => gradeDoc(d, true)}
+													onchanged={(doc: EvalDocument) => {
+														putDoc(doc);
+														expanded.add(doc.id);
+													}}
+												/>
+											{/if}
+										</div>
+									{/snippet}
+								</Tabs>
 							</div>
 						</td>
 					</tr>
@@ -749,6 +868,17 @@
 		</span>
 	{/if}
 </div>
+
+{#snippet critHead(c: { criterion: Criterion; path: string[] })}
+	<Tooltip
+		text={`${[...c.path, c.criterion.title].join(' › ')} · weight ${c.criterion.weight} · scale ${c.criterion.scaleMin}–${c.criterion.scaleMax}`}
+	>
+		<span class="colhead">
+			{c.criterion.title}
+			{#if c.criterion.compileStatus === 'stale'}<Icon name="warning" size={12} />{/if}
+		</span>
+	</Tooltip>
+{/snippet}
 
 <TextViewerDialog request={textReq} />
 <AddFilesDialog
@@ -764,6 +894,7 @@
 	{live}
 	documentId={sel?.doc ?? null}
 	criterionId={sel?.crit ?? null}
+	judgeId={sel?.judge ?? null}
 />
 
 <style>
@@ -811,18 +942,6 @@
 		font-size: var(--tr-text-lg, 1.125rem);
 		font-weight: 600;
 		font-variant-numeric: tabular-nums;
-	}
-	.legend {
-		display: flex;
-		flex-wrap: wrap;
-		gap: var(--tr-space-1) var(--tr-space-4);
-		font-size: var(--tr-text-xs);
-		color: var(--tr-on-surface-variant);
-	}
-	.legend span {
-		display: inline-flex;
-		align-items: center;
-		gap: var(--tr-space-1);
 	}
 	/* The matrix frame scrolls sideways; the expanded row's content stays in view (container width). */
 	.stack :global(.matrix) {
@@ -915,52 +1034,117 @@
 	.cellwrap {
 		padding: 0 !important;
 	}
-	.cell {
+	/* Per-judge view: two header rows (criterion groups, then judges) pinned while scrolling. */
+	.stack :global(.matrix.perjudge tr.ghead > *) {
+		position: sticky;
+		top: 0;
+		z-index: 2;
+		height: 26px;
+		background: var(--tr-surface-container);
+		color: var(--tr-on-surface-variant);
+		font-size: var(--tr-text-sm);
+		font-weight: 600;
+		white-space: nowrap;
+	}
+	.stack :global(.matrix.perjudge tr.jhead > *) {
+		position: sticky;
+		top: 26px;
+		z-index: 2;
+		height: 22px;
+		background: var(--tr-surface-container);
+		color: var(--tr-on-surface-variant);
+		font-size: var(--tr-text-xs);
+		font-weight: 600;
+		border-bottom: 1px solid var(--tr-outline-variant);
+	}
+	.stack :global(.matrix.perjudge tr.ghead > :first-child),
+	.stack :global(.matrix.perjudge tr.jhead > :first-child) {
+		z-index: 3;
+		text-align: start;
+		min-width: min(21rem, 62vw);
+		width: min(21rem, 62vw);
+	}
+	.group {
+		text-align: center;
+	}
+	.corner-end {
+		text-align: end;
+		min-width: 6rem;
+	}
+	.jcol {
+		min-width: 2.4rem;
+		padding: 0 2px !important;
+		text-align: center;
+	}
+	.jcode {
+		letter-spacing: 0.02em;
+	}
+	.meancol {
+		min-width: 3rem;
+	}
+	.jcell {
+		padding: 0 !important;
+	}
+	.jbtn {
 		all: unset;
 		box-sizing: border-box;
 		width: 100%;
 		min-height: var(--tr-row-h, 32px);
-		padding: var(--tr-space-1);
-		display: flex;
-		flex-direction: column;
+		padding: 0 2px;
+		display: inline-flex;
 		align-items: center;
 		justify-content: center;
 		gap: 2px;
 		cursor: pointer;
+		font-variant-numeric: tabular-nums;
+		font-size: var(--tr-text-sm);
 	}
-	.cell:hover {
+	.jbtn:hover {
 		background: var(--tr-surface-container-high);
 	}
-	.cell:focus-visible {
+	.jbtn:focus-visible {
 		box-shadow: var(--tr-focus-ring-inset);
 	}
-	.cell[data-heat='hi'] {
+	.jbtn[data-state='missing'],
+	.jbtn[data-state='cancelled'] {
+		color: var(--tr-on-surface-variant);
+	}
+	.jbtn.mean {
+		font-weight: 600;
+	}
+	.jbtn.mean[data-heat='hi'] {
 		background: var(--tr-success-container);
 		color: var(--tr-on-success-container);
 	}
-	.cell[data-heat='mid'] {
+	.jbtn.mean[data-heat='mid'] {
 		background: var(--tr-surface-container);
 	}
-	.cell[data-heat='lo'] {
+	.jbtn.mean[data-heat='lo'] {
 		background: var(--tr-warning-container);
 		color: var(--tr-on-warning-container);
 	}
-	.cell[data-heat='vlo'] {
+	.jbtn.mean[data-heat='vlo'] {
 		background: var(--tr-danger-container);
 		color: var(--tr-on-danger-container);
 	}
-	.score {
-		display: inline-flex;
-		align-items: center;
-		gap: 3px;
-		font-weight: 600;
-		font-variant-numeric: tabular-nums;
+	.stack :global(.matrix.perjudge td.meancell) {
+		border-inline-end: 2px solid var(--tr-outline-variant);
 	}
-	.chips {
-		display: flex;
-		flex-wrap: wrap;
-		justify-content: center;
-		gap: 2px;
+	.ico {
+		display: inline-flex;
+	}
+	.ico.warn {
+		color: var(--tr-warning-text, var(--tr-warning));
+	}
+	.ico.err {
+		color: var(--tr-danger-text, var(--tr-danger));
+	}
+	.ico.muted {
+		color: var(--tr-on-surface-variant);
+	}
+	.tabpanel {
+		padding-block: var(--tr-space-2);
+		min-width: 0;
 	}
 	.total {
 		text-align: end;
