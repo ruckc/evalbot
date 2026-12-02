@@ -14,7 +14,8 @@
 		filename,
 		stream = false,
 		empty = 'No body',
-		maxHeight = '28rem'
+		maxHeight = '28rem',
+		fill = false
 	}: {
 		text: string | null;
 		/** Accessible name of the code region and the copy button. */
@@ -25,6 +26,8 @@
 		stream?: boolean;
 		empty?: string;
 		maxHeight?: string;
+		/** Take the parent's remaining height (a flex column) and scroll the code inside. */
+		fill?: boolean;
 	} = $props();
 
 	const pretty = $derived(stream ? null : prettyJson(text));
@@ -50,7 +53,7 @@
 {#if text === null || text === ''}
 	<Text tone="muted" size="sm">{empty}</Text>
 {:else}
-	<div class="viewer">
+	<div class="viewer" class:fill>
 		<div class="bar">
 			<div class="left">
 				{#if isJson}
@@ -87,14 +90,17 @@
 				/>
 			</div>
 		</div>
-		<CodeBlock
-			code={visible}
-			language={isJson ? 'json' : 'plaintext'}
-			{label}
-			wrap
-			lineNumbers
-			{maxHeight}
-		/>
+		<div class="code">
+			<CodeBlock
+				code={visible}
+				language={isJson ? 'json' : 'plaintext'}
+				{label}
+				wrap
+				lineNumbers
+				maxHeight={fill ? undefined : maxHeight}
+				height={fill ? '100%' : undefined}
+			/>
+		</div>
 		{#if cut}
 			<div class="cut">
 				<Text size="xs" tone="muted">
@@ -113,6 +119,17 @@
 		flex-direction: column;
 		gap: var(--tr-space-2);
 		min-width: 0;
+	}
+	.viewer.fill {
+		flex: 1;
+		min-height: 0;
+	}
+	.code {
+		min-width: 0;
+	}
+	.fill .code {
+		flex: 1;
+		min-height: 10rem;
 	}
 	.bar {
 		display: flex;

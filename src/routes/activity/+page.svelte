@@ -58,7 +58,7 @@
 	} from '#lib/client/activity-format';
 	import TokenCount from '#lib/components/activity/TokenCount.svelte';
 	import UsageBreakdown from '#lib/components/activity/UsageBreakdown.svelte';
-	import RequestDrawer from '#lib/components/activity/RequestDrawer.svelte';
+	import RequestDialog from '#lib/components/activity/RequestDialog.svelte';
 	import type { ActivityEvent, PublicJudgeConfig, PublicProviderConfig, Rubric } from '#lib/types';
 
 	const PAGE_SIZE = 50;
@@ -69,13 +69,26 @@
 	const query = $derived(parseQuery(page.url.searchParams));
 	const queryKey = $derived(queryString(query));
 
-	function setQuery(patch: Partial<ActivityQuery>) {
-		const qs = queryString({ ...query, ...patch });
+	/** The request shown in the details dialog (`?request=<id>`, so it survives reloads). */
+	const selectedId = $derived(page.url.searchParams.get('request'));
+
+	function navigate(q: ActivityQuery, requestId: string | null) {
+		const base = queryString(q);
+		const req = requestId ? `request=${encodeURIComponent(requestId)}` : '';
+		const qs = [base, req].filter(Boolean).join('&');
 		// eslint-disable-next-line svelte/no-navigation-without-resolve -- resolved path + query string
 		void goto(`${resolve('/activity')}${qs ? `?${qs}` : ''}`, {
 			replace: true,
 			reset: false
 		});
+	}
+
+	function setQuery(patch: Partial<ActivityQuery>) {
+		navigate({ ...query, ...patch }, selectedId);
+	}
+
+	function setRequest(id: string | null) {
+		navigate(query, id);
 	}
 
 	function resetFilters() {
@@ -241,6 +254,7 @@
 			documentName: r.documentName ?? old.documentName,
 			criterionTitle: r.criterionTitle ?? old.criterionTitle
 		});
+		if (r.id === extra?.id) extra = merge(extra);
 		const matches = matchesFilters(r, filters);
 		const i = rows.findIndex((x) => x.id === r.id);
 		if (i !== -1) {
@@ -311,18 +325,55 @@
 		}
 	}
 
-	/** `hasPayloads` is also applied here, so the view is right even if the server ignores it. */
-	const visibleRows = $derived(filters.hasPayloads ? rows.filter((r) => r.payloadCount > 0) : rows);
+	// ---------- request details dialog ----------
 
-	let selectedId = $state<string | null>(null);
-	let drawerOpen = $state(false);
-	const selected = $derived(selectedId ? (rows.find((r) => r.id === selectedId) ?? null) : null);
+	/** The open request when it isn't among the loaded rows (deep link, filtered out, older page). */
+	let extra = $state<ActivityRequest | null>(null);
+	const selectedIndex = $derived(selectedId ? rows.findIndex((r) => r.id === selectedId) : -1);
+	const selected = $derived(
+		selectedIndex !== -1 ? rows[selectedIndex] : extra?.id === selectedId ? extra : null
+	);
+
+	$effect(() => {
+		const id = selectedId;
+		const missing = !!id && !loading && selectedIndex === -1;
+		untrack(() => {
+			if (!missing || !id || extra?.id === id) return;
+			api
+				.getActivityRequest(id)
+				.then((r) => {
+					if (selectedId === id) extra = r;
+				})
+				.catch((e: unknown) => {
+					if (selectedId !== id) return;
+					toasts.danger(`Could not open the request: ${errorMessage(e)}`);
+					setRequest(null);
+				});
+		});
+	});
 
 	function openRow(r: ActivityRequest, e?: Event) {
 		if (e && (e.target as HTMLElement).closest('a, button')) return;
-		selectedId = r.id;
-		drawerOpen = true;
+		setRequest(r.id);
 	}
+
+	const dialogOpen = {
+		get open() {
+			return !!selectedId;
+		},
+		set open(v: boolean) {
+			if (!v && selectedId) setRequest(null);
+		}
+	};
+	const prevRow = $derived(selectedIndex > 0 ? rows[selectedIndex - 1] : null);
+	const nextRow = $derived(
+		selectedIndex !== -1 && selectedIndex < rows.length - 1 ? rows[selectedIndex + 1] : null
+	);
+	const positionText = $derived(
+		selectedIndex !== -1
+			? `${selectedIndex + 1} of ${rows.length}${nextCursor ? '+' : ''}`
+			: undefined
+	);
 
 	// ---------- derived display ----------
 
@@ -585,10 +636,10 @@
 			<Panel title="Requests">
 				{#snippet actions()}
 					<Text tone="muted" size="sm">
-						{visibleRows.length}{nextCursor ? '+' : ''} shown · newest first
+						{rows.length}{nextCursor ? '+' : ''} shown · newest first
 					</Text>
 				{/snippet}
-				{#if visibleRows.length === 0 && pending.length === 0}
+				{#if rows.length === 0 && pending.length === 0}
 					<EmptyState
 						icon="filter"
 						title="No requests match"
@@ -641,13 +692,9 @@
 								{ header: 'Output', align: 'end' }
 							]}
 						>
-							{#each visibleRows as r (r.id)}
+							{#each rows as r (r.id)}
 								{@const ctx = contextParts(r)}
-								<tr
-									class="row"
-									class:selected={drawerOpen && selectedId === r.id}
-									onclick={(e) => openRow(r, e)}
-								>
+								<tr class="row" class:selected={selectedId === r.id} onclick={(e) => openRow(r, e)}>
 									<td class="nowrap">
 										<button
 											class="open"
@@ -741,7 +788,14 @@
 	{/if}
 </Page>
 
-<RequestDrawer bind:open={drawerOpen} request={selected} {rubricName} />
+<RequestDialog
+	bind:open={dialogOpen.open}
+	request={selected}
+	{rubricName}
+	position={positionText}
+	onprev={prevRow ? () => setRequest(prevRow.id) : undefined}
+	onnext={nextRow ? () => setRequest(nextRow.id) : undefined}
+/>
 
 <style>
 	.center {
