@@ -301,6 +301,8 @@ export const api = {
 			criteria?: Criterion[];
 			change?: RubricChange;
 			affectedCriterionIds: string[];
+			/** Ids of criteria created by add_criterion / clone_criterion edits, in order. */
+			createdCriterionIds?: string[];
 		}>('POST', `/api/rubrics/${encodeURIComponent(rubricId)}/edits`, { edits, summary });
 	},
 	async compile(rubricId: string, criterionIds?: string[]) {

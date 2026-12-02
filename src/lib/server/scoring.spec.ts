@@ -32,6 +32,7 @@ function crit(id: string, over: Partial<Criterion> = {}): Criterion {
 		scaleMin: 0,
 		scaleMax: 4,
 		levels: [],
+		levelsMode: 'custom',
 		assumptions: [],
 		measures: [],
 		compileStatus: 'uncompiled',
@@ -113,6 +114,7 @@ describe('computeMatrix', () => {
 		context: '',
 		version: 1,
 		assumptions: [],
+		defaultLevels: [],
 		createdAt: T,
 		updatedAt: T
 	};

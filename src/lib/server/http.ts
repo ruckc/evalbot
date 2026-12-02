@@ -100,7 +100,12 @@ export const rubricEditSchema = z.discriminatedUnion('op', [
 	z.object({
 		op: z.literal('update_rubric'),
 		patch: z
-			.object({ name: z.string().min(1), description: z.string(), context: z.string() })
+			.object({
+				name: z.string().min(1),
+				description: z.string(),
+				context: z.string(),
+				defaultLevels: z.array(levelSchema)
+			})
 			.partial()
 	}),
 	z.object({ op: z.literal('add_rubric_assumption'), text: z.string().min(1) }),
@@ -115,7 +120,18 @@ export const rubricEditSchema = z.discriminatedUnion('op', [
 	z.object({
 		op: z.literal('update_criterion'),
 		criterionId: z.string(),
-		patch: z.object({ ...criterionFields, order: z.number() }).partial()
+		patch: z
+			.object({
+				...criterionFields,
+				order: z.number(),
+				levelsMode: z.enum(['inherit', 'custom'])
+			})
+			.partial()
+	}),
+	z.object({
+		op: z.literal('clone_criterion'),
+		criterionId: z.string(),
+		title: z.string().optional()
 	}),
 	z.object({ op: z.literal('remove_criterion'), criterionId: z.string() }),
 	z.object({

@@ -18,6 +18,8 @@ const fieldNames: Record<string, string> = {
 	scaleMin: 'Scale min',
 	scaleMax: 'Scale max',
 	levels: 'Levels',
+	levelsMode: 'Performance levels',
+	defaultLevels: 'Default levels',
 	order: 'Order',
 	parentId: 'Section'
 };
@@ -29,6 +31,9 @@ export function levelsText(levels: ScoreLevel[] | undefined): string {
 		.map((l) => `${l.score} ${l.label}${l.descriptor ? ` — ${l.descriptor}` : ''}`)
 		.join('\n');
 }
+
+const modeText = (m: unknown) =>
+	m === 'inherit' ? 'Rubric defaults' : m === 'custom' ? 'Custom levels' : str(m);
 
 function str(v: unknown): string {
 	if (v === null || v === undefined || v === '') return '(empty)';
@@ -47,11 +52,19 @@ export function describeEdit(e: RubricEdit, rubric: Rubric | null, criteria: Cri
 			return {
 				kind: 'change',
 				title: 'Update rubric',
-				fields: Object.entries(e.patch).map(([k, v]) => ({
-					name: fieldNames[k] ?? k,
-					old: rubric ? str(rubric[k as keyof Rubric]) : undefined,
-					new: str(v)
-				}))
+				fields: Object.entries(e.patch).map(([k, v]) =>
+					k === 'defaultLevels'
+						? {
+								name: 'Default levels',
+								old: rubric ? levelsText(rubric.defaultLevels) : undefined,
+								new: levelsText(v as ScoreLevel[])
+							}
+						: {
+								name: fieldNames[k] ?? k,
+								old: rubric ? str(rubric[k as keyof Rubric]) : undefined,
+								new: str(v)
+							}
+				)
 			};
 		case 'add_rubric_assumption':
 			return { kind: 'add', title: 'Add rubric assumption', fields: [{ name: '', new: e.text }] };
@@ -86,6 +99,15 @@ export function describeEdit(e: RubricEdit, rubric: Rubric | null, criteria: Cri
 							old: c ? levelsText(c.levels) : undefined,
 							new: levelsText(v as ScoreLevel[])
 						};
+					if (k === 'levelsMode')
+						return {
+							name: 'Performance levels',
+							old: c ? modeText(c.levelsMode) : undefined,
+							new:
+								v === 'inherit' && c?.levelsMode === 'custom'
+									? 'Rubric defaults (custom levels discarded)'
+									: modeText(v)
+						};
 					if (k === 'parentId')
 						return {
 							name: 'Section',
@@ -99,6 +121,17 @@ export function describeEdit(e: RubricEdit, rubric: Rubric | null, criteria: Cri
 					};
 				})
 			};
+		}
+		case 'clone_criterion': {
+			const n = criteria.filter((x) => x.parentId === e.criterionId).length;
+			const fields: EditField[] = [];
+			if (e.title) fields.push({ name: 'Title', new: e.title });
+			if (n) {
+				const all = (id: string): number =>
+					criteria.filter((x) => x.parentId === id).reduce((t, x) => t + 1 + all(x.id), 0);
+				fields.push({ name: 'Includes', new: `${all(e.criterionId)} sub-criteria` });
+			}
+			return { kind: 'add', title: `Duplicate “${critName(e.criterionId)}”`, fields };
 		}
 		case 'remove_criterion':
 			return {

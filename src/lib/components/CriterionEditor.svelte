@@ -5,32 +5,44 @@
 		Input,
 		NumberInput,
 		Panel,
-		Table,
+		SegmentedControl,
 		Tag,
 		Text,
 		Textarea,
+		dialogs,
 		toasts
 	} from '@ruckc/truss-ui';
 	import { untrack } from 'svelte';
 	import AssumptionsEditor from './AssumptionsEditor.svelte';
+	import LevelsTable from './LevelsTable.svelte';
 	import MeasuresView from './MeasuresView.svelte';
 	import { api, errorMessage } from '#lib/client/api';
-	import { defaultLevels, saveEdits, type DraftAssumption } from '#lib/client/edits';
+	import { saveEdits, type DraftAssumption } from '#lib/client/edits';
+	import {
+		fillLevels,
+		levelsRange,
+		normalizeLevels,
+		toDraftLevels,
+		validateLevels,
+		type DraftLevel
+	} from '#lib/client/levels';
 	import type { RubricLive } from '#lib/client/live.svelte';
-	import type { Criterion, RubricEdit, ScoreLevel } from '#lib/types';
+	import type { Criterion, RubricEdit } from '#lib/types';
 
 	let {
 		criterion,
 		live,
 		isLeaf,
 		path,
-		ondelete
+		ondelete,
+		onduplicate
 	}: {
 		criterion: Criterion;
 		live: RubricLive;
 		isLeaf: boolean;
 		path: string[];
 		ondelete: () => void;
+		onduplicate: () => void;
 	} = $props();
 
 	type Draft = {
@@ -39,9 +51,13 @@
 		weight: number | null;
 		scaleMin: number | null;
 		scaleMax: number | null;
-		levels: ScoreLevel[];
+		levelsMode: 'inherit' | 'custom';
+		levels: DraftLevel[];
 		assumptions: DraftAssumption[];
 	};
+
+	// Criteria saved before default levels existed have no mode: treat them as custom.
+	const modeOf = (c: Criterion): 'inherit' | 'custom' => c.levelsMode ?? 'custom';
 
 	function fromCriterion(c: Criterion): Draft {
 		return {
@@ -50,7 +66,8 @@
 			weight: c.weight,
 			scaleMin: c.scaleMin,
 			scaleMax: c.scaleMax,
-			levels: c.levels.map((l) => ({ ...l })),
+			levelsMode: modeOf(c),
+			levels: toDraftLevels(c.levels),
 			assumptions: c.assumptions.map((a) => ({ id: a.id, text: a.text, source: a.source }))
 		};
 	}
@@ -86,16 +103,16 @@
 		if (d.title.trim() !== c.title) patch.title = d.title.trim();
 		if (d.description !== c.description) patch.description = d.description;
 		if ((d.weight ?? 0) !== c.weight) patch.weight = d.weight ?? 0;
-		if ((d.scaleMin ?? 0) !== c.scaleMin) patch.scaleMin = d.scaleMin ?? 0;
-		if ((d.scaleMax ?? 0) !== c.scaleMax) patch.scaleMax = d.scaleMax ?? 0;
-		const levels = d.levels
-			.map((l) => ({
-				score: Number(l.score),
-				label: l.label.trim(),
-				descriptor: l.descriptor.trim()
-			}))
-			.sort((a, b) => a.score - b.score);
-		if (JSON.stringify(levels) !== JSON.stringify(c.levels)) patch.levels = levels;
+		// While inheriting, levels and scale belong to the rubric: never send them (that would make
+		// the criterion custom).
+		if (d.levelsMode === 'custom') {
+			const switching = modeOf(c) !== 'custom';
+			if (switching) patch.levelsMode = 'custom';
+			if (switching || (d.scaleMin ?? 0) !== c.scaleMin) patch.scaleMin = d.scaleMin ?? 0;
+			if (switching || (d.scaleMax ?? 0) !== c.scaleMax) patch.scaleMax = d.scaleMax ?? 0;
+			const levels = normalizeLevels(d.levels);
+			if (switching || JSON.stringify(levels) !== JSON.stringify(c.levels)) patch.levels = levels;
+		}
 
 		const edits: RubricEdit[] = [];
 		if (Object.keys(patch).length) edits.push({ op: 'update_criterion', criterionId: c.id, patch });
@@ -116,9 +133,15 @@
 			toasts.warning('A criterion needs a title.');
 			return;
 		}
-		if ((draft.scaleMax ?? 0) <= (draft.scaleMin ?? 0)) {
-			toasts.warning('Scale max must be greater than scale min.');
-			return;
+		if (draft.levelsMode === 'custom') {
+			if ((draft.scaleMax ?? 0) <= (draft.scaleMin ?? 0)) {
+				toasts.warning('Scale max must be greater than scale min.');
+				return;
+			}
+			if (levelsChanged && !levelIssues.ok) {
+				toasts.warning('Fix the highlighted levels before saving.');
+				return;
+			}
 		}
 		saving = true;
 		const r = await saveEdits(live, buildEdits(), `Edited “${draft.title.trim()}”`);
@@ -163,19 +186,85 @@
 	$effect(() => () => clearTimeout(compileTimer));
 
 	function addLevel() {
-		const max = draft.levels.reduce((m, l) => Math.max(m, l.score), (draft.scaleMin ?? 0) - 1);
+		const max = draft.levels.reduce((m, l) => Math.max(m, l.score ?? m), (draft.scaleMin ?? 0) - 1);
 		draft.levels = [...draft.levels, { score: max + 1, label: '', descriptor: '' }];
 	}
 
 	function generateLevels() {
-		draft.levels = defaultLevels(draft.scaleMin ?? 0, draft.scaleMax ?? 4);
+		draft.levels = fillLevels(draft.scaleMin ?? 0, draft.scaleMax ?? 4);
+	}
+
+	// ---------- Rubric default levels vs custom levels ----------
+
+	const rubricDefaults = $derived(toDraftLevels(live.rubric?.defaultLevels ?? []));
+	const inheriting = $derived(draft.levelsMode === 'inherit');
+	/** Levels touched in this draft (only then are the count rules enforced, so old criteria still save). */
+	const levelsChanged = $derived(
+		JSON.stringify(normalizeLevels(draft.levels)) !==
+			JSON.stringify(normalizeLevels(toDraftLevels(criterion.levels))) ||
+			modeOf(criterion) !== 'custom'
+	);
+	const levelIssues = $derived(validateLevels(draft.levels, levelsChanged));
+
+	/** Switch this draft to custom levels, starting from the rubric defaults. */
+	function customize() {
+		const levels = rubricDefaults.length ? rubricDefaults : toDraftLevels(criterion.levels);
+		const { min, max } = levelsRange(levels);
+		draft.levelsMode = 'custom';
+		draft.levels = levels.map((l) => ({ ...l }));
+		draft.scaleMin = min;
+		draft.scaleMax = max;
+	}
+
+	function setMode(v: string) {
+		if (v === draft.levelsMode) return;
+		if (v === 'custom') customize();
+		else void resetToDefaults();
+	}
+
+	let resetting = $state(false);
+	async function resetToDefaults() {
+		const fresh = fromCriterion(criterion);
+		if (modeOf(criterion) === 'inherit') {
+			// Only customized in this draft: just drop the local custom levels.
+			draft.levelsMode = 'inherit';
+			draft.levels = fresh.levels;
+			draft.scaleMin = fresh.scaleMin;
+			draft.scaleMax = fresh.scaleMax;
+			return;
+		}
+		const ok = await dialogs.confirm(
+			`Use the rubric's default levels for “${criterion.title}”? Its custom levels are discarded and any existing grades become outdated.`,
+			{ title: 'Reset to rubric defaults', okLabel: 'Use defaults', intent: 'warning' }
+		);
+		if (!ok) return;
+		resetting = true;
+		const r = await saveEdits(
+			live,
+			[{ op: 'update_criterion', criterionId: criterion.id, patch: { levelsMode: 'inherit' } }],
+			`Reset “${criterion.title}” to default levels`
+		);
+		resetting = false;
+		const updated = r && live.criteria.find((c) => c.id === criterion.id);
+		if (updated) {
+			// Keep any other unsaved edits; take levels/scale/mode from the server.
+			const f = fromCriterion(updated);
+			draft.levelsMode = f.levelsMode;
+			draft.levels = f.levels;
+			draft.scaleMin = f.scaleMin;
+			draft.scaleMax = f.scaleMax;
+			baseline = JSON.stringify(f);
+		}
 	}
 
 	const scaleError = $derived(
 		(draft.scaleMax ?? 0) <= (draft.scaleMin ?? 0) ? 'Max must exceed min' : undefined
 	);
 	const levelsOutOfRange = $derived(
-		draft.levels.some((l) => l.score < (draft.scaleMin ?? 0) || l.score > (draft.scaleMax ?? 0))
+		draft.levels.some(
+			(l) =>
+				l.score !== null && (l.score < (draft.scaleMin ?? 0) || l.score > (draft.scaleMax ?? 0))
+		)
 	);
 </script>
 
@@ -185,6 +274,11 @@
 		subtitle={path.length ? path.join(' › ') : undefined}
 	>
 		{#snippet actions()}
+			{#if isLeaf}
+				<Tag size="sm" intent={inheriting ? 'neutral' : 'accent'} icon="layers">
+					{inheriting ? 'Default levels' : 'Custom levels'}
+				</Tag>
+			{/if}
 			{#if dirty}<Tag size="sm" intent="warning">Unsaved</Tag>{/if}
 			<Button size="sm" variant="minimal" onclick={revert} disabled={!dirty}>Revert</Button>
 			<Button
@@ -198,6 +292,19 @@
 			>
 				Save
 			</Button>
+			<Button
+				size="sm"
+				variant="minimal"
+				icon="copy"
+				aria-label={dirty
+					? 'Duplicate criterion (save or revert your changes first)'
+					: isLeaf
+						? 'Duplicate criterion'
+						: 'Duplicate section'}
+				title={dirty ? 'Save or revert your changes first' : 'Duplicate'}
+				disabled={dirty}
+				onclick={onduplicate}
+			/>
 			<Button
 				size="sm"
 				variant="minimal"
@@ -232,8 +339,21 @@
 					hint="Relative to siblings"
 				/>
 				{#if isLeaf}
-					<NumberInput label="Scale min" bind:value={draft.scaleMin} step={1} />
-					<NumberInput label="Scale max" bind:value={draft.scaleMax} step={1} error={scaleError} />
+					<NumberInput
+						label="Scale min"
+						bind:value={draft.scaleMin}
+						step={1}
+						disabled={inheriting}
+						hint={inheriting ? 'From rubric defaults' : undefined}
+					/>
+					<NumberInput
+						label="Scale max"
+						bind:value={draft.scaleMax}
+						step={1}
+						disabled={inheriting}
+						error={inheriting ? undefined : scaleError}
+						hint={inheriting ? 'From rubric defaults' : undefined}
+					/>
 				{/if}
 			</div>
 
@@ -241,64 +361,69 @@
 				<div class="levels">
 					<div class="lhead">
 						<span class="lbl">Performance levels</span>
-						<span class="lact">
-							<Button size="sm" variant="minimal" icon="refresh" onclick={generateLevels}>
-								Fill from scale
-							</Button>
-							<Button size="sm" variant="outlined" icon="plus" onclick={addLevel}>Add level</Button>
-						</span>
-					</div>
-					{#if levelsOutOfRange}
-						<Text as="div" size="xs" tone="warning">Some level scores fall outside the scale.</Text>
-					{/if}
-					{#if draft.levels.length === 0}
-						<Text as="div" size="sm" tone="muted">
-							No levels. Add anchored descriptions of what each score means — it is the single
-							biggest lever on grading consistency.
-						</Text>
-					{:else}
-						<Table
-							dense
-							columns={[
-								{ header: 'Score', width: '6.5rem' },
-								{ header: 'Label', width: '11rem' },
-								'Descriptor',
-								{ header: '', width: '2.5rem' }
+						<SegmentedControl
+							size="sm"
+							label="Performance levels source"
+							bind:value={() => draft.levelsMode, setMode}
+							options={[
+								{ value: 'inherit', label: 'Use rubric defaults' },
+								{ value: 'custom', label: 'Custom levels' }
 							]}
-						>
-							{#each draft.levels as level, i (i)}
-								<tr>
-									<td>
-										<NumberInput
-											bind:value={level.score}
-											step={1}
-											ariaLabel={`Level ${i + 1} score`}
-										/>
-									</td>
-									<td>
-										<Input size="sm" bind:value={level.label} aria-label={`Level ${i + 1} label`} />
-									</td>
-									<td>
-										<Textarea
-											bind:value={level.descriptor}
-											rows={1}
-											autosize
-											maxRows={6}
-											aria-label={`Level ${i + 1} descriptor`}
-										/>
-									</td>
-									<td>
-										<Button
-											size="sm"
-											variant="minimal"
-											icon="cross"
-											aria-label={`Remove level ${i + 1}`}
-											onclick={() => (draft.levels = draft.levels.filter((_, j) => j !== i))}
-										/>
-									</td>
-								</tr>
-							{/each}
-						</Table>
+						/>
+					</div>
+					{#if inheriting}
+						<div class="lhead">
+							<Text as="div" size="sm" tone="muted">
+								Follows the rubric's default levels and updates when they change.
+							</Text>
+							<Button size="sm" variant="outlined" icon="edit" onclick={customize}>
+								Customize
+							</Button>
+						</div>
+						{#if rubricDefaults.length}
+							<LevelsTable levels={rubricDefaults} readonly />
+						{:else}
+							<Text as="div" size="sm" tone="muted">The rubric has no default levels yet.</Text>
+						{/if}
+					{:else}
+						<div class="lhead">
+							<Button
+								size="sm"
+								variant="minimal"
+								icon="undo"
+								loading={resetting}
+								onclick={resetToDefaults}
+							>
+								Reset to rubric defaults
+							</Button>
+							<span class="lact">
+								<Button size="sm" variant="minimal" icon="refresh" onclick={generateLevels}>
+									Fill from scale
+								</Button>
+								<Button size="sm" variant="outlined" icon="plus" onclick={addLevel}>
+									Add level
+								</Button>
+							</span>
+						</div>
+						{#if levelsOutOfRange}
+							<Text as="div" size="xs" tone="warning">
+								Some level scores fall outside the scale.
+							</Text>
+						{/if}
+						{#if draft.levels.length === 0}
+							<Text as="div" size="sm" tone="muted">
+								No levels. Add anchored descriptions of what each score means — it is the single
+								biggest lever on grading consistency.
+							</Text>
+						{:else}
+							<LevelsTable
+								bind:levels={draft.levels}
+								issues={levelsChanged ? levelIssues : undefined}
+							/>
+						{/if}
+						{#if levelsChanged && levelIssues.list}
+							<Text as="div" size="sm" tone="danger">{levelIssues.list}</Text>
+						{/if}
 					{/if}
 				</div>
 			{/if}
@@ -339,6 +464,7 @@
 	}
 	.lhead {
 		display: flex;
+		flex-wrap: wrap;
 		justify-content: space-between;
 		align-items: center;
 		gap: var(--tr-space-2);

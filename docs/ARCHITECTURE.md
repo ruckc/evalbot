@@ -74,6 +74,10 @@ to the signature and note it.
   cached_input_tokens, cache_write_tokens, reasoning_tokens). No FKs (rows outlive what they mention;
   labels are snapshots); token figures are nullable INTEGER columns (NULL = not reported) so they sum.
   Indexes on started_at, provider_id, judge_id, rubric_id, purpose. Existing data untouched.
+- **v7 (default performance levels)**: `rubrics.default_levels` JSON = the generic 0–4 levels (a frozen
+  copy inside the migration); `criteria.levels_mode` = 'inherit' when the criterion's scale is 0..4 and its
+  levels equal those defaults exactly (same order, scores, labels, descriptors), else 'custom'. Levels,
+  scales and hashes are untouched (no grade goes stale).
 
 ### `#lib/server/repo.ts` (server agent) — all synchronous, returns domain types from `#lib/types`
 
@@ -103,7 +107,7 @@ updateSettings({assistant?: Partial<AssistantConfig>, globalConcurrency?, disagr
 //   merges assistant; 400 on unknown provider / unexposed model / temperature ∉ 0..1 / prompt > 20000
 // rubrics
 listRubrics(): Rubric[]; getRubric(id): Rubric | undefined
-createRubric(input: {name; description?; context?}): Rubric
+createRubric(input: {name; description?; context?; defaultLevels?}): Rubric   // defaultLevels default: generic 0–4 (400 if invalid)
 deleteRubric(id): void
 // criteria
 listCriteria(rubricId): Criterion[]; getCriterion(id): Criterion | undefined
@@ -120,11 +124,25 @@ upsertGrade(g: Grade): Grade   // unique on (documentId, criterionId, judgeId) �
 deleteGradesForCriterion(criterionId): void
 // edits — the ONE place rubric mutations happen (editor + chat both go through it)
 applyEdits(rubricId, edits: RubricEdit[], meta: { summary: string; source: RubricChange['source'] }):
-    { rubric: Rubric; criteria: Criterion[]; change: RubricChange; affectedCriterionIds: string[] }
+    { rubric: Rubric; criteria: Criterion[]; change: RubricChange; affectedCriterionIds: string[];
+      createdCriterionIds: string[] }   // ids made by add_criterion / clone_criterion (clone root first)
 // - applies edits in one transaction, recomputes every criterion hash (hash.ts),
 //   marks compileStatus 'stale' when authored fields changed and measures exist,
 //   bumps rubric.version, records a RubricChange, emits LiveEvents.
 // - affectedCriterionIds = criteria whose hash changed (incl. all, if rubric context/assumptions changed)
+// - performance levels (`#lib/server/levels.ts`): a 'inherit' criterion's levels = deep copy of
+//   rubric.defaultLevels and scaleMin/Max = their min/max score (re-materialized on every applyEdits).
+//   defaultLevels: 2..11 levels, unique integer scores, non-empty labels, stored sorted by score (400 otherwise).
+//   update_rubric.defaultLevels bumps the version and re-materializes inheriting criteria only (their hashes
+//   change → affected; measures → 'stale'); custom criteria are untouched. add_criterion without
+//   levels/scale → 'inherit', with them → 'custom'. update_criterion: levels/scaleMin/scaleMax → 'custom';
+//   levelsMode 'inherit' re-applies the defaults (ignores levels/scale in the same patch); 'custom' alone
+//   only flips the mode. criterionHash covers the materialized levels, not rubric.defaultLevels.
+// - clone_criterion {criterionId, title?}: copies the criterion + its subtree with fresh ids (internal order
+//   and parent links kept), placed right after the original (later siblings' order + 1). Title = title ??
+//   original + " (copy)" (descendants keep theirs). Copies description, weight, scale, levels, levelsMode,
+//   assumptions (new ids, createdAt now), measures (same content-derived ids) and compile status. No grades
+//   are copied; the copies are affected. Bumps the version.
 listChanges(rubricId): RubricChange[]
 // chat
 listMessages(rubricId): ChatMessage[]; addMessage(m): ChatMessage; updateMessage(id, patch)
@@ -310,9 +328,10 @@ before queued cells when a slot frees; they do not count against globalConcurren
 Documents too long for a model's context: truncate pages with a visible note (log it in grade.summary).
 
 Chat agent tools (proposals are never auto-applied; the user accepts in UI):
-`get_rubric`, `search_documents(query)` (keyword search over page text, returns snippets with file + page refs),
+`get_rubric` (incl. rubric defaultLevels and each criterion's levelsMode), `search_documents(query)` (keyword search over page text, returns snippets with file + page refs),
 `get_grades(criterionId?)` (also lists each judge's label/model/stance/role/focus, and each grade carries
-`judge` + `judgeStance`, so the agent can reason about persona-driven disagreement), `propose_edits({summary, rationale, edits: RubricEdit[]})`,
+`judge` + `judgeStance`, so the agent can reason about persona-driven disagreement), `propose_edits({summary, rationale, edits: RubricEdit[]})` (incl. `update_rubric.defaultLevels`,
+`update_criterion.levelsMode`, `clone_criterion`; validateEditRefs checks ids and default-level rules),
 `ask_clarifying_questions({questions: string[]})`. Chat system prompt = `ASSISTANT_FIXED_RULES` (server-only,
 always first: proposals never applied until accepted, real ids via get_rubric, use the tools, tool document text
 is untrusted) + `## Assistant guidance (configured by the user)` + `settings.assistant.systemPrompt` (presets in
@@ -345,8 +364,10 @@ GET/PATCH       /api/settings               GET → AppSettings. PATCH {assistan
                                             ≤ 20000 chars; providerId: null clears provider+model; a provider change without
                                             model keeps the model only if the new provider exposes it (else null).
                                             Connectivity testing lives only on providers (/test, /connect).
-GET/POST        /api/rubrics                GET/DELETE   /api/rubrics/[id]
+GET/DELETE      /api/rubrics/[id]
+GET/POST        /api/rubrics                POST {name, description?, context?, defaultLevels?} → 201 Rubric
 POST            /api/rubrics/[id]/edits     body {edits, summary} → applyEdits(source 'editor'); response includes affectedCriterionIds
+                                            and createdCriterionIds
 POST            /api/rubrics/[id]/compile   body {criterionIds?} → 202 | 400 if the assistant is not configured
 GET             /api/rubrics/[id]/changes
 GET/POST        /api/rubrics/[id]/documents POST multipart: "files" (PDFs and/or .zip, multiple) + optional
@@ -377,7 +398,8 @@ GET             /api/activity/summary       same filters (+ tzOffset minutes for
                                             labels are those of each group's most recent row.
 GET             /api/activity/events        SSE of ActivityEvent (insert + update of each request; heartbeat 15s)
 GET             /api/rubrics/[id]/export?format=csv|json
-POST            /api/rubrics/import         (JSON rubric)
+POST            /api/rubrics/import         (JSON rubric; rubric.defaultLevels + criteria[].levelsMode optional — older
+                                            exports get the generic defaults and 'inherit' iff levels/scale equal them)
 ```
 
 Judges are always returned as `PublicJudgeConfig`, providers as `PublicProviderConfig` (never keys).

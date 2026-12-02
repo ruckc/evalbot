@@ -53,13 +53,3 @@ export async function saveEdits(
 		return null;
 	}
 }
-
-export function defaultLevels(min: number, max: number) {
-	const names = ['Unacceptable', 'Marginal', 'Acceptable', 'Good', 'Outstanding'];
-	const out = [];
-	for (let s = min; s <= max; s++) {
-		const i = max === min ? 0 : Math.round(((s - min) / (max - min)) * (names.length - 1));
-		out.push({ score: s, label: names[i], descriptor: '' });
-	}
-	return out;
-}

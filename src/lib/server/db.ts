@@ -471,8 +471,83 @@ export const MIGRATIONS: Migration[] = [
 	CREATE INDEX llm_requests_judge ON llm_requests(judge_id);
 	CREATE INDEX llm_requests_rubric ON llm_requests(rubric_id);
 	CREATE INDEX llm_requests_purpose ON llm_requests(purpose);
-	`
+	`,
+	// v7: rubric default performance levels + per-criterion inheritance (levels_mode)
+	migrateV7
 ];
+
+/**
+ * The generic 0–4 levels as they were when v7 was written. A frozen copy (not imported) so this
+ * migration keeps its meaning even if the app's defaults change later.
+ */
+const V7_GENERIC_LEVELS: { score: number; label: string; descriptor: string }[] = [
+	{
+		score: 0,
+		label: 'Unacceptable',
+		descriptor: 'Does not address the criterion, or the response is fundamentally deficient.'
+	},
+	{
+		score: 1,
+		label: 'Marginal',
+		descriptor: 'Addresses the criterion only partially; significant weaknesses or omissions.'
+	},
+	{
+		score: 2,
+		label: 'Acceptable',
+		descriptor:
+			'Meets the basic requirements of the criterion; weaknesses are minor and correctable.'
+	},
+	{
+		score: 3,
+		label: 'Good',
+		descriptor: 'Fully meets the criterion with clear, well-supported detail and few weaknesses.'
+	},
+	{
+		score: 4,
+		label: 'Outstanding',
+		descriptor:
+			'Exceeds the criterion with exceptional, specific and well-substantiated detail; no weaknesses.'
+	}
+];
+
+/**
+ * v7: `rubrics.default_levels` (JSON) = the generic 0–4 levels for every rubric;
+ * `criteria.levels_mode` = 'inherit' when the criterion's scale is 0..4 and its levels equal those
+ * defaults exactly (same order, scores, labels, descriptors), else 'custom'. Levels, scales and hashes
+ * are untouched, so no grade becomes stale.
+ */
+function migrateV7(d: DatabaseSync): void {
+	d.exec(`
+	ALTER TABLE rubrics ADD COLUMN default_levels TEXT NOT NULL DEFAULT '[]';
+	ALTER TABLE criteria ADD COLUMN levels_mode TEXT NOT NULL DEFAULT 'custom';
+	`);
+	d.prepare('UPDATE rubrics SET default_levels = ?').run(JSON.stringify(V7_GENERIC_LEVELS));
+	const isGeneric = (raw: unknown): boolean => {
+		if (typeof raw !== 'string') return false;
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(raw);
+		} catch {
+			return false;
+		}
+		if (!Array.isArray(parsed) || parsed.length !== V7_GENERIC_LEVELS.length) return false;
+		return V7_GENERIC_LEVELS.every((g, i) => {
+			const l = parsed[i] as Record<string, unknown> | null;
+			return (
+				!!l &&
+				typeof l === 'object' &&
+				l.score === g.score &&
+				l.label === g.label &&
+				(l.descriptor ?? '') === g.descriptor
+			);
+		});
+	};
+	const inherit = d.prepare("UPDATE criteria SET levels_mode = 'inherit' WHERE id = ?");
+	for (const r of d.prepare('SELECT id, scale_min, scale_max, levels FROM criteria').all()) {
+		if (Number(r.scale_min) === 0 && Number(r.scale_max) === 4 && isGeneric(r.levels))
+			inherit.run(r.id as string);
+	}
+}
 
 /** Apply pending migrations (each in its own transaction). `upTo` limits the target version (tests). */
 export function migrate(d: DatabaseSync, upTo = MIGRATIONS.length): void {

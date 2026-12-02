@@ -28,7 +28,9 @@ const schema = z.object({
 		name: z.string().min(1),
 		description: z.string().default(''),
 		context: z.string().default(''),
-		assumptions: z.array(assumption).default([])
+		assumptions: z.array(assumption).default([]),
+		/** Absent in exports made before default levels existed → generic 0–4 set. */
+		defaultLevels: z.array(levelSchema).optional()
 	}),
 	criteria: z
 		.array(
@@ -42,6 +44,8 @@ const schema = z.object({
 				scaleMin: z.number().default(0),
 				scaleMax: z.number().default(4),
 				levels: z.array(levelSchema).default([]),
+				/** Absent in older exports → inherit iff levels/scale equal the rubric defaults. */
+				levelsMode: z.enum(['inherit', 'custom']).optional(),
 				assumptions: z.array(assumption).default([]),
 				measures: z.array(measure).default([])
 			})

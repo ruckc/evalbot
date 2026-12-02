@@ -9,6 +9,7 @@ import { DEFAULT_PERSONA } from '#lib/personas';
 import { DEFAULT_ASSISTANT } from '#lib/assistant';
 import { buildMatrix } from './scoring';
 import * as repo from './repo';
+import { DEFAULT_LEVELS } from './levels';
 
 let dir: string;
 beforeAll(() => {
@@ -192,8 +193,10 @@ describe('migration v2 → v3 (judge personas, per-provider concurrency)', () =>
 					updatedAt: t
 				});
 			const d = db();
-			// rewind to the v2 schema (undo v6, v5, then v3)
+			// rewind to the v2 schema (undo v7, v6, v5, then v3)
 			d.exec(`
+			ALTER TABLE rubrics DROP COLUMN default_levels;
+			ALTER TABLE criteria DROP COLUMN levels_mode;
 			DROP TABLE llm_requests;
 			DROP TABLE document_pages;
 			CREATE TABLE document_pages (document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
@@ -408,7 +411,7 @@ describe('migration v5 → v6 (LLM request log)', () => {
 		const d = new DatabaseSync(':memory:');
 		migrate(d, 5);
 		d.exec(`INSERT INTO rubrics (id, name, created_at, updated_at) VALUES ('r', 'R', 't', 't')`);
-		migrate(d);
+		migrate(d, 6);
 		expect(
 			Number((d.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)
 		).toBe(6);
@@ -444,6 +447,51 @@ describe('migration v5 → v6 (LLM request log)', () => {
 		expect(d.prepare('SELECT COUNT(*) n FROM rubrics').get()).toEqual(
 			expect.objectContaining({ n: 1 })
 		);
+		d.close();
+	});
+});
+
+describe('migration v6 → v7 (default levels + inheritance)', () => {
+	it('gives rubrics the generic default levels and marks criteria with exactly those levels as inheriting', () => {
+		const d = new DatabaseSync(':memory:');
+		migrate(d, 6);
+		d.exec(`INSERT INTO rubrics (id, name, created_at, updated_at) VALUES ('r', 'R', 't', 't')`);
+		const ins = d.prepare(
+			`INSERT INTO criteria (id, rubric_id, title, scale_min, scale_max, levels, hash, updated_at)
+			 VALUES (?, 'r', ?, ?, ?, ?, ?, 't')`
+		);
+		const generic = JSON.stringify(DEFAULT_LEVELS);
+		const relabelled = JSON.stringify(
+			DEFAULT_LEVELS.map((l, i) => (i === 2 ? { ...l, label: 'Adequate' } : l))
+		);
+		ins.run('same', 'Same', 0, 4, generic, 'h1');
+		ins.run('scale', 'Other scale', 0, 5, generic, 'h2');
+		ins.run('label', 'Other label', 0, 4, relabelled, 'h3');
+		ins.run('fewer', 'Fewer', 0, 4, JSON.stringify(DEFAULT_LEVELS.slice(0, 4)), 'h4');
+		ins.run('empty', 'Empty', 0, 4, '[]', 'h5');
+		migrate(d);
+		expect(
+			Number((d.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)
+		).toBe(7);
+		const r = d.prepare('SELECT default_levels FROM rubrics').get() as { default_levels: string };
+		expect(JSON.parse(r.default_levels)).toEqual(DEFAULT_LEVELS);
+		const rows = d.prepare('SELECT id, levels_mode, levels, hash FROM criteria').all() as {
+			id: string;
+			levels_mode: string;
+			levels: string;
+			hash: string;
+		}[];
+		const mode = Object.fromEntries(rows.map((x) => [x.id, x.levels_mode]));
+		expect(mode).toEqual({
+			same: 'inherit',
+			scale: 'custom',
+			label: 'custom',
+			fewer: 'custom',
+			empty: 'custom'
+		});
+		// levels and hashes untouched → no grade becomes stale
+		expect(rows.find((x) => x.id === 'label')!.levels).toBe(relabelled);
+		expect(rows.map((x) => x.hash).sort()).toEqual(['h1', 'h2', 'h3', 'h4', 'h5']);
 		d.close();
 	});
 });

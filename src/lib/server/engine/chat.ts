@@ -5,6 +5,7 @@ import type { ChatMessage, Criterion, EditProposal, Rubric, RubricEdit } from '#
 import * as repo from '#lib/server/repo';
 import { publish } from '#lib/server/events';
 import { isGradeStale, leafCriteria } from '#lib/server/scoring';
+import { normalizeDefaultLevels } from '#lib/server/levels';
 import { type LlmClient, type LlmMessage, type ToolCall, type ToolDef } from '#lib/server/llm';
 import { toJsonSchema } from '#lib/server/llm/json';
 import { assistantClient, errorMessage } from './common';
@@ -56,7 +57,7 @@ export const CHAT_TOOLS: ToolDef[] = [
 	{
 		name: 'get_rubric',
 		description:
-			'Return the full current rubric: context, rubric-wide assumptions (with ids), and every criterion with id, parentId, weight, scale, levels, assumptions (with ids), compiled measures and compile status.',
+			"Return the full current rubric: context, rubric-wide assumptions (with ids), default performance levels, and every criterion with id, parentId, weight, scale, levels, levelsMode ('inherit' = follows the rubric's default levels, 'custom' = its own), assumptions (with ids), compiled measures and compile status.",
 		parameters: { type: 'object', properties: {}, additionalProperties: false }
 	},
 	{
@@ -74,7 +75,7 @@ export const CHAT_TOOLS: ToolDef[] = [
 	{
 		name: 'propose_edits',
 		description:
-			'Propose a batch of rubric edits for the user to accept or reject. Nothing changes until the user accepts. Use existing ids from get_rubric; criteria added in this same batch cannot be referenced by other edits in the batch (propose follow-ups after they are accepted). set_measures replaces all measures of a criterion: boolean measures use maxValue 1 with anchors for 0 and 1; scale measures need an anchor for every integer 0..maxValue.',
+			'Propose a batch of rubric edits for the user to accept or reject. Nothing changes until the user accepts. Use existing ids from get_rubric; criteria added in this same batch cannot be referenced by other edits in the batch (propose follow-ups after they are accepted). set_measures replaces all measures of a criterion: boolean measures use maxValue 1 with anchors for 0 and 1; scale measures need an anchor for every integer 0..maxValue. Performance levels: update_rubric.patch.defaultLevels changes the rubric-wide defaults (every inheriting criterion follows); a criterion given its own levels or scale becomes custom; update_criterion levelsMode "inherit" returns it to the defaults. clone_criterion duplicates a criterion (with its sub-criteria, assumptions and measures) right after the original.',
 		parameters: jsonSchemaFor(proposeEditsSchema)
 	},
 	{
@@ -93,6 +94,7 @@ export function rubricSnapshot(rubric: Rubric, criteria: Criterion[]) {
 		version: rubric.version,
 		context: rubric.context,
 		assumptions: rubric.assumptions.map((a) => ({ id: a.id, text: a.text })),
+		defaultLevels: rubric.defaultLevels,
 		criteria: [...criteria]
 			.sort((a, b) => a.order - b.order)
 			.map((c) => ({
@@ -103,6 +105,7 @@ export function rubricSnapshot(rubric: Rubric, criteria: Criterion[]) {
 				weight: c.weight,
 				scale: [c.scaleMin, c.scaleMax],
 				levels: c.levels,
+				levelsMode: c.levelsMode,
 				assumptions: c.assumptions.map((a) => ({ id: a.id, text: a.text })),
 				compileStatus: c.compileStatus,
 				measures: c.measures.map((m) => ({
@@ -290,9 +293,20 @@ export function validateEditRefs(
 					errs.push(`${at}: unknown parentId "${e.patch.parentId}"`);
 				break;
 			case 'remove_criterion':
+			case 'clone_criterion':
 			case 'add_criterion_assumption':
 				needC(e.criterionId);
 				break;
+			case 'update_rubric': {
+				if (e.patch.defaultLevels) {
+					try {
+						normalizeDefaultLevels(e.patch.defaultLevels);
+					} catch (err) {
+						errs.push(`${at}: ${errorMessage(err)}`);
+					}
+				}
+				break;
+			}
 			case 'remove_criterion_assumption': {
 				const c = needC(e.criterionId);
 				if (c && !c.assumptions.some((a) => a.id === e.assumptionId))

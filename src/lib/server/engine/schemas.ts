@@ -111,7 +111,12 @@ const criterionFields = {
 	weight: z.number().positive().optional(),
 	scaleMin: z.number().optional(),
 	scaleMax: z.number().optional(),
-	levels: z.array(levelSchema).optional()
+	levels: z
+		.array(levelSchema)
+		.optional()
+		.describe(
+			"This criterion's own performance levels. Giving levels or a scale makes the criterion use custom levels; omit them to use the rubric's default levels."
+		)
 };
 
 export const rubricEditSchema = z.discriminatedUnion('op', [
@@ -120,7 +125,15 @@ export const rubricEditSchema = z.discriminatedUnion('op', [
 		patch: z.object({
 			name: z.string().optional(),
 			description: z.string().optional(),
-			context: z.string().optional()
+			context: z.string().optional(),
+			defaultLevels: z
+				.array(levelSchema)
+				.min(2)
+				.max(11)
+				.optional()
+				.describe(
+					'Rubric-wide default performance levels (2..11, unique whole-number scores, non-empty labels). Every criterion that inherits the defaults follows the change (and needs regrading); criteria with custom levels are unaffected.'
+				)
 		})
 	}),
 	z.object({ op: z.literal('add_rubric_assumption'), text: z.string().min(1) }),
@@ -132,7 +145,25 @@ export const rubricEditSchema = z.discriminatedUnion('op', [
 	z.object({
 		op: z.literal('update_criterion'),
 		criterionId: z.string(),
-		patch: z.object({ ...criterionFields, order: z.number().optional() })
+		patch: z.object({
+			...criterionFields,
+			order: z.number().optional(),
+			levelsMode: z
+				.enum(['inherit', 'custom'])
+				.optional()
+				.describe(
+					"'inherit' re-applies the rubric's default levels (levels/scale in the same patch are ignored); 'custom' keeps the current levels but stops following the defaults."
+				)
+		})
+	}),
+	z.object({
+		op: z.literal('clone_criterion'),
+		criterionId: z.string(),
+		title: z
+			.string()
+			.min(1)
+			.optional()
+			.describe('Title of the copy; defaults to the original title + " (copy)"')
 	}),
 	z.object({ op: z.literal('remove_criterion'), criterionId: z.string() }),
 	z.object({

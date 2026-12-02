@@ -33,6 +33,16 @@ import { DEFAULT_PERSONA, STANCES } from '#lib/personas';
 import { DEFAULT_ASSISTANT } from '#lib/assistant';
 import { publish } from './events';
 import { ENV_KEYS } from './llm/env';
+import {
+	copyLevels,
+	defaultLevels,
+	genericLevels,
+	levelsScale,
+	matchesDefaults,
+	normalizeDefaultLevels
+} from './levels';
+
+export { DEFAULT_LEVELS, defaultLevels } from './levels';
 
 /** Error carrying an HTTP-ish status; API routes map it to a response. */
 export class RepoError extends Error {
@@ -563,6 +573,25 @@ export function updateSettings(patch: SettingsPatch): AppSettings {
 
 // ---------------------------------------------------------------- rubrics
 
+/** Stored default levels; anything invalid/missing reads as the generic 0–4 set. */
+function readDefaultLevels(raw: unknown): ScoreLevel[] {
+	const parsed = j<ScoreLevel[]>(raw, []);
+	try {
+		return normalizeDefaultLevels(parsed);
+	} catch {
+		return genericLevels();
+	}
+}
+
+/** normalizeDefaultLevels as a 400 RepoError. */
+function checkDefaultLevels(levels: ScoreLevel[]): ScoreLevel[] {
+	try {
+		return normalizeDefaultLevels(levels);
+	} catch (e) {
+		throw new RepoError(e instanceof Error ? e.message : 'Invalid default levels');
+	}
+}
+
 function rowToRubric(r: Row): Rubric {
 	return {
 		id: txt(r.id),
@@ -571,6 +600,7 @@ function rowToRubric(r: Row): Rubric {
 		context: txt(r.context),
 		version: Number(r.version),
 		assumptions: j<Assumption[]>(r.assumptions, []),
+		defaultLevels: readDefaultLevels(r.default_levels),
 		createdAt: txt(r.created_at),
 		updatedAt: txt(r.updated_at)
 	};
@@ -593,16 +623,18 @@ function requireRubric(id: string): Rubric {
 
 function writeRubric(r: Rubric): void {
 	run(
-		`INSERT INTO rubrics (id,name,description,context,version,assumptions,created_at,updated_at)
-		 VALUES (?,?,?,?,?,?,?,?)
+		`INSERT INTO rubrics (id,name,description,context,version,assumptions,default_levels,created_at,updated_at)
+		 VALUES (?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(id) DO UPDATE SET name=excluded.name, description=excluded.description, context=excluded.context,
-		   version=excluded.version, assumptions=excluded.assumptions, updated_at=excluded.updated_at`,
+		   version=excluded.version, assumptions=excluded.assumptions, default_levels=excluded.default_levels,
+		   updated_at=excluded.updated_at`,
 		r.id,
 		r.name,
 		r.description,
 		r.context,
 		r.version,
 		JSON.stringify(r.assumptions),
+		JSON.stringify(r.defaultLevels),
 		r.createdAt,
 		r.updatedAt
 	);
@@ -613,8 +645,11 @@ export function createRubric(input: {
 	description?: string;
 	context?: string;
 	assumptions?: Assumption[];
+	/** Validated (2..11 levels, unique integer scores, labels); defaults to the generic 0–4 set. */
+	defaultLevels?: ScoreLevel[];
 }): Rubric {
 	const t = now();
+	const levels = input.defaultLevels ? checkDefaultLevels(input.defaultLevels) : genericLevels();
 	const r: Rubric = {
 		id: randomUUID(),
 		name: input.name,
@@ -622,6 +657,7 @@ export function createRubric(input: {
 		context: input.context ?? '',
 		version: 1,
 		assumptions: input.assumptions ?? [],
+		defaultLevels: levels,
 		createdAt: t,
 		updatedAt: t
 	};
@@ -652,6 +688,7 @@ function rowToCriterion(r: Row): StoredCriterion {
 		scaleMin: Number(r.scale_min),
 		scaleMax: Number(r.scale_max),
 		levels: j<ScoreLevel[]>(r.levels, []),
+		levelsMode: r.levels_mode === 'inherit' ? 'inherit' : 'custom',
 		assumptions: j<Assumption[]>(r.assumptions, []),
 		measures: j<Measure[]>(r.measures, []),
 		compileStatus: r.compile_status as Criterion['compileStatus'],
@@ -685,11 +722,11 @@ export function getCriterion(id: string): Criterion | undefined {
 
 function writeCriterion(c: StoredCriterion): void {
 	run(
-		`INSERT INTO criteria (id,rubric_id,parent_id,ord,title,description,weight,scale_min,scale_max,levels,assumptions,measures,compile_status,hash,measures_authored_hash,updated_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		`INSERT INTO criteria (id,rubric_id,parent_id,ord,title,description,weight,scale_min,scale_max,levels,levels_mode,assumptions,measures,compile_status,hash,measures_authored_hash,updated_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(id) DO UPDATE SET parent_id=excluded.parent_id, ord=excluded.ord, title=excluded.title,
 		   description=excluded.description, weight=excluded.weight, scale_min=excluded.scale_min, scale_max=excluded.scale_max,
-		   levels=excluded.levels, assumptions=excluded.assumptions, measures=excluded.measures,
+		   levels=excluded.levels, levels_mode=excluded.levels_mode, assumptions=excluded.assumptions, measures=excluded.measures,
 		   compile_status=excluded.compile_status, hash=excluded.hash, measures_authored_hash=excluded.measures_authored_hash,
 		   updated_at=excluded.updated_at`,
 		c.id,
@@ -702,6 +739,7 @@ function writeCriterion(c: StoredCriterion): void {
 		c.scaleMin,
 		c.scaleMax,
 		JSON.stringify(c.levels),
+		c.levelsMode,
 		JSON.stringify(c.assumptions),
 		JSON.stringify(c.measures),
 		c.compileStatus,
@@ -727,51 +765,6 @@ export function setCompileStatus(
 	writeCriterion(c);
 	const out = strip(c);
 	publish(c.rubricId, { type: 'criterion', criterion: out });
-	return out;
-}
-
-export const DEFAULT_LEVELS: ScoreLevel[] = [
-	{
-		score: 0,
-		label: 'Unacceptable',
-		descriptor: 'Does not address the criterion, or the response is fundamentally deficient.'
-	},
-	{
-		score: 1,
-		label: 'Marginal',
-		descriptor: 'Addresses the criterion only partially; significant weaknesses or omissions.'
-	},
-	{
-		score: 2,
-		label: 'Acceptable',
-		descriptor:
-			'Meets the basic requirements of the criterion; weaknesses are minor and correctable.'
-	},
-	{
-		score: 3,
-		label: 'Good',
-		descriptor: 'Fully meets the criterion with clear, well-supported detail and few weaknesses.'
-	},
-	{
-		score: 4,
-		label: 'Outstanding',
-		descriptor:
-			'Exceeds the criterion with exceptional, specific and well-substantiated detail; no weaknesses.'
-	}
-];
-
-/** Default levels for a scale: the standard 0–4 set, or generic numbered levels for other ranges. */
-export function defaultLevels(scaleMin: number, scaleMax: number): ScoreLevel[] {
-	if (scaleMin === 0 && scaleMax === 4) return DEFAULT_LEVELS.map((l) => ({ ...l }));
-	const lo = Math.ceil(scaleMin);
-	const hi = Math.floor(scaleMax);
-	if (hi - lo > 10 || hi < lo)
-		return [
-			{ score: scaleMin, label: 'Lowest', descriptor: 'Does not meet the criterion.' },
-			{ score: scaleMax, label: 'Highest', descriptor: 'Fully meets or exceeds the criterion.' }
-		];
-	const out: ScoreLevel[] = [];
-	for (let s = lo; s <= hi; s++) out.push({ score: s, label: `Level ${s}`, descriptor: '' });
 	return out;
 }
 
@@ -1178,7 +1171,14 @@ export function applyEdits(
 	rubricId: string,
 	edits: RubricEdit[],
 	meta: { summary: string; source: RubricChange['source'] }
-): { rubric: Rubric; criteria: Criterion[]; change: RubricChange; affectedCriterionIds: string[] } {
+): {
+	rubric: Rubric;
+	criteria: Criterion[];
+	change: RubricChange;
+	affectedCriterionIds: string[];
+	/** Criteria created by add_criterion / clone_criterion (clone roots before their descendants). */
+	createdCriterionIds: string[];
+} {
 	const result = tx(() => {
 		const rubric = requireRubric(rubricId);
 		const existing = listStoredCriteria(rubricId);
@@ -1189,6 +1189,14 @@ export function applyEdits(
 		const compiledNow = new Set<string>();
 		const t = now();
 		const assumptionSource: Assumption['source'] = meta.source === 'chat' ? 'chat' : 'user';
+		const created: string[] = [];
+		/** Invariant for levelsMode 'inherit': levels/scale mirror the rubric defaults. */
+		const materialize = (c: StoredCriterion) => {
+			c.levels = copyLevels(rubric.defaultLevels);
+			const s = levelsScale(rubric.defaultLevels);
+			c.scaleMin = s.scaleMin;
+			c.scaleMax = s.scaleMax;
+		};
 
 		const need = (id: string) => {
 			const c = byId.get(id);
@@ -1211,6 +1219,10 @@ export function applyEdits(
 					if (e.patch.name !== undefined) rubric.name = e.patch.name;
 					if (e.patch.description !== undefined) rubric.description = e.patch.description;
 					if (e.patch.context !== undefined) rubric.context = e.patch.context;
+					if (e.patch.defaultLevels !== undefined) {
+						rubric.defaultLevels = checkDefaultLevels(e.patch.defaultLevels);
+						for (const c of byId.values()) if (c.levelsMode === 'inherit') materialize(c);
+					}
 					break;
 				}
 				case 'add_rubric_assumption':
@@ -1231,9 +1243,15 @@ export function applyEdits(
 				case 'add_criterion': {
 					const parentId = e.criterion.parentId ?? null;
 					checkParent(parentId);
+					// No levels/scale given → inherit the rubric defaults; otherwise custom.
+					const custom =
+						!!e.criterion.levels?.length ||
+						e.criterion.scaleMin !== undefined ||
+						e.criterion.scaleMax !== undefined;
 					const scaleMin = e.criterion.scaleMin ?? 0;
 					const scaleMax = e.criterion.scaleMax ?? 4;
-					if (scaleMax <= scaleMin) throw new RepoError('scaleMax must be greater than scaleMin');
+					if (custom && scaleMax <= scaleMin)
+						throw new RepoError('scaleMax must be greater than scaleMin');
 					const c: StoredCriterion = {
 						id: randomUUID(),
 						rubricId,
@@ -1247,6 +1265,7 @@ export function applyEdits(
 						levels: e.criterion.levels?.length
 							? cleanLevels(e.criterion.levels)
 							: defaultLevels(scaleMin, scaleMax),
+						levelsMode: custom ? 'custom' : 'inherit',
 						assumptions: [],
 						measures: [],
 						compileStatus: 'uncompiled',
@@ -1254,7 +1273,46 @@ export function applyEdits(
 						updatedAt: t,
 						measuresAuthoredHash: null
 					};
+					if (!custom) materialize(c);
 					byId.set(c.id, c);
+					created.push(c.id);
+					break;
+				}
+				case 'clone_criterion': {
+					const orig = need(e.criterionId);
+					// Subtree in parent-before-child order (BFS), including criteria added earlier in this batch.
+					const subtree: StoredCriterion[] = [orig];
+					for (let i = 0; i < subtree.length; i++)
+						for (const c of byId.values()) if (c.parentId === subtree[i].id) subtree.push(c);
+					const idMap = new Map(subtree.map((c) => [c.id, randomUUID()]));
+					// Make room directly after the original among its siblings.
+					for (const c of byId.values())
+						if (c.parentId === orig.parentId && c.id !== orig.id && c.order > orig.order)
+							c.order += 1;
+					for (const src of subtree) {
+						const isRoot = src.id === orig.id;
+						const copy: StoredCriterion = {
+							...structuredClone(src),
+							id: idMap.get(src.id)!,
+							parentId: isRoot ? src.parentId : idMap.get(src.parentId!)!,
+							order: isRoot ? src.order + 1 : src.order,
+							title: isRoot ? e.title?.trim() || `${src.title} (copy)` : src.title,
+							assumptions: src.assumptions.map((a) => ({
+								id: randomUUID(),
+								text: a.text,
+								source: a.source,
+								createdAt: t
+							})),
+							hash: '',
+							updatedAt: t
+						};
+						// Keep the compile status: measures that were current for the original are current
+						// for the copy (a new title alone does not make them stale).
+						if (src.measuresAuthoredHash && src.measuresAuthoredHash === authoredHash(src))
+							copy.measuresAuthoredHash = authoredHash(copy);
+						byId.set(copy.id, copy);
+						created.push(copy.id);
+					}
 					break;
 				}
 				case 'update_criterion': {
@@ -1270,11 +1328,20 @@ export function applyEdits(
 					if (p.title !== undefined) c.title = p.title;
 					if (p.description !== undefined) c.description = p.description;
 					if (p.weight !== undefined) c.weight = p.weight;
-					if (p.scaleMin !== undefined) c.scaleMin = p.scaleMin;
-					if (p.scaleMax !== undefined) c.scaleMax = p.scaleMax;
-					if (c.scaleMax <= c.scaleMin)
-						throw new RepoError('scaleMax must be greater than scaleMin');
-					if (p.levels !== undefined) c.levels = cleanLevels(p.levels);
+					if (p.levelsMode === 'inherit') {
+						// Re-apply the rubric defaults; levels/scale in the same patch are ignored.
+						c.levelsMode = 'inherit';
+						materialize(c);
+					} else {
+						const touchesLevels =
+							p.levels !== undefined || p.scaleMin !== undefined || p.scaleMax !== undefined;
+						if (touchesLevels || p.levelsMode === 'custom') c.levelsMode = 'custom';
+						if (p.scaleMin !== undefined) c.scaleMin = p.scaleMin;
+						if (p.scaleMax !== undefined) c.scaleMax = p.scaleMax;
+						if (c.scaleMax <= c.scaleMin)
+							throw new RepoError('scaleMax must be greater than scaleMin');
+						if (p.levels !== undefined) c.levels = cleanLevels(p.levels);
+					}
 					if (p.order !== undefined) c.order = p.order;
 					break;
 				}
@@ -1331,10 +1398,11 @@ export function applyEdits(
 			}
 		}
 
-		// Recompute compile status + hashes.
+		// Recompute compile status + hashes (inheriting criteria re-materialized first).
 		const affected: string[] = [];
 		const changedCriteria: StoredCriterion[] = [];
 		for (const c of byId.values()) {
+			if (c.levelsMode === 'inherit') materialize(c);
 			const ah = authoredHash(c);
 			if (compiledNow.has(c.id)) {
 				c.measuresAuthoredHash = ah;
@@ -1408,7 +1476,13 @@ export function applyEdits(
 				change.createdAt
 			);
 		}
-		return { rubric, changedCriteria: changedCriteria.map(strip), change, affected };
+		return {
+			rubric,
+			changedCriteria: changedCriteria.map(strip),
+			change,
+			affected,
+			created: created.filter((id) => byId.has(id))
+		};
 	});
 
 	// Publish after commit.
@@ -1419,7 +1493,8 @@ export function applyEdits(
 		rubric: result.rubric,
 		criteria: listCriteria(rubricId),
 		change: result.change,
-		affectedCriterionIds: result.affected
+		affectedCriterionIds: result.affected,
+		createdCriterionIds: result.created
 	};
 }
 
@@ -1586,8 +1661,10 @@ export interface RubricExport {
 	format: 'evalbot-rubric';
 	formatVersion: 1;
 	exportedAt: string;
-	rubric: Pick<Rubric, 'name' | 'description' | 'context' | 'assumptions'>;
-	criteria: Pick<
+	rubric: Pick<Rubric, 'name' | 'description' | 'context' | 'assumptions'> &
+		Partial<Pick<Rubric, 'defaultLevels'>>;
+	/** levelsMode is optional on import (exports made before inheritance existed lack it). */
+	criteria: (Pick<
 		Criterion,
 		| 'id'
 		| 'parentId'
@@ -1600,7 +1677,8 @@ export interface RubricExport {
 		| 'levels'
 		| 'assumptions'
 		| 'measures'
-	>[];
+	> &
+		Partial<Pick<Criterion, 'levelsMode'>>)[];
 }
 
 export function exportRubric(rubricId: string): RubricExport {
@@ -1613,7 +1691,8 @@ export function exportRubric(rubricId: string): RubricExport {
 			name: r.name,
 			description: r.description,
 			context: r.context,
-			assumptions: r.assumptions
+			assumptions: r.assumptions,
+			defaultLevels: r.defaultLevels
 		},
 		criteria: listCriteria(rubricId).map((c) => ({
 			id: c.id,
@@ -1625,6 +1704,7 @@ export function exportRubric(rubricId: string): RubricExport {
 			scaleMin: c.scaleMin,
 			scaleMax: c.scaleMax,
 			levels: c.levels,
+			levelsMode: c.levelsMode,
 			assumptions: c.assumptions,
 			measures: c.measures
 		}))
@@ -1647,8 +1727,11 @@ export function importRubric(data: Omit<RubricExport, 'exportedAt'> & { exported
 			name: data.rubric.name,
 			description: data.rubric.description,
 			context: data.rubric.context,
-			assumptions: fresh(data.rubric.assumptions)
+			assumptions: fresh(data.rubric.assumptions),
+			defaultLevels: data.rubric.defaultLevels?.length ? data.rubric.defaultLevels : undefined
 		});
+		const defaults = rubric.defaultLevels;
+		const defaultScale = levelsScale(defaults);
 		const idMap = new Map(data.criteria.map((c) => [c.id, randomUUID()]));
 		const byOld = new Map(data.criteria.map((c) => [c.id, c]));
 		const depth = (id: string) => {
@@ -1683,6 +1766,12 @@ export function importRubric(data: Omit<RubricExport, 'exportedAt'> & { exported
 				levels: src.levels?.length
 					? cleanLevels(src.levels)
 					: defaultLevels(src.scaleMin ?? 0, src.scaleMax ?? 4),
+				// Exports without levelsMode: inherit iff the levels/scale equal the rubric defaults.
+				levelsMode:
+					src.levelsMode ??
+					(matchesDefaults(src.levels, src.scaleMin ?? 0, src.scaleMax ?? 4, defaults)
+						? 'inherit'
+						: 'custom'),
 				assumptions: fresh(src.assumptions),
 				measures,
 				compileStatus: measures.length ? 'compiled' : 'uncompiled',
@@ -1690,6 +1779,11 @@ export function importRubric(data: Omit<RubricExport, 'exportedAt'> & { exported
 				updatedAt: t,
 				measuresAuthoredHash: null
 			};
+			if (c.levelsMode === 'inherit') {
+				c.levels = copyLevels(defaults);
+				c.scaleMin = defaultScale.scaleMin;
+				c.scaleMax = defaultScale.scaleMax;
+			}
 			if (measures.length) c.measuresAuthoredHash = authoredHash(c);
 			c.hash = criterionHash(c, rubric);
 			writeCriterion(c);

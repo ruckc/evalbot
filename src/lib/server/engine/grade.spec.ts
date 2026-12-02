@@ -30,6 +30,7 @@ const rubric: Rubric = {
 	assumptions: [
 		{ id: 'a1', text: 'Résumés count as evidence of staffing.', source: 'user', createdAt: '' }
 	],
+	defaultLevels: [],
 	createdAt: '',
 	updatedAt: ''
 };
@@ -48,6 +49,7 @@ const crit: Criterion = {
 		{ score: 0, label: 'Poor', descriptor: '' },
 		{ score: 4, label: 'Great', descriptor: '' }
 	],
+	levelsMode: 'custom',
 	assumptions: [],
 	measures: [
 		{

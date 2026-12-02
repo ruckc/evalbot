@@ -9,6 +9,7 @@ const rubric: Rubric = {
 	context: 'ctx',
 	version: 1,
 	assumptions: [{ id: 'a1', text: 'assume X', source: 'user', createdAt: 't' }],
+	defaultLevels: [],
 	createdAt: 't',
 	updatedAt: 't'
 };
@@ -24,6 +25,7 @@ const crit: Criterion = {
 	scaleMin: 0,
 	scaleMax: 4,
 	levels: [{ score: 0, label: 'Bad', descriptor: 'x' }],
+	levelsMode: 'custom',
 	assumptions: [],
 	measures: [],
 	compileStatus: 'uncompiled',

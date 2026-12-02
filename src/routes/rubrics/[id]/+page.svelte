@@ -14,7 +14,7 @@
 	import RubricContextEditor from '#lib/components/RubricContextEditor.svelte';
 	import { api, errorMessage } from '#lib/client/api';
 	import { childrenOf, descendants, flatten, isLeaf } from '#lib/client/criteria';
-	import { defaultLevels, saveEdits } from '#lib/client/edits';
+	import { saveEdits } from '#lib/client/edits';
 	import { getRubricLive } from '#lib/client/live.svelte';
 	import type { Criterion, RubricEdit } from '#lib/types';
 
@@ -50,7 +50,8 @@
 			id: c.id,
 			label: c.title || 'Untitled',
 			icon: kids.length ? 'folder' : statusIcon[c.compileStatus],
-			badge: `w ${c.weight}`,
+			// Custom performance levels are flagged in the badge (it never truncates, unlike the label).
+			badge: !kids.length && c.levelsMode === 'custom' ? `w ${c.weight} · custom` : `w ${c.weight}`,
 			children: kids.length ? kids.map(toNode) : undefined
 		};
 	}
@@ -79,27 +80,22 @@
 	async function addCriterion(parentId: string | null) {
 		const before = new Set(live.criteria.map((c) => c.id));
 		const siblings = childrenOf(live.criteria, parentId);
+		// No scale/levels: the new criterion inherits the rubric's default levels.
 		const r = await saveEdits(
 			live,
 			[
 				{
 					op: 'add_criterion',
-					criterion: {
-						title: 'New criterion',
-						parentId,
-						description: '',
-						weight: 1,
-						scaleMin: 0,
-						scaleMax: 4,
-						levels: defaultLevels(0, 4)
-					}
+					criterion: { title: 'New criterion', parentId, description: '', weight: 1 }
 				}
 			],
 			'Added criterion',
 			{ quiet: true }
 		);
 		if (!r) return;
-		const added = live.criteria.find((c) => !before.has(c.id));
+		const addedId = r.createdCriterionIds?.[0];
+		const added =
+			live.criteria.find((c) => c.id === addedId) ?? live.criteria.find((c) => !before.has(c.id));
 		if (added) {
 			selected = added.id;
 			if (added.order <= (siblings.at(-1)?.order ?? -1)) {
@@ -130,6 +126,38 @@
 		}));
 		await saveEdits(live, edits, `Removed “${c.title}”`, { quiet: true });
 		selected = RUBRIC_NODE;
+	}
+
+	async function duplicateCriterion(c: Criterion) {
+		const desc = descendants(live.criteria, c.id);
+		if (
+			desc.length &&
+			!(await dialogs.confirm(
+				`Duplicate section “${c.title}” with its ${desc.length} sub-criteria?`,
+				{ title: 'Duplicate section', okLabel: 'Duplicate' }
+			))
+		)
+			return;
+		const before = new Set(live.criteria.map((x) => x.id));
+		// New criteria have no grades, so saveEdits shows no outdated-grades notice for them.
+		const r = await saveEdits(
+			live,
+			[{ op: 'clone_criterion', criterionId: c.id }],
+			`Duplicated “${c.title}”`,
+			{ quiet: true }
+		);
+		if (!r) return;
+		const createdId = r.createdCriterionIds?.[0];
+		const copy =
+			live.criteria.find((x) => x.id === createdId) ??
+			// Fallback: the new criterion that sits beside the original.
+			live.criteria.find((x) => !before.has(x.id) && (x.parentId ?? null) === (c.parentId ?? null));
+		if (copy) {
+			selected = copy.id;
+			toasts.success(`Duplicated as “${copy.title}”`);
+		} else {
+			toasts.success(`Duplicated “${c.title}”`);
+		}
 	}
 
 	function canDrop(sources: TreeNode[], target: TreeNode) {
@@ -233,6 +261,16 @@
 						<Button
 							size="sm"
 							variant="minimal"
+							icon="copy"
+							aria-label={`Duplicate ${node.label}`}
+							onclick={() => {
+								const c = live.criteria.find((x) => x.id === node.id);
+								if (c) void duplicateCriterion(c);
+							}}
+						/>
+						<Button
+							size="sm"
+							variant="minimal"
 							icon="plus"
 							aria-label={`Add sub-criterion to ${node.label}`}
 							onclick={() => addCriterion(node.id)}
@@ -271,6 +309,7 @@
 					isLeaf={isLeaf(live.criteria, selectedCriterion.id)}
 					path={selectedPath}
 					ondelete={() => selectedCriterion && removeCriterion(selectedCriterion)}
+					onduplicate={() => selectedCriterion && duplicateCriterion(selectedCriterion)}
 				/>
 			{/key}
 		{:else if live.rubric}

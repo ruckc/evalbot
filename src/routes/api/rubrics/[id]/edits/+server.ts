@@ -15,7 +15,7 @@ function describe(edits: RubricEdit[]): string {
 	return `Edited rubric (${ops.join(', ')})`;
 }
 
-/** body {edits, summary?} → { rubric, criteria, change, affectedCriterionIds } */
+/** body {edits, summary?} → { rubric, criteria, change, affectedCriterionIds, createdCriterionIds } */
 export const POST: RequestHandler = ({ params, request }) =>
 	respond(async () => {
 		const input = await body(request, schema);
