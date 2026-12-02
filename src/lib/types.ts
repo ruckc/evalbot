@@ -250,6 +250,13 @@ export interface DocumentFile {
 	/** Path inside the uploaded archive (e.g. "volumes/tech.pdf"), or null for a direct PDF upload. */
 	archivePath: string | null;
 	order: number; // reading order within the submission (natural sort of archive paths)
+	kind: 'pdf' | 'docx';
+	/**
+	 * Where page numbers come from: 'pdf' = real PDF pages; 'rendered' = page breaks Word recorded when
+	 * the .docx was last saved (w:lastRenderedPageBreak / explicit page breaks); 'estimated' = no layout
+	 * info, text split into ~page-sized chunks. UIs show 'estimated' pages as approximate ("p. ~3").
+	 */
+	pageBasis: 'pdf' | 'rendered' | 'estimated';
 	sizeBytes: number;
 	pageCount: number;
 	sha256: string;
@@ -274,6 +281,13 @@ export interface EvalDocument {
 	/** sha256 of the uploaded bytes (PDF or zip) */
 	sha256: string;
 	files: DocumentFile[];
+	/**
+	 * sha256 over the ordered files' sha256s. Changes when files are added/removed/reprocessed;
+	 * grades record it (Grade.documentHash) so they go stale when the submission's content changes.
+	 */
+	contentHash: string;
+	/** True when the original upload (zip) is kept, so skipped entries can be reprocessed. */
+	hasSource: boolean;
 	/** Archive entries that were not ingested (non-PDF, nested archive, hidden/system file, too large…). */
 	skipped: { path: string; reason: string }[];
 	status: 'processing' | 'ready' | 'error';
@@ -308,6 +322,7 @@ export interface Grade {
 	judgeId: string;
 	criterionHash: string; // hash of the criterion at grading time
 	judgeHash: string; // judge.configHash at grading time ('' for grades made before personas existed)
+	documentHash: string; // document.contentHash at grading time
 	rubricVersion: number;
 	status: GradeStatus;
 	measureResults: MeasureResult[];
@@ -333,7 +348,7 @@ export interface CellAggregate {
 	meanNormalized: number | null;
 	stdDevNormalized: number | null;
 	disagreement: boolean;
-	stale: boolean; // any done grade whose criterionHash !== criterion.hash or judgeHash !== judge.configHash, or missing enabled-judge grades
+	stale: boolean; // any done grade whose criterionHash !== criterion.hash, judgeHash !== judge.configHash or documentHash !== document.contentHash, or missing enabled-judge grades
 	pending: boolean; // any queued/running
 }
 
