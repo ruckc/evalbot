@@ -10,6 +10,10 @@ run = "bash scripts/download-injection-datasets.sh"
 description = "Evaluate the integrity detector on the downloaded injection datasets. Args: [bento|cracked|all] [--sample N] [--limit N] [--seed S] [--jobs N] [--excerpts N]"
 run = "node packages/integrity/scripts/eval.ts"
 
+[tasks."db:check"]
+description = "Read-only database health check: schema version, integrity, foreign keys, row counts. Arg: [path/to/evalbot.db]"
+run = "node scripts/db-check.mjs"
+
 [tasks.verify]
 description = "Type-check, run all tests, and lint (what must pass before committing)"
 run = ["npm run check", "npm test", "npm run lint"]
