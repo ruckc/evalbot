@@ -145,6 +145,19 @@ export function isGradeStale(
 	);
 }
 
+/** Evidence quotes of done grades found in hidden text / in screening-flagged passages (Evidence.source). */
+export function evidenceSources(grades: Grade[]): { hidden: number; flagged: number } {
+	let hidden = 0;
+	let flagged = 0;
+	for (const g of grades)
+		for (const m of g.measureResults)
+			for (const e of m.evidence) {
+				if (e.source === 'hidden') hidden++;
+				else if (e.source === 'flagged') flagged++;
+			}
+	return { hidden, flagged };
+}
+
 /** Pure aggregation (unit-tested). */
 export function computeMatrix(input: MatrixInput): ResultsMatrix {
 	const { rubric, criteria, documents, judges, grades, settings } = input;
@@ -170,6 +183,8 @@ export function computeMatrix(input: MatrixInput): ResultsMatrix {
 		let acc = 0;
 		const graded: number[] = [];
 		let complete = leaves.length > 0;
+		let docHidden = 0;
+		let docFlagged = 0;
 		for (const c of leaves) {
 			const cellGrades = gradeMap.get(`${d.id}|${c.id}`) ?? [];
 			const enabledGrades = cellGrades.filter((g) => enabledIds.has(g.judgeId));
@@ -195,6 +210,9 @@ export function computeMatrix(input: MatrixInput): ResultsMatrix {
 				if (!g || g.status === 'error' || (g.status === 'done' && g.normalized == null))
 					stale = true;
 			}
+			const { hidden: hiddenEvidence, flagged: flaggedEvidence } = evidenceSources(done);
+			docHidden += hiddenEvidence;
+			docFlagged += flaggedEvidence;
 			cells.push({
 				documentId: d.id,
 				criterionId: c.id,
@@ -204,7 +222,9 @@ export function computeMatrix(input: MatrixInput): ResultsMatrix {
 				stdDevNormalized,
 				disagreement: stdDevNormalized != null && stdDevNormalized > settings.disagreementThreshold,
 				stale,
-				pending
+				pending,
+				hiddenEvidence,
+				flaggedEvidence
 			});
 			if (meanNormalized == null || stale || pending) complete = false;
 			if (meanNormalized != null) {
@@ -216,7 +236,13 @@ export function computeMatrix(input: MatrixInput): ResultsMatrix {
 		}
 		let total: number | null = null;
 		if (graded.length) total = wsum > 0 ? (acc / wsum) * 100 : (mean(graded) as number) * 100;
-		summaries.push({ documentId: d.id, total, complete });
+		summaries.push({
+			documentId: d.id,
+			total,
+			complete,
+			hiddenEvidence: docHidden,
+			flaggedEvidence: docFlagged
+		});
 	}
 
 	return {

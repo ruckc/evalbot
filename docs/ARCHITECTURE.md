@@ -16,8 +16,12 @@ chat, and regrade only what changed.
   `data/uploads/<docId>/source.zip` (v10+; `documents.source_path`). `data/` is gitignored.
   Override dir with env `EVALBOT_DATA_DIR`.
 - PDF text: `unpdf` (`extractText(pdf, { mergePages: false })`) → per-page text. Zip: `fflate` (`unzipSync`
-  with a `filter` that checks each entry's declared size before inflating). Word: `#lib/server/docx.ts`
-  (fflate + `saxes` XML parser; no DTD support → no entity expansion/XXE).
+  with a `filter` that checks each entry's declared size before inflating). Word: `extractDocx` from
+  `@evalbot/integrity` (`packages/integrity/src/docx-extract.ts`, the only .docx extractor; fflate + `saxes`
+  XML parser; no DTD support → no entity expansion/XXE). Extraction + integrity scanning run in worker threads
+  (`#lib/server/parse.ts`, see Document integrity).
+- Integrity detector: workspace package `@evalbot/integrity` (`packages/integrity`, consumed as TS source; see
+  its README). It owns the finding types; `src/lib/types.ts` re-exports them type-only.
 - LLM SDKs: `@anthropic-ai/sdk`, `openai` (also used for openai-compatible via `baseURL`), `@google/genai`.
 - Validation: `zod` v4.
 - UI: `@ruckc/truss-ui`, `@ruckc/truss-chat`, `@ruckc/truss-markdown`. Read their READMEs in
@@ -100,6 +104,14 @@ to the signature and note it.
   (the cell's previous done Grade), options JSON (`{requeued?, onlyStale?}` grade, `{batch, concurrency}` compile));
   `queue_state` single row (id 1, paused 0/1, next_seq). Legacy rule: grades left 'queued'/'running' → 'done'
   (error NULL) if they still carry a score or measure results, else 'error' "Interrupted (server restarted)".
+- **v12 (document integrity)**: `document_findings` (id, document_id FK cascade, file_id FK cascade (NULL =
+  submission level), source 'scan'|'screen', ord, page, kind, severity, excerpt, detail, hidden 0/1, bbox JSON,
+  confidence, category, span_start/span_end = screening span in the page's candidate text, created_at);
+  `file_scans` (file_id PK FK cascade, document_id FK cascade, scanner_version, scanned_at, hidden_chars, pages =
+  JSON ScannedPage[] (visible text + hidden segments; NULL when the scan failed), error); `documents.screening_status`
+  ('none'|'queued'|'running'|'done'|'error'), `screening_at`, `screening_error`, `screening_hash`; `queue_items`
+  rebuilt (rows copied): kind also 'screen' (document_id required), criterion_id nullable (required for grade/
+  compile). Existing files have no scan row (= unscanned → background rescan); content hashes and grades untouched.
 
 ### `#lib/server/repo.ts` (server agent) — all synchronous, returns domain types from `#lib/types`
 
@@ -333,7 +345,49 @@ deleteFileFromDocument(id, fileId): Promise<EvalDocument>               // 409 f
   unique ("name (2).pdf"); same-sha256 files skipped ("duplicate: same content as …"), returned in `skipped`
   together with a zip's skipped entries (not persisted in `document.skipped`).
 
-### `#lib/server/docx.ts` — Word text extraction
+### Document integrity (`@evalbot/integrity`, `#lib/server/{integrity,scanning,parse}.ts`, `engine/screening.ts`)
+
+- **Ingest**: every stored file is extracted AND scanned (`scanFile`) in a parse worker
+  (`@evalbot/integrity/worker`, pool of `EVALBOT_PARSE_WORKERS` (2), recycled after 100 files). Limits:
+  `EVALBOT_MAX_PARSE_PAGES` (2,000), `EVALBOT_MAX_PARSE_CHARS` (20M), `EVALBOT_PARSE_TIMEOUT_SECONDS` (60, per phase:
+  extraction, then scan); over a limit the worker is terminated and the file gets status 'error' with the
+  message ("Too many pages: …", "Took longer than 60 s …"). A failed/timed-out scan is non-fatal: info finding
+  "scan failed: …" (kind pdf-metadata/docx-metadata) and the raw text is used. `EVALBOT_PARSE_WORKER=inline` parses
+  in-process (no hard time limit). `finalizeDocument` re-checks names with `scanName` (submission name — attached to
+  the first file — and each file name / archive path → 'filename-injection').
+- **Startup rescan** (`startBackgroundRescan` in hooks init, 3 s after start): files with no scan or another
+  `SCANNER_VERSION`, one at a time with a 200 ms pause, in the workers; per submission names re-checked, content
+  hash refreshed, screening reset if the scanned pages changed, `document` event. `POST /api/documents/[id]/rescan`
+  does the same for one submission.
+- **Judge text** (`repo.getJudgeView(id)` → `integrity.judgeView`): per scanned file `judgeText(scan pages,
+settings.integrity.hiddenTextPolicy, flagged)`, flagged = screening spans with confidence ≥ minConfidence;
+  unscanned/failed files keep the raw text. Used by grading and the chat `search_documents` tool. The pages API
+  and viewer keep the raw extracted text.
+- **Staleness**: `contentHash = documentContentHash(fileShas, judgeTextDigest)`; the digest (sha over the judge
+  pages) is folded in only when the judge text differs from the raw extracted text. So a clean submission keeps
+  its v10 hash under every policy, while changing the policy, minConfidence (both recompute all hashes and
+  publish `document` events), a rescan or new screening flags outdate exactly the submissions whose judge text
+  changes. Existing grades (made on raw text) go stale only once a scan shows their judge text differs from the
+  raw text (hidden content, or invisible characters that `sanitizeForJudge` removes). A flag on hidden text
+  follows the policy (under 'exclude' it changes nothing).
+- **Grading prompt**: rule 8 in GRADE_SYSTEM explains the integrity markers; `DOCUMENT_END_REMINDER` repeats the
+  untrusted-document rule right after `</document>` (sandwich); file names in markers pass `sanitizeForJudge`.
+- **Evidence.source** (`engine/evidence.evidenceSource`): 'hidden' when `quoteHitsHidden` (page hint only for
+  verified quotes), 'flagged' when the located quote overlaps a flagged span, else 'visible'; unset for unscanned
+  files. `CellAggregate`/`DocumentSummary.hiddenEvidence|flaggedEvidence` count them over done grades.
+- **Screening** (queue kind 'screen', key `screen:<docId>`): `enqueueScreening(rubricId, ids?)` (400 when
+  `integrity.screening.enabled` is false or the model is not configured/exposed); auto-queued after upload/add/
+  reprocess with `autoOnUpload`. A job chunks each file's candidate text (`chunkForScreening`; chunks with
+  `scoreInstructionLike` below `EVALBOT_SCREEN_MIN_SCORE` are skipped — default 0 = screen everything; raise it
+  only for slow local models), one structured request per chunk (purpose 'screen', `SCREEN_SYSTEM` classifier
+  prompt, hidden ranges marked ⟦HIDDEN⟧, chunk sandwiched by instructions, lenient parsing), takes a slot of the
+  screening provider, `EVALBOT_SCREEN_CONCURRENCY` (2) jobs at a time. Quotes located with `locateSpan`; stored as
+  'llm-injection' (source 'screen', confidence, category, span); severity high when hidden or confidence ≥ 0.85,
+  else warning. Findings below minConfidence are stored but hidden from reads/summaries/flags. Results are
+  discarded if the submission changed meanwhile (`screeningInputHash`). Persisted, paused, cancellable (state
+  restored from `options.prevScreening`), recovered at startup like compile jobs; content changes reset it.
+
+### `extractDocx` (in `@evalbot/integrity`) — Word text extraction
 
 `extractDocx(bytes, limits?): { pages: {page, text}[]; pageBasis: 'rendered' | 'estimated' }` (throws `DocxError`).
 Parts located via `[Content_Types].xml` (main document, footnotes, endnotes, styles, numbering); XML parsed with

@@ -32,6 +32,17 @@ export async function loadPdfJs(): Promise<PdfJs> {
 }
 
 /**
+ * Hardened pdf.js options for untrusted submissions: no `eval`-compiled font/function code (pdf.js 6
+ * dropped that path and ignores the flag; kept so a downgrade stays safe), no XFA forms, no document
+ * scripting (scripting needs a viewer-side scripting manager, which EvalBot never creates; it renders no
+ * annotation layer either, so links and form actions in a PDF are never clickable).
+ */
+export const SAFE_PDF_OPTIONS = {
+	isEvalSupported: false,
+	enableXfa: false
+} as const;
+
+/**
  * Starts loading a PDF by URL (await `.promise` for the document; `.destroy()` releases it). CMaps,
  * standard fonts and wasm decoders come from the bundled assets.
  */
@@ -41,6 +52,7 @@ export async function openPdf(url: string): Promise<PDFDocumentLoadingTask> {
 		url,
 		...assets.DATA_URLS,
 		BinaryDataFactory: assets.BundledDataFactory,
-		useWorkerFetch: false
+		useWorkerFetch: false,
+		...SAFE_PDF_OPTIONS
 	});
 }

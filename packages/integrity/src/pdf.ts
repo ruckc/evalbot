@@ -14,6 +14,7 @@ import {
 	type DocumentText
 } from './findings.ts';
 import { scanText } from './text.ts';
+import { pdfActiveContentFromBytes } from './active.ts';
 import type { FindingBox, FindingSeverity, ScanResult } from './types.ts';
 
 // ---------------------------------------------------------------- thresholds
@@ -1105,6 +1106,30 @@ async function metadataTexts(pdf: {
 	return out;
 }
 
+/** Encryption filter name and permission flags as pdf.js reports them (null when unknown). */
+async function encryptionFacts(pdf: {
+	getMetadata(): Promise<{ info: unknown; metadata: unknown }>;
+}): Promise<{ encrypted: string | null; permissions: number[] | null }> {
+	let encrypted: string | null = null;
+	let permissions: number[] | null = null;
+	try {
+		const info = (await pdf.getMetadata()).info as { EncryptFilterName?: unknown } | null;
+		if (typeof info?.EncryptFilterName === 'string' && info.EncryptFilterName)
+			encrypted = info.EncryptFilterName;
+	} catch {
+		/* unknown */
+	}
+	try {
+		const p = await (
+			pdf as unknown as { getPermissions?: () => Promise<number[] | null> }
+		).getPermissions?.();
+		permissions = Array.isArray(p) ? p : null;
+	} catch {
+		/* unknown */
+	}
+	return { encrypted, permissions };
+}
+
 // ---------------------------------------------------------------- scanPdf
 
 async function scanPage(
@@ -1230,7 +1255,11 @@ export async function scanPdf(bytes: Uint8Array): Promise<ScanResult> {
 			}
 		}
 		const result = buildResult(pages, await metadataTexts(pdf));
-		result.findings = dedupeFindings([...result.findings, ...extra]);
+		result.findings = dedupeFindings([
+			...result.findings,
+			...extra,
+			...pdfActiveContentFromBytes(bytes, await encryptionFacts(pdf))
+		]);
 		return result;
 	} finally {
 		await (pdf as unknown as { destroy?: () => Promise<void> }).destroy?.().catch(() => {});

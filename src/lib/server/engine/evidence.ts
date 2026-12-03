@@ -1,5 +1,52 @@
 // Quote verification: does a judge-cited quote actually appear in the document text?
+import {
+	locateSpan,
+	quoteHitsHidden,
+	type FlaggedSpan,
+	type ScannedPage
+} from '@evalbot/integrity';
 import type { DocumentPage, Evidence } from '#lib/types';
+
+/** Integrity data of a submission for attributing evidence (see repo.getJudgeView). */
+export interface EvidenceIntegrity {
+	/** Scanned pages per file id (files without a scan are absent → source left unset). */
+	scans: Map<string, ScannedPage[]>;
+	/** Screening-flagged spans per file id (candidate-text offsets). */
+	flagged: Map<string, FlaggedSpan[]>;
+}
+
+/**
+ * Where a (verified or not) evidence quote comes from: 'hidden' when it matches hidden text
+ * (quoteHitsHidden), 'flagged' when it lies in a passage flagged by LLM screening, else 'visible'.
+ * Left unset when the cited file was never scanned.
+ */
+export function evidenceSource(
+	ev: Evidence,
+	pages: DocumentPage[],
+	integ: EvidenceIntegrity | undefined
+): Evidence['source'] {
+	if (!integ) return undefined;
+	const names = fileNamesOf(pages);
+	const fileName = ev.file ?? (names.length === 1 ? names[0] : null);
+	const fileId = pages.find((p) => p.fileName === fileName)?.fileId;
+	const scan = fileId ? integ.scans.get(fileId) : undefined;
+	if (!fileId || !scan) return undefined;
+	const pageHint = ev.verified ? ev.page : null;
+	if (quoteHitsHidden(ev.quote, scan, pageHint)) return 'hidden';
+	const flags = integ.flagged.get(fileId) ?? [];
+	const candidates = pageHint != null ? [pageHint] : [...new Set(flags.map((f) => f.page))];
+	for (const page of candidates) {
+		const mine = flags.filter((f) => f.page === page);
+		if (!mine.length) continue;
+		const span = locateSpan(
+			scan,
+			{ page, startOffset: 0, endOffset: Number.MAX_SAFE_INTEGER },
+			ev.quote
+		);
+		if (span && mine.some((f) => f.start < span.end && f.end > span.start)) return 'flagged';
+	}
+	return 'visible';
+}
 
 /** Case/whitespace/punctuation-variant normalization used for substring matching. */
 export function normalizeText(s: string): string {

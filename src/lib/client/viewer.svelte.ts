@@ -12,7 +12,14 @@ export interface ViewerTarget {
 	page?: number | null;
 	/** Text to highlight on the page. */
 	quote?: string | null;
+	/** Area to outline on that page (PDF user-space units, e.g. an integrity finding's location). */
+	bbox?: PdfBox | null;
+	/** Short label shown with the outlined area (e.g. "Invisible text (PDF)"). */
+	bboxLabel?: string | null;
 }
+
+/** A rectangle in PDF user space (origin bottom-left, y up). */
+export type PdfBox = { x: number; y: number; width: number; height: number };
 
 class ViewerState {
 	open = $state(false);

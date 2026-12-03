@@ -31,7 +31,11 @@
 	import SubmissionFiles from '#lib/components/submissions/SubmissionFiles.svelte';
 	import SubmissionUpload from '#lib/components/submissions/SubmissionUpload.svelte';
 	import TextViewerDialog from '#lib/components/submissions/TextViewerDialog.svelte';
+	import IntegrityBadge from '#lib/components/submissions/IntegrityBadge.svelte';
+	import SubmissionIntegrity from '#lib/components/submissions/SubmissionIntegrity.svelte';
 	import { api, errorMessage } from '#lib/client/api';
+	import { isolate } from '#lib/client/bidi';
+	import { gradeCitesSuspect, screeningBlock } from '#lib/client/integrity';
 	import {
 		cellJudges,
 		effectiveLeafWeights,
@@ -71,6 +75,13 @@
 		const idx: Record<string, CellAggregate> = {};
 		for (const c of m?.cells ?? []) idx[`${c.documentId}|${c.criterionId}`] = c;
 		return idx;
+	});
+	/** Cells where some judge cited hidden text or a flagged passage. */
+	const suspectCells = $derived.by(() => {
+		const s = new SvelteSet<string>();
+		for (const c of m?.cells ?? [])
+			if (c.grades.some(gradeCitesSuspect)) s.add(`${c.documentId}|${c.criterionId}`);
+		return s;
 	});
 	const totals = $derived.by(() => {
 		const t: Record<string, { total: number | null; complete: boolean }> = {};
@@ -123,8 +134,30 @@
 
 	// ---------- toolbar actions ----------
 
-	let busy = $state<'all' | 'stale' | 'cancel' | null>(null);
+	let busy = $state<'all' | 'stale' | 'cancel' | 'screen' | null>(null);
 	let showUpload = $state(false);
+
+	/** Why AI screening can't run (undefined when a screening model is configured and enabled). */
+	const screenBlock = $derived(screeningBlock(live.integrity));
+
+	// Settings may have changed on the Settings page since the workspace loaded.
+	$effect(() => {
+		void live.refreshSettings();
+	});
+
+	async function screenAll() {
+		busy = 'screen';
+		try {
+			const r = await api.screenRubric(live.id);
+			if (r.queued) queue.toastQueued(`Queued AI screening of ${plural(r.queued, 'submission')}`);
+			else toasts.success('Nothing to screen — every submission is screened');
+			void live.refreshDocuments();
+		} catch (e) {
+			toasts.danger(errorMessage(e));
+		} finally {
+			busy = null;
+		}
+	}
 
 	async function grade(kind: 'all' | 'stale') {
 		busy = kind;
@@ -154,9 +187,8 @@
 	// ---------- per-submission actions ----------
 
 	const expanded = new SvelteSet<string>();
-	let rowBusy = $state<Record<string, 'grade' | 'regrade' | 'cancel' | 'reprocess' | undefined>>(
-		{}
-	);
+	type RowBusy = 'grade' | 'regrade' | 'cancel' | 'reprocess' | 'rescan' | 'screen';
+	let rowBusy = $state<Record<string, RowBusy | undefined>>({});
 	let textReq = $state<TextViewRequest | null>(null);
 	let addTarget = $state<EvalDocument | null>(null);
 	const viewText = (doc: EvalDocument, fileId?: string, page?: number) =>
@@ -173,11 +205,7 @@
 		live.scheduleResults(300);
 	}
 
-	async function withRow<T>(
-		d: EvalDocument,
-		kind: 'grade' | 'regrade' | 'cancel' | 'reprocess',
-		fn: () => Promise<T>
-	) {
+	async function withRow<T>(d: EvalDocument, kind: RowBusy, fn: () => Promise<T>) {
 		rowBusy = { ...rowBusy, [d.id]: kind };
 		try {
 			return await fn();
@@ -191,7 +219,8 @@
 	function gradeDoc(d: EvalDocument, onlyStale: boolean) {
 		return withRow(d, onlyStale ? 'grade' : 'regrade', async () => {
 			const r = await api.grade(live.id, { documentIds: [d.id], onlyStale });
-			if (r.queued) queue.toastQueued(`Queued ${plural(r.queued, 'cell')} for ${d.filename}`);
+			if (r.queued)
+				queue.toastQueued(`Queued ${plural(r.queued, 'cell')} for ${isolate(d.filename)}`);
 			else toasts.success('Nothing to grade — all cells are up to date');
 		});
 	}
@@ -199,7 +228,7 @@
 	async function regradeAll(d: EvalDocument) {
 		const n = cols.length * enabledJudges.length;
 		const ok = await dialogs.confirm(
-			`Regrade all ${plural(n, 'cell')} for ${d.filename}? Existing grades are replaced as new ones finish.`,
+			`Regrade all ${plural(n, 'cell')} for ${isolate(d.filename)}? Existing grades are replaced as new ones finish.`,
 			{ title: 'Regrade everything', okLabel: 'Regrade' }
 		);
 		if (ok) await gradeDoc(d, false);
@@ -220,16 +249,48 @@
 			const n = r.added.length;
 			const still = r.stillSkipped ? ` · ${r.stillSkipped} still skipped` : '';
 			if (n) {
-				toasts.success(`${plural(n, 'file')} added to ${d.filename}${still}`);
+				toasts.success(`${plural(n, 'file')} added to ${isolate(d.filename)}${still}`);
 				expanded.add(d.id);
-			} else toasts.warning(`No skipped files of ${d.filename} could be added${still}`);
+			} else toasts.warning(`No skipped files of ${isolate(d.filename)} could be added${still}`);
 		});
+	}
+
+	function rescan(d: EvalDocument) {
+		return withRow(d, 'rescan', async () => {
+			const doc = await api.rescanDocument(d.id);
+			if (doc) putDoc(doc);
+			else void live.refreshDocuments();
+			toasts.success(`Rescanned ${isolate(d.filename)}`);
+		});
+	}
+
+	function screen(d: EvalDocument) {
+		return withRow(d, 'screen', async () => {
+			const r = await api.screenDocument(d.id);
+			if (!r.queued) {
+				toasts.warning(`${isolate(d.filename)} is already queued for screening or not ready`);
+				return;
+			}
+			if (r.document) putDoc(r.document);
+			else
+				putDoc({
+					...d,
+					screening: { status: 'queued', at: d.screening?.at ?? null, error: null }
+				});
+			queue.toastQueued(`Queued AI screening of ${isolate(d.filename)}`);
+		});
+	}
+
+	/** Expands a submission on its Integrity tab. */
+	function showIntegrity(d: EvalDocument) {
+		detailTab = 'integrity';
+		expanded.add(d.id);
 	}
 
 	async function remove(d: EvalDocument) {
 		const n = filesOf(d).length;
 		const ok = await dialogs.confirm(
-			`Delete “${d.filename}”${n > 1 ? ` (${n} files)` : ''} and all of its grades?`,
+			`Delete “${isolate(d.filename)}”${n > 1 ? ` (${n} files)` : ''} and all of its grades?`,
 			{ title: 'Delete submission', intent: 'danger', okLabel: 'Delete' }
 		);
 		if (!ok) return;
@@ -295,6 +356,39 @@
 				tooltip: !d.hasSource ? NO_SOURCE : undefined,
 				onselect: () => void reprocess(d)
 			});
+		const screeningActive = d.screening?.status === 'queued' || d.screening?.status === 'running';
+		const screenWhy =
+			screenBlock ??
+			(notReady
+				? 'This submission is not ready yet'
+				: screeningActive
+					? 'Screening is already queued'
+					: undefined);
+		items.push(
+			{ divider: true },
+			{
+				label: 'Rescan integrity',
+				icon: 'shield',
+				description: 'Look again for hidden or AI-targeted content',
+				disabled: d.status === 'processing',
+				tooltip: d.status === 'processing' ? 'Wait until processing finishes' : undefined,
+				onselect: () => void rescan(d)
+			},
+			{
+				label: 'Screen with AI',
+				icon: 'sparkles',
+				disabled: !!screenWhy,
+				tooltip: screenWhy,
+				onselect: () => void screen(d)
+			},
+			{
+				label: 'Show integrity findings',
+				icon: 'list',
+				meta: d.integrity?.findings ? String(d.integrity.findings) : undefined,
+				onselect: () => showIntegrity(d)
+			},
+			{ divider: true }
+		);
 		items.push({
 			label: 'View text',
 			icon: 'eye',
@@ -423,8 +517,9 @@
 
 	// ---------- expanded rows: Judges | Files (one choice for the whole page session) ----------
 
-	let detailTab = $state<'judges' | 'files' | null>(null);
-	function tabFor(d: EvalDocument): 'judges' | 'files' {
+	type DetailTab = 'judges' | 'files' | 'integrity';
+	let detailTab = $state<DetailTab | null>(null);
+	function tabFor(d: EvalDocument): DetailTab {
 		if (detailTab) return detailTab;
 		return m?.cells.some((c) => c.documentId === d.id && c.grades.length > 0) ? 'judges' : 'files';
 	}
@@ -489,6 +584,17 @@
 		>
 			Cancel
 		</Button>
+		{#if !screenBlock && docs.length}
+			<Button
+				variant="outlined"
+				icon="sparkles"
+				loading={busy === 'screen'}
+				tooltip="Screen every submission for instructions aimed at AI judges"
+				onclick={screenAll}
+			>
+				Screen all
+			</Button>
+		{/if}
 		{#if docs.length}
 			<Button
 				variant={showUpload ? 'tonal' : 'outlined'}
@@ -683,21 +789,22 @@
 								size="sm"
 								variant="minimal"
 								icon={isOpen ? 'chevron-down' : 'chevron-right'}
-								aria-label={`${isOpen ? 'Hide' : 'Show'} files of ${d.filename}`}
+								aria-label={`${isOpen ? 'Hide' : 'Show'} files of ${isolate(d.filename)}`}
 								aria-expanded={isOpen}
 								aria-controls={`files-${d.id}`}
 								tooltip={false}
 								onclick={() => toggle(d.id)}
 							/>
 							<div class="rhmain">
-								<span class="dnrow" title={d.filename}>
+								<span class="dnrow" title={isolate(d.filename)}>
 									<span class="src" title={src.title}>
 										<Icon name={src.icon} size={13} />
 										<span class="srclabel">{src.label}</span>
 									</span>
-									<span class="dntext">{d.filename}</span>
+									<span class="dntext"><bdi>{d.filename}</bdi></span>
 								</span>
 								<span class="dnmeta">
+									<IntegrityBadge doc={d} onopen={() => showIntegrity(d)} />
 									<span class="muted">{docMeta(d)}</span>
 									{#if d.status === 'processing'}
 										<Tag size="sm" intent="primary">
@@ -735,7 +842,7 @@
 										class="rowprog"
 										size="sm"
 										value={((cols.length - st.pending) / cols.length) * 100}
-										labels={{ progress: `Grading ${d.filename}` }}
+										labels={{ progress: `Grading ${isolate(d.filename)}` }}
 										valueText={`${st.pending} of ${plural(cols.length, 'cell')} pending`}
 									/>
 								{/if}
@@ -744,7 +851,7 @@
 								size="sm"
 								variant="minimal"
 								icon="play"
-								aria-label={`Grade missing & outdated cells of ${d.filename}`}
+								aria-label={`Grade missing & outdated cells of ${isolate(d.filename)}`}
 								tooltip="Grade missing & outdated"
 								loading={rb === 'grade'}
 								disabled={!!gradeBlock}
@@ -752,7 +859,7 @@
 								onclick={() => gradeDoc(d, true)}
 							/>
 							<MenuButton
-								label={`Actions for ${d.filename}`}
+								label={`Actions for ${isolate(d.filename)}`}
 								icon="more"
 								iconOnly
 								tooltip="Actions"
@@ -775,11 +882,17 @@
 										type="button"
 										class="jbtn"
 										data-state={r?.state ?? 'missing'}
-										aria-label={`${d.filename}, ${c.criterion.title}, ${j.label}: ${fmtJudgeScore(r)}, ${stateWord[r?.state ?? 'missing']}`}
+										aria-label={`${isolate(d.filename)}, ${c.criterion.title}, ${j.label}: ${fmtJudgeScore(r)}, ${stateWord[r?.state ?? 'missing']}`}
 										title={r?.note ?? undefined}
 										onclick={() => open(d.id, c.criterion.id, j.id)}
 									>
 										{fmtJudgeScore(r)}
+										{#if gradeCitesSuspect(r?.grade)}<span
+												class="ico err"
+												title="Cited hidden text or a flagged passage — possible manipulation"
+											>
+												⚠
+											</span>{/if}
 										{#if r?.state === 'pending'}<Spinner size={10} />
 										{:else if r?.state === 'outdated'}<span class="ico warn">
 												<Icon name="history" size={10} />
@@ -799,7 +912,7 @@
 									type="button"
 									class="jbtn mean"
 									data-heat={heat(cell?.meanNormalized ?? null)}
-									aria-label={`${d.filename}, ${c.criterion.title}: mean ${fmtScore(cell?.meanScore)}${cell?.disagreement ? ', judges disagree' : ''}`}
+									aria-label={`${isolate(d.filename)}, ${c.criterion.title}: mean ${fmtScore(cell?.meanScore)}${cell?.disagreement ? ', judges disagree' : ''}`}
 									onclick={() => open(d.id, c.criterion.id)}
 								>
 									{fmtScore(cell?.meanScore)}
@@ -813,8 +926,9 @@
 								<SummaryCell
 									{cell}
 									rows={jrows}
+									suspect={suspectCells.has(key)}
 									criterion={c.criterion}
-									name={`${d.filename}, ${c.criterion.title}`}
+									name={`${isolate(d.filename)}, ${c.criterion.title}`}
 									onopen={() => open(d.id, c.criterion.id)}
 								/>
 							</td>
@@ -832,17 +946,34 @@
 						<td colspan={perJudge ? cols.length * (enabledJudges.length + 1) + 2 : cols.length + 2}>
 							<div class="detailin">
 								<Tabs
-									label={`Details of ${d.filename}`}
+									label={`Details of ${isolate(d.filename)}`}
 									value={tabFor(d)}
-									onchange={(v: string) => (detailTab = v === 'files' ? 'files' : 'judges')}
+									onchange={(v: string) =>
+										(detailTab = v === 'files' || v === 'integrity' ? v : 'judges')}
 									tabs={[
 										{ id: 'judges', label: 'Judges', icon: 'users' },
-										{ id: 'files', label: `Files (${filesOf(d).length})`, icon: 'file' }
+										{ id: 'files', label: `Files (${filesOf(d).length})`, icon: 'file' },
+										{
+											id: 'integrity',
+											label: d.integrity?.findings
+												? `Integrity (${d.integrity.findings})`
+												: 'Integrity',
+											icon: 'shield'
+										}
 									]}
 								>
 									{#snippet panel(tab: string)}
 										<div class="tabpanel">
-											{#if tab === 'judges'}
+											{#if tab === 'integrity'}
+												<SubmissionIntegrity
+													doc={d}
+													{screenBlock}
+													rescanning={rb === 'rescan'}
+													screening={rb === 'screen'}
+													onrescan={() => rescan(d)}
+													onscreen={() => screen(d)}
+												/>
+											{:else if tab === 'judges'}
 												<SubmissionJudges
 													doc={d}
 													{cols}

@@ -18,6 +18,13 @@ export {
 	type RecoveryResult
 } from './queueControl';
 export { runChatTurn, startChatTurn, isChatBusy, type ChatTurnOptions } from './chat';
+export {
+	enqueueScreening,
+	screenDocument,
+	screenKey,
+	SCREENING_DISABLED,
+	SCREENING_NOT_CONFIGURED
+} from './screening';
 export { applyProposal, rejectProposal } from './proposals';
 export { assistantClient, resolveAssistant, ASSISTANT_NOT_CONFIGURED } from './common';
 export type { QueueStatus } from './queue';

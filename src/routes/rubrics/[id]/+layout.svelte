@@ -222,6 +222,8 @@
 	fileId={viewer.target?.fileId}
 	page={viewer.target?.page}
 	quote={viewer.target?.quote}
+	bbox={viewer.target?.bbox}
+	bboxLabel={viewer.target?.bboxLabel}
 	seq={viewer.seq}
 />
 

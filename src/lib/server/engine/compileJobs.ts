@@ -99,6 +99,7 @@ class CompileJobs {
 		let n = 0;
 		for (const it of items) {
 			if (this.jobs.get(it.key)?.controller.signal.aborted === false) continue;
+			if (!it.criterionId) continue;
 			this.add({
 				key: it.key,
 				rubricId: it.rubricId,

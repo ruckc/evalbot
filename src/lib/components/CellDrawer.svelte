@@ -11,9 +11,12 @@
 		Panel,
 		Tag,
 		Text,
+		Tooltip,
 		toasts
 	} from '@ruckc/truss-ui';
-	import { Markdown } from '@ruckc/truss-markdown';
+	import SafeMarkdown from './SafeMarkdown.svelte';
+	import { evidenceSourceTag } from '#lib/client/integrity';
+	import { isolate } from '#lib/client/bidi';
 	import { api, errorMessage } from '#lib/client/api';
 	import { queue } from '#lib/client/queue.svelte';
 	import { gradeStaleReason } from '#lib/client/cells';
@@ -119,7 +122,7 @@
 
 <Drawer
 	bind:open
-	title={criterion && doc ? `${criterion.title} — ${doc.filename}` : 'Grade details'}
+	title={criterion && doc ? `${criterion.title} — ${isolate(doc.filename)}` : 'Grade details'}
 	position="right"
 	width="min(46rem, 96vw)"
 >
@@ -208,7 +211,7 @@
 								{/if}
 							{/if}
 							{#if g.summary}
-								<div class="md"><Markdown text={g.summary} headingOffset={3} /></div>
+								<div class="md"><SafeMarkdown text={g.summary} headingOffset={3} /></div>
 							{/if}
 							{#each g.measureResults as mr (mr.measureId)}
 								{@const m = measureFor(mr.measureId)}
@@ -227,7 +230,7 @@
 										</Tag>
 									</div>
 									{#if mr.rationale}
-										<div class="md"><Markdown text={mr.rationale} headingOffset={3} /></div>
+										<div class="md"><SafeMarkdown text={mr.rationale} headingOffset={3} /></div>
 									{/if}
 									{#if mr.evidence.length}
 										<ul class="evidence">
@@ -235,8 +238,9 @@
 												{@const href = evidenceHref(doc, ev)}
 												{@const where = evidenceLabel(doc, ev)}
 												{@const isDocx = evidenceFile(doc, ev.file)?.kind === 'docx'}
+												{@const srcTag = evidenceSourceTag(ev.source)}
 												<li>
-													<blockquote>{ev.quote}</blockquote>
+													<blockquote class:suspect={!!srcTag}>{ev.quote}</blockquote>
 													<div class="evmeta">
 														{#if href}
 															<!-- eslint-disable svelte/no-navigation-without-resolve -- API file URL, not an app route -->
@@ -250,11 +254,18 @@
 																onclick={inViewer(() => doc && showEvidence(doc, ev))}
 															>
 																<Icon name="eye" size={12} />
-																<span>{where}</span>
+																<span><bdi>{where}</bdi></span>
 															</a>
 															<!-- eslint-enable svelte/no-navigation-without-resolve -->
 														{:else}
 															<Tag size="sm" variant="outlined" icon="file">{where}</Tag>
+														{/if}
+														{#if srcTag}
+															<Tooltip text={srcTag.tip}>
+																<Tag size="sm" intent="danger" icon="warning" tabindex={0}>
+																	{srcTag.label}
+																</Tag>
+															</Tooltip>
 														{/if}
 														{#if ev.verified}
 															<Tag size="sm" intent="success" icon="success">Verified</Tag>
@@ -286,11 +297,13 @@
 					icon="eye"
 					variant="minimal"
 					items={files.map((f) => ({
-						label: f.filename,
+						label: isolate(f.filename),
 						description:
 							f.kind === 'docx'
 								? 'Word file: shows the extracted text'
-								: (f.archivePath ?? undefined),
+								: f.archivePath
+									? isolate(f.archivePath)
+									: undefined,
 						meta: `${f.pageBasis === 'estimated' ? '~' : ''}${f.pageCount} p.`,
 						href:
 							f.kind === 'docx' ? textViewerHref(doc, f.id) : api.documentFilePageUrl(doc.id, f.id),
@@ -375,6 +388,12 @@
 		font-size: var(--tr-text-sm);
 		font-style: italic;
 		white-space: pre-wrap;
+		unicode-bidi: isolate;
+	}
+	blockquote.suspect {
+		border-left-color: var(--tr-danger);
+		background: var(--tr-danger-container);
+		color: var(--tr-on-danger-container);
 	}
 	.evlink {
 		display: inline-flex;

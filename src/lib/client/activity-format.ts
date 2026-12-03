@@ -41,17 +41,21 @@ export function retriesText(r: Pick<LlmRequestLog, 'retries' | 'retryWaitMs'>): 
 	return r.retryWaitMs > 0 ? `${n} · waited ${duration(r.retryWaitMs)}` : n;
 }
 
-export const PURPOSES: { value: LlmPurpose; label: string; intent: Intent }[] = [
+/** Request purposes, including 'screen' (LLM prompt-injection screening of a submission). */
+export type Purpose = LlmPurpose;
+
+export const PURPOSES: { value: Purpose; label: string; intent: Intent }[] = [
 	{ value: 'grade', label: 'Grading', intent: 'primary' },
 	{ value: 'compile', label: 'Compile', intent: 'accent' },
 	{ value: 'chat', label: 'Assistant', intent: 'secondary' },
+	{ value: 'screen', label: 'Screening', intent: 'warning' },
 	{ value: 'provider-test', label: 'Provider test', intent: 'neutral' }
 ];
 
-export function purposeLabel(p: LlmPurpose): string {
+export function purposeLabel(p: Purpose): string {
 	return PURPOSES.find((x) => x.value === p)?.label ?? p;
 }
-export function purposeIntent(p: LlmPurpose): Intent {
+export function purposeIntent(p: Purpose): Intent {
 	return PURPOSES.find((x) => x.value === p)?.intent ?? 'neutral';
 }
 

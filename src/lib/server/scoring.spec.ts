@@ -17,6 +17,7 @@ import {
 	scoreFromDirect,
 	scoreFromMeasures
 } from './scoring';
+import { DEFAULT_INTEGRITY } from './repo';
 
 const T = '2026-01-01T00:00:00.000Z';
 
@@ -146,6 +147,8 @@ describe('computeMatrix', () => {
 		contentHash: 'ch-d',
 		hasSource: false,
 		skipped: [],
+		integrity: null,
+		screening: { status: 'none', at: null, error: null },
 		status: 'ready',
 		error: null,
 		uploadedAt: T
@@ -180,6 +183,7 @@ describe('computeMatrix', () => {
 	const settings: AppSettings = {
 		assistant: DEFAULT_ASSISTANT,
 		diagnostics: { capturePayloads: 'failures', maxPayloadMB: 500 },
+		integrity: DEFAULT_INTEGRITY,
 		globalConcurrency: 4,
 		disagreementThreshold: 0.2
 	};
@@ -284,6 +288,12 @@ describe('computeMatrix', () => {
 			settings
 		});
 		expect(m.cells.every((c) => c.stale && c.meanNormalized === null)).toBe(true);
-		expect(m.summaries[0]).toEqual({ documentId: 'd', total: null, complete: false });
+		expect(m.summaries[0]).toEqual({
+			documentId: 'd',
+			total: null,
+			hiddenEvidence: 0,
+			flaggedEvidence: 0,
+			complete: false
+		});
 	});
 });

@@ -51,8 +51,11 @@ export interface RequestContext {
 	criterionId?: string | null;
 }
 
-/** Id JudgeConfig uses for the assistant (engine/common ASSISTANT_CLIENT_ID); logged as "no judge". */
-const ASSISTANT_ID = 'assistant';
+/**
+ * Ids of the JudgeConfig shapes used for the assistant (engine/common ASSISTANT_CLIENT_ID) and the
+ * screening model (engine/screening SCREENING_CLIENT_ID); logged as "no judge".
+ */
+const NON_JUDGE_IDS = new Set(['assistant', 'screening']);
 
 /** Context for a call made with a judge (or the assistant, which has the JudgeConfig shape). */
 export function judgeContext(
@@ -60,7 +63,7 @@ export function judgeContext(
 	purpose: LlmPurpose,
 	extra: Pick<RequestContext, 'rubricId' | 'documentId' | 'criterionId'> = {}
 ): RequestContext {
-	const isJudge = judge.id !== ASSISTANT_ID;
+	const isJudge = !NON_JUDGE_IDS.has(judge.id);
 	return {
 		purpose,
 		providerId: judge.providerId,
@@ -740,7 +743,7 @@ const isoDate = z
 export const activityQuerySchema = z.object({
 	limit: z.coerce.number().int().min(1).max(1000).optional(),
 	before: z.string().min(1).max(200).optional(),
-	purpose: z.enum(['grade', 'compile', 'chat', 'provider-test']).optional(),
+	purpose: z.enum(['grade', 'compile', 'chat', 'provider-test', 'screen']).optional(),
 	providerId: z.string().min(1).optional(),
 	judgeId: z.string().min(1).optional(),
 	rubricId: z.string().min(1).optional(),

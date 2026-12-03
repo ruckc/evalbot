@@ -1,4 +1,13 @@
 // Test helper: tiny valid PDFs (one text line per page).
+
+/**
+ * A one-page PDF with a visible line and a second line drawn in white on the white page (hidden from
+ * readers, extracted by text extraction). Text must not contain parentheses or backslashes.
+ */
+export function makeHiddenTextPdf(visible: string, hidden: string): Uint8Array {
+	return makePdf([`${visible}) Tj ET 1 1 1 rg BT /F1 12 Tf 72 700 Td (${hidden}`]);
+}
+
 /** Build a minimal valid PDF with one text line per page. */
 export function makePdf(pages: string[]): Uint8Array {
 	const objs: string[] = [];

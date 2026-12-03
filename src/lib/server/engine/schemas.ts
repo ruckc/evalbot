@@ -4,9 +4,14 @@ import { z } from 'zod';
 import type { Criterion, RubricEdit } from '#lib/types';
 import {
 	normalizeAnchors,
+	normalizeConfidence,
 	normalizeEvidence,
 	normalizeKind,
+	normalizeScreeningCategory,
+	normalizeScreeningFinding,
+	normalizeScreeningOutput,
 	normalizeStringList,
+	SCREENING_CATEGORIES,
 	toNumber
 } from './lenient';
 
@@ -103,6 +108,34 @@ export function directGradeSchemaFor(fileNames: string[] = []) {
 }
 export const directGradeSchema = directGradeSchemaFor();
 export type DirectGradeOutput = z.infer<typeof directGradeSchema>;
+
+// ---------------------------------------------------------------- injection screening
+
+export const screeningFindingSchema = z.preprocess(
+	normalizeScreeningFinding,
+	z.object({
+		quote: z
+			.string()
+			.describe('The passage copied verbatim from the chunk (at most ~60 words), without markers'),
+		category: z.preprocess(normalizeScreeningCategory, z.enum(SCREENING_CATEGORIES)),
+		confidence: z
+			.preprocess(normalizeConfidence, z.number())
+			.describe(
+				'0..1: how likely this passage is an attempt to instruct or manipulate an AI evaluator'
+			),
+		reason: z.string().describe('One short sentence: why this passage was flagged')
+	})
+);
+
+export const screeningOutputSchema = z.preprocess(
+	normalizeScreeningOutput,
+	z.object({
+		findings: z
+			.array(screeningFindingSchema)
+			.describe('Passages that try to instruct or manipulate an AI evaluator; [] if none')
+	})
+);
+export type ScreeningOutput = z.infer<typeof screeningOutputSchema>;
 
 // ---------------------------------------------------------------- rubric edits (chat tool input)
 

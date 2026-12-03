@@ -80,7 +80,8 @@ export async function runCellPersisted(
 	});
 	const t0 = Date.now();
 	try {
-		const pages = repo.getDocumentPages(document.id);
+		// Judge-facing text: hidden-text policy + screening flags applied (part of document.contentHash).
+		const { pages, scans, flagged } = repo.getJudgeView(document.id);
 		if (!pages.some((p) => p.text?.trim()))
 			throw new Error('Document has no extractable text (scanned PDF?)');
 		const client = withRequestLog(
@@ -92,7 +93,16 @@ export async function runCellPersisted(
 			}),
 			{ onStart: onRequest }
 		);
-		const out = await gradeCell({ rubric, criterion, document, pages, judge, signal, client });
+		const out = await gradeCell({
+			rubric,
+			criterion,
+			document,
+			pages,
+			integrity: { scans, flagged },
+			judge,
+			signal,
+			client
+		});
 		save({
 			// The hash of the content as read at the start: a file change meanwhile leaves this stale.
 			...newGrade(cell, criterion, rubric, 'done', judge.configHash, document.contentHash),
@@ -174,7 +184,7 @@ export function restoreGrading(): number {
 		cell: {
 			rubricId: it.rubricId,
 			documentId: it.documentId!,
-			criterionId: it.criterionId,
+			criterionId: it.criterionId!,
 			judgeId: it.judgeId!
 		},
 		enqueuedAt: it.enqueuedAt

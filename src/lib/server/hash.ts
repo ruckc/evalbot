@@ -17,11 +17,17 @@ export function sha256(input: string | Uint8Array): string {
 }
 
 /**
- * A submission's content hash: sha256 over its files' sha256s in file order, joined with '\n'
- * (EvalDocument.contentHash; migration v10 holds a frozen copy of this formula).
+ * A submission's content hash (EvalDocument.contentHash): sha256 over its files' sha256s in file order,
+ * joined with '\n' (migration v10 holds a frozen copy of this formula). When the judge-facing text
+ * differs from the raw extracted text (hidden text excluded/annotated under the hidden-text policy,
+ * screening-flagged passages wrapped, invisible characters removed), `judgeTextDigest` is that text's
+ * digest and is folded in — so a policy change or new screening flags outdate exactly the affected
+ * submissions, while a submission whose judge text equals its raw text keeps the v10 hash (its existing
+ * grades, made on the raw text, stay current).
  */
-export function documentContentHash(fileShas: string[]): string {
-	return sha256(fileShas.join('\n'));
+export function documentContentHash(fileShas: string[], judgeTextDigest?: string | null): string {
+	const base = sha256(fileShas.join('\n'));
+	return judgeTextDigest ? sha256(`${base}\njudge:${judgeTextDigest}`) : base;
 }
 
 // Assumption ids/sources/timestamps are bookkeeping; only the text affects grading.

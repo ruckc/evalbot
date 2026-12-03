@@ -1,6 +1,7 @@
 import { strToU8, zipSync } from 'fflate';
 import { describe, expect, it } from 'vitest';
-import { DocxError, estimatedPages, extractDocx, parseXml } from './docx';
+// The .docx extractor lives in @evalbot/integrity (one extractor for ingest and the scanner).
+import { DocxError, estimatedPages, extractDocx, parseXml } from '@evalbot/integrity';
 import { makeDocx, makeEncryptedDocx, makeLegacyDoc, p } from './testing/docxFixture';
 import { sniffWord, zipLimits } from './zip';
 

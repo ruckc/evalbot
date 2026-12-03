@@ -7,11 +7,12 @@ import { providerSlots } from './slots';
 import type { Cell, QueueBlocker } from './queue';
 import { queueCounts } from './queueEvents';
 import { interruptionsByKey, isQueuePaused } from './queueStore';
+import { screenJobs, type ScreenJob } from './screening';
 
 export { gradeItemKey };
 
 export interface QueueCancelFilter {
-	/** Item keys ("grade:<doc>:<criterion>:<judge>" / "compile:<criterion>"). */
+	/** Item keys ("grade:<doc>:<criterion>:<judge>" / "compile:<criterion>" / "screen:<doc>"). */
 	keys?: string[];
 	rubricId?: string;
 	documentId?: string;
@@ -129,6 +130,33 @@ export function listQueueItems(): QueueItem[] {
 		...extra
 	});
 
+	const screening = repo.getSettings().integrity.screening;
+	const screenProvider = screening.providerId ? L.provider(screening.providerId) : undefined;
+	const screenItem = (
+		j: ScreenJob,
+		extra: Pick<QueueItem, 'position' | 'waitingReason'>
+	): QueueItem => ({
+		key: j.key,
+		interruptions: interruptions.get(j.key) ?? 0,
+		kind: 'screen',
+		status: j.status,
+		rubricId: j.rubricId,
+		rubricName: L.rubric(j.rubricId),
+		documentId: j.documentId,
+		documentName: L.document(j.documentId),
+		criterionId: '', // screening is per submission
+		criterionTitle: null,
+		judgeId: null,
+		judgeLabel: null,
+		providerId: screenProvider?.id ?? null,
+		providerLabel: screenProvider?.label ?? null,
+		model: screening.model,
+		enqueuedAt: j.enqueuedAt,
+		startedAt: j.startedAt,
+		requestId: j.requestId,
+		...extra
+	});
+
 	const queued: QueueItem[] = [];
 	const jobs = compileJobs().list();
 	const waitingCompiles = jobs.filter((j) => j.status === 'queued');
@@ -159,6 +187,24 @@ export function listQueueItems(): QueueItem[] {
 		}
 		queued.push(compileItem(j, { position, waitingReason: reason }));
 	}
+	const screens = screenJobs().list();
+	const waitingScreens = screens.filter((j) => j.status === 'queued');
+	for (const j of [
+		...waitingScreens.filter((x) => x.picked),
+		...waitingScreens.filter((x) => !x.picked)
+	]) {
+		const position = queued.length + 1;
+		const pid = screenProvider?.id;
+		const reason =
+			paused && !j.picked
+				? 'paused'
+				: j.picked
+					? pid
+						? `waiting for a slot on ${screenProvider.label} (${slots.used(pid)} of ${screenProvider.maxConcurrency} in use)`
+						: 'starting'
+					: 'waiting for a screening worker';
+		queued.push(screenItem(j, { position, waitingReason: reason }));
+	}
 	for (const p of q.pendingCells()) {
 		const position = queued.length + 1;
 		queued.push(
@@ -176,6 +222,9 @@ export function listQueueItems(): QueueItem[] {
 		...jobs
 			.filter((j) => j.status === 'running')
 			.map((j) => compileItem(j, { position: null, waitingReason: null })),
+		...screens
+			.filter((j) => j.status === 'running')
+			.map((j) => screenItem(j, { position: null, waitingReason: null })),
 		...q.runningCells().map((r) =>
 			gradeItem(r.cell, {
 				status: 'running',
@@ -190,11 +239,12 @@ export function listQueueItems(): QueueItem[] {
 	return [...queued, ...running];
 }
 
-/** Total queued/running items (grading + compile). */
+/** Total queued/running items (grading + compile + screening). */
 export function queueItemCounts(): QueueCounts {
-	// Make sure both sources are registered even before anything was queued.
+	// Make sure every source is registered even before anything was queued.
 	gradingQueue();
 	compileJobs();
+	screenJobs();
 	return queueCounts();
 }
 
@@ -231,6 +281,14 @@ export function cancelQueueItems(f: QueueCancelFilter): number {
 				(!keys || keys.has(j.key)) &&
 				(!f.rubricId || j.rubricId === f.rubricId) &&
 				(!f.criterionId || j.criterionId === f.criterionId)
+		);
+	}
+	if ((!f.kind || f.kind === 'screen') && !f.criterionId && !f.judgeId) {
+		n += screenJobs().cancelWhere(
+			(j) =>
+				(!keys || keys.has(j.key)) &&
+				(!f.rubricId || j.rubricId === f.rubricId) &&
+				(!f.documentId || j.documentId === f.documentId)
 		);
 	}
 	return n;

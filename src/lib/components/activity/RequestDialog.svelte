@@ -408,7 +408,7 @@
 								{#if r.documentId}
 									<DescriptionTerm>Submission</DescriptionTerm>
 									<DescriptionDetail>
-										{r.documentName ?? 'Submission'} <code>{r.documentId}</code>
+										<bdi>{r.documentName ?? 'Submission'}</bdi> <code>{r.documentId}</code>
 									</DescriptionDetail>
 								{/if}
 								{#if r.criterionId}

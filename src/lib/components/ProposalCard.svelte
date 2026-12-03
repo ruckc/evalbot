@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { Badge, Button, Card, Tag, Text, TextDiff, toasts } from '@ruckc/truss-ui';
-	import { Markdown } from '@ruckc/truss-markdown';
+	import SafeMarkdown from './SafeMarkdown.svelte';
 	import { api, errorMessage } from '#lib/client/api';
 	import { describeEdit } from '#lib/client/describe';
 	import type { RubricLive } from '#lib/client/live.svelte';
@@ -68,7 +68,7 @@
 	{/snippet}
 	<div class="body">
 		{#if proposal.rationale}
-			<div class="rationale"><Markdown text={proposal.rationale} headingOffset={3} /></div>
+			<div class="rationale"><SafeMarkdown text={proposal.rationale} headingOffset={3} /></div>
 		{/if}
 		<ol class="edits">
 			{#each rows as row, i (i)}

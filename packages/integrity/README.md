@@ -14,11 +14,13 @@ Techniques informed by [hidden-text-detector](https://github.com/wppoland/hidden
 - Private npm workspace package (`packages/integrity`), consumed **as TypeScript source**: the
   `exports` map points at `src/index.ts`; Vite, vitest, svelte-check and Node ≥ 23 (type stripping)
   load it directly, with no build step. Relative imports carry `.ts` extensions for that reason.
-- Self-contained: it never imports the app. It ships its own copy of the .docx extractor
-  (`src/docx-extract.ts`, identical to the app's `src/lib/server/docx.ts`; page numbers depend on it)
+- Self-contained: it never imports the app. It holds EvalBot's only .docx extractor
+  (`src/docx-extract.ts`; the app imports `extractDocx` from here; page numbers depend on it)
   and the zip-part reader with zip-bomb guards (`src/zip.ts`, limits shared with the app via the
-  `EVALBOT_MAX_ZIP_*` variables). The finding types (`FindingKind`, `DocumentFinding`,
-  `IntegritySummary`, `HiddenTextPolicy`) are structurally identical to the app's `src/lib/types.ts`.
+  `EVALBOT_MAX_ZIP_*` variables). It owns the finding types (`FindingKind`, `DocumentFinding`,
+  `IntegritySummary`, `HiddenTextPolicy`); the app's `src/lib/types.ts` re-exports them (type-only).
+- `@evalbot/integrity/worker` (`src/worker.ts`): worker-thread entry that extracts (`extractFileText`, with
+  page/char caps) and scans one file per message, so the host can kill a pathological parse.
 - Dependencies: `unpdf` (pdf.js), `saxes` (XML, no DTD → no XXE), `fflate` (zip).
 
 ```
@@ -54,7 +56,10 @@ packages/integrity/
 | `verdict(findings)`                                                             | `'suspicious'` (any high, or hidden content at warning), `'review'` (visible warnings only) or `'clean'` (info only).                                   |
 | `dedupeFindings(findings)`                                                      | Drops repeated findings (same page, kind, severity, excerpt, detail). Applied by `scanPdf` / `scanDocx`.                                                |
 | `despace(text)` / `variationPayloads(text)`                                     | Letter-spaced runs joined up; variation-selector runs decoded as bytes.                                                                                 |
-| `extractDocx(bytes)` / `DocxError` / `ZipError`                                 | The .docx extractor the scanner aligns with (same as the app's).                                                                                        |
+| `extractDocx(bytes)` / `DocxError` / `ZipError`                                 | The .docx extractor the scanner aligns with (the app's only one).                                                                                       |
+| `extractFileText(kind, bytes, limits)` / `extractPdfPages` / `ParseLimitError`  | Page text as judges read it, with page/character caps.                                                                                                  |
+| `scanName(name, label?)`                                                        | `filename-injection` findings for a file name / archive path (Unicode tricks, instruction-like names).                                                  |
+| `pdfActiveContentFromBytes` / `docxActiveContent` / `fieldActiveContent`        | Active-content detectors (also run by `scanPdf` / `scanDocx`).                                                                                          |
 | `SCANNER_VERSION`                                                               | Bump it when detectors change, so stored scans can be redone.                                                                                           |
 
 `visibleText` is the existing extractor's page text minus the hidden text. Page numbers match the
@@ -160,6 +165,31 @@ w:instr`) are never displayed (Word shows the field result): instruction-like co
 Hidden runs are aligned with the extracted page text by sequential search. They are cut out where
 found. Direct-vanish runs, which the extractor never emits, are placed at the current position.
 Fragments with fewer than 2 non-whitespace characters are ignored.
+
+### Active content (`active.ts`) — never executed
+
+- `pdf-active-content` (page null, hidden false): the raw file is read as bytes (object dictionaries,
+  plus FlateDecode object streams inflated with a 16 MiB / 64 MiB cap; `#xx` name escapes decoded).
+  JavaScript (`/S /JavaScript`, `/JS`, the `/JavaScript` names tree) and `/Launch` → **high**;
+  `/OpenAction` with an action other than GoTo (destinations are ignored) → high for JavaScript/Launch,
+  else warning; `/AA`, `/SubmitForm`, `/ImportData`, GoToR/GoToE, RichMedia → warning; URI actions whose
+  scheme is not http/https/mailto → warning (`javascript:` → high); embedded files (`/EF` file specs,
+  `/EmbeddedFiles`) → warning, executable/script extensions → high; encryption (pdf.js
+  `EncryptFilterName`/`getPermissions`, or `/Encrypt` in a trailer/xref stream) → warning.
+- `docx-active-content`: relationships with `TargetMode="External"`: attachedTemplate → **high**
+  (remote template), other external parts (images, frames, objects) → warning "remote resource fetched
+  when opened", hyperlinks only when the scheme is not http/https/mailto (ordinary web links are not
+  reported); embedded OLE objects / packages / ActiveX → warning (executable names → high); altChunk
+  parts → warning, their HTML/RTF/MHT text is checked (instruction-like noted, Unicode checks run).
+  Field codes: DDE/DDEAUTO → high; INCLUDETEXT/INCLUDEPICTURE/IMPORT with an external path (URL, UNC,
+  drive, file:) and LINK → high.
+
+### Names (`names.ts`)
+
+`scanName(name)` → `filename-injection` findings: the Unicode checks of `scanText` on the name as given
+(bidi overrides disguising extensions, invisible characters, TAG smuggling, homoglyphs) and the
+instruction check on the name with separators (`_ - . + ~ %20`, slashes) read as spaces. Instruction-like
+names are warnings (they are visible) unless combined with high Unicode smuggling.
 
 ### Text (`text.ts`), applied to visible text, hidden segments and metadata
 
@@ -314,6 +344,9 @@ throughput and the most common finding kinds behind misses and false positives, 
 report (aggregates and per-file finding kinds, no document text) to `test-data/injection/reports/`.
 It prints document text only as display-safe excerpts of ≤ 120 characters for a few examples
 (`--excerpts N`, 0 disables).
+
+`integrity-1.2.0` added the active-content detectors (no change to the hidden-text / injection results
+below; the benign corpora produce no active-content findings).
 
 ### Results (scanner `integrity-1.1.0`, 2026-12)
 

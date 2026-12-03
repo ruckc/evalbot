@@ -158,7 +158,8 @@ export function searchDocuments(rubricId: string, query: string, maxResults = 10
 	}[] = [];
 	for (const d of repo.listDocuments(rubricId)) {
 		if (d.status !== 'ready') continue;
-		for (const p of repo.getDocumentPages(d.id)) {
+		// The judge-facing text (hidden-text policy + screening flags), like grading.
+		for (const p of repo.getJudgeView(d.id).pages) {
 			const text = normalizeText(p.text ?? '');
 			if (!text) continue;
 			let score = 0;

@@ -362,57 +362,5 @@ export function readZip(bytes: Uint8Array, limits: ZipLimits = zipLimits()): Zip
 	pdfs.sort((a, b) => naturalCompare(a.path, b.path));
 	return { pdfs, skipped };
 }
-
-/**
- * Inflate only the named parts of a zip package (e.g. a .docx), with the same guards as readZip:
- * entry count, encrypted entries, compression method, per-entry size, total size and compression
- * ratio are checked on the declared sizes before anything is inflated. Missing parts are absent from
- * the result. Throws ZipError for a corrupt package or an exceeded limit.
- */
-export function unzipParts(
-	bytes: Uint8Array,
-	names: Iterable<string>,
-	limits: ZipLimits = zipLimits()
-): Map<string, Uint8Array> {
-	const want = new Set(names);
-	const flags = centralDirectoryFlags(bytes);
-	if (flags.length > limits.maxEntries)
-		throw new ZipError(
-			`The package has ${flags.length} entries; the limit is ${limits.maxEntries} (EVALBOT_MAX_ZIP_ENTRIES).`
-		);
-	let index = 0;
-	let total = 0;
-	let files: Record<string, Uint8Array>;
-	try {
-		files = unzipSync(bytes, {
-			filter(info) {
-				const i = index++;
-				if (!want.has(info.name)) return false;
-				if ((flags[i] ?? 0) & 1) throw new ZipError(`"${info.name}" is encrypted`);
-				if (info.compression !== 0 && info.compression !== 8)
-					throw new ZipError(`"${info.name}" uses an unsupported compression method`);
-				if (info.originalSize > limits.maxEntryBytes)
-					throw new ZipError(
-						`"${info.name}" is larger than ${formatBytes(limits.maxEntryBytes)} uncompressed`
-					);
-				if (
-					info.originalSize > limits.ratioMinBytes &&
-					(info.size === 0 || info.originalSize / info.size > limits.maxRatio)
-				)
-					throw new ZipError(
-						`Rejected: "${info.name}" claims a compression ratio above ${limits.maxRatio}:1 (possible zip bomb).`
-					);
-				total += info.originalSize;
-				if (total > limits.maxTotalBytes)
-					throw new ZipError(
-						`The package exceeds ${formatBytes(limits.maxTotalBytes)} uncompressed (EVALBOT_MAX_ZIP_BYTES).`
-					);
-				return true;
-			}
-		});
-	} catch (e) {
-		if (e instanceof ZipError) throw e;
-		throw new ZipError(`Could not read the package: ${e instanceof Error ? e.message : String(e)}`);
-	}
-	return new Map(Object.entries(files).filter(([k]) => want.has(k)));
-}
+// Reading the parts of a .docx (unzipParts, same guards and EVALBOT_MAX_ZIP_* limits) lives in
+// @evalbot/integrity with the extractor.

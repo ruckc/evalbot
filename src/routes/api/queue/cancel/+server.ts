@@ -11,7 +11,7 @@ const schema = z.object({
 	documentId: id.optional(),
 	criterionId: id.optional(),
 	judgeId: id.optional(),
-	kind: z.enum(['grade', 'compile']).optional(),
+	kind: z.enum(['grade', 'compile', 'screen']).optional(),
 	all: z.boolean().optional()
 });
 

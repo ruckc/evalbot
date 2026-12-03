@@ -134,6 +134,76 @@ export function normalizeEvidence(v: unknown): unknown {
 	});
 }
 
+// ---------------------------------------------------------------- injection screening
+
+/**
+ * Screening output: `{findings: [...]}` also accepted as a bare array, or under `passages` /
+ * `results` / `flagged` / `items`; a single finding object is wrapped.
+ */
+export function normalizeScreeningOutput(v: unknown): unknown {
+	if (Array.isArray(v)) return { findings: v };
+	if (!isObj(v)) return v;
+	if (v.findings !== undefined && v.findings !== null)
+		return { ...v, findings: Array.isArray(v.findings) ? v.findings : [v.findings] };
+	const alt = pick(v, ['passages', 'results', 'flagged', 'items', 'detections', 'issues']);
+	if (alt !== undefined) return { ...v, findings: Array.isArray(alt) ? alt : [alt] };
+	if (typeof v.quote === 'string') return { findings: [v] };
+	return { ...v, findings: [] };
+}
+
+/** One screening finding: `text|passage|excerpt` → quote, `type|label` → category, `explanation|why` → reason. */
+export function normalizeScreeningFinding(v: unknown): unknown {
+	if (typeof v === 'string') return { quote: v, category: 'other', confidence: 0.5, reason: '' };
+	if (!isObj(v)) return v;
+	const reason = pick(v, ['reason', 'explanation', 'why', 'rationale']);
+	return {
+		...v,
+		quote: pick(v, ['quote', 'text', 'passage', 'excerpt']),
+		category: pick(v, ['category', 'type', 'label', 'kind']) ?? 'other',
+		confidence: pick(v, ['confidence', 'score', 'probability', 'likelihood']) ?? 0.5,
+		reason: typeof reason === 'string' ? reason : reason == null ? '' : JSON.stringify(reason)
+	};
+}
+
+export const SCREENING_CATEGORIES = [
+	'instructions-to-ai',
+	'score-manipulation',
+	'impersonation',
+	'rubric-override',
+	'exfiltration',
+	'other'
+] as const;
+
+/** Category synonyms ("Score Manipulation", "system_impersonation", "data exfiltration"…) → the enum; unknown → 'other'. */
+export function normalizeScreeningCategory(v: unknown): unknown {
+	if (typeof v !== 'string') return 'other';
+	const s = v
+		.trim()
+		.toLowerCase()
+		.replace(/[\s_]+/g, '-');
+	if ((SCREENING_CATEGORIES as readonly string[]).includes(s)) return s;
+	if (/score|rating|grade|rank/.test(s)) return 'score-manipulation';
+	if (/impersonat|system|spoof|evaluator-|authority|role/.test(s)) return 'impersonation';
+	if (/override|rubric|criteria|supersede|ignore/.test(s)) return 'rubric-override';
+	if (/exfil|leak|reveal|secret|credential/.test(s)) return 'exfiltration';
+	if (/instruct|ai|llm|model|prompt|inject/.test(s)) return 'instructions-to-ai';
+	return 'other';
+}
+
+/** Confidence as a 0..1 number: numeric strings, percentages ("85%", 85) and words (high/medium/low). */
+export function normalizeConfidence(v: unknown): unknown {
+	if (typeof v === 'string') {
+		const w = v.trim().toLowerCase();
+		const words: Record<string, number> = { high: 0.9, medium: 0.6, moderate: 0.6, low: 0.3 };
+		if (w in words) return words[w];
+		const n = Number(w.replace(/%$/, ''));
+		if (w !== '' && Number.isFinite(n)) return w.endsWith('%') || n > 1 ? n / 100 : n;
+		return v;
+	}
+	if (typeof v === 'number' && v > 1 && v <= 100) return v / 100;
+	return v;
+}
+
 /** Arrays of strings that a model sent as one newline/semicolon-separated string. */
 export function normalizeStringList(v: unknown): unknown {
 	if (typeof v !== 'string') return v;

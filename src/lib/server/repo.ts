@@ -15,6 +15,8 @@ import type {
 	EditProposal,
 	EvalDocument,
 	Grade,
+	HiddenTextPolicy,
+	IntegritySettings,
 	JudgeConfig,
 	JudgePersona,
 	Measure,
@@ -55,6 +57,13 @@ import {
 	PAYLOAD_MB_MIN
 } from './payloads';
 import { ENV_KEYS } from './llm/env';
+import {
+	integritySummaries,
+	judgeTextDigest,
+	judgeView,
+	screeningOf,
+	type JudgeView
+} from './integrity';
 import {
 	copyLevels,
 	defaultLevels,
@@ -507,12 +516,49 @@ export function toPublicJudge(jc: JudgeConfig, provider?: ProviderConfig): Publi
 
 // ---------------------------------------------------------------- settings
 
+export const DEFAULT_INTEGRITY: IntegritySettings = {
+	hiddenTextPolicy: 'exclude',
+	screening: {
+		enabled: false,
+		providerId: null,
+		model: null,
+		autoOnUpload: false,
+		minConfidence: 0.6
+	}
+};
+
 export const DEFAULT_SETTINGS: AppSettings = {
 	assistant: DEFAULT_ASSISTANT,
 	diagnostics: DEFAULT_DIAGNOSTICS,
+	integrity: DEFAULT_INTEGRITY,
 	globalConcurrency: 4,
 	disagreementThreshold: 0.2
 };
+
+const POLICIES = new Set<string>(['exclude', 'annotate', 'include']);
+
+/** Fill missing/invalid integrity fields from DEFAULT_INTEGRITY. */
+function normalizeIntegrity(raw: unknown): IntegritySettings {
+	const i = (raw && typeof raw === 'object' ? raw : {}) as Partial<IntegritySettings>;
+	const s = (i.screening && typeof i.screening === 'object' ? i.screening : {}) as Partial<
+		IntegritySettings['screening']
+	>;
+	const d = DEFAULT_INTEGRITY.screening;
+	const mc = Number(s.minConfidence);
+	const id = (v: unknown) => (typeof v === 'string' && v ? v : null);
+	return {
+		hiddenTextPolicy: POLICIES.has(String(i.hiddenTextPolicy))
+			? (i.hiddenTextPolicy as HiddenTextPolicy)
+			: DEFAULT_INTEGRITY.hiddenTextPolicy,
+		screening: {
+			enabled: typeof s.enabled === 'boolean' ? s.enabled : d.enabled,
+			providerId: id(s.providerId),
+			model: id(s.providerId) ? id(s.model) : null,
+			autoOnUpload: typeof s.autoOnUpload === 'boolean' ? s.autoOnUpload : d.autoOnUpload,
+			minConfidence: Number.isFinite(mc) ? Math.min(1, Math.max(0, mc)) : d.minConfidence
+		}
+	};
+}
 
 export const ASSISTANT_PROMPT_MAX = 20_000;
 
@@ -540,6 +586,7 @@ export function getSettings(): AppSettings {
 	return {
 		assistant: normalizeAssistant(stored.assistant),
 		diagnostics: normalizeDiagnostics(stored.diagnostics), // absent before diagnostics existed
+		integrity: normalizeIntegrity(stored.integrity), // absent before v12
 		globalConcurrency: stored.globalConcurrency ?? DEFAULT_SETTINGS.globalConcurrency,
 		disagreementThreshold: stored.disagreementThreshold ?? DEFAULT_SETTINGS.disagreementThreshold
 	};
@@ -548,8 +595,64 @@ export function getSettings(): AppSettings {
 export interface SettingsPatch {
 	assistant?: Partial<AssistantConfig>;
 	diagnostics?: Partial<DiagnosticsSettings>;
+	integrity?: {
+		hiddenTextPolicy?: HiddenTextPolicy;
+		screening?: Partial<IntegritySettings['screening']>;
+	};
 	globalConcurrency?: number;
 	disagreementThreshold?: number;
+}
+
+/** Message for a model a provider does not expose (assistant / screening validation). */
+function notExposed(model: string, p: ProviderConfig): string {
+	return (
+		`Model "${model}" is not exposed by provider "${p.label}"` +
+		(p.exposedModels.length
+			? ` (exposed: ${quoteList(p.exposedModels)})`
+			: ' (no models exposed yet: connect the provider and choose models)')
+	);
+}
+
+/** Merge + validate the integrity part of a settings patch (400 on bad provider/model/values). */
+function applyIntegrityPatch(
+	cur: IntegritySettings,
+	ip: NonNullable<SettingsPatch['integrity']>
+): IntegritySettings {
+	const next: IntegritySettings = { ...cur, screening: { ...cur.screening } };
+	if (ip.hiddenTextPolicy !== undefined) {
+		if (!POLICIES.has(ip.hiddenTextPolicy))
+			throw new RepoError("hiddenTextPolicy must be 'exclude', 'annotate' or 'include'", 400);
+		next.hiddenTextPolicy = ip.hiddenTextPolicy;
+	}
+	const sp = ip.screening;
+	if (!sp) return next;
+	const s = next.screening;
+	if (sp.enabled !== undefined) s.enabled = sp.enabled;
+	if (sp.autoOnUpload !== undefined) s.autoOnUpload = sp.autoOnUpload;
+	if (sp.minConfidence !== undefined) {
+		if (!(sp.minConfidence >= 0 && sp.minConfidence <= 1))
+			throw new RepoError('Screening minConfidence must be between 0 and 1', 400);
+		s.minConfidence = sp.minConfidence;
+	}
+	if (sp.providerId !== undefined || sp.model !== undefined) {
+		if (sp.providerId === null) {
+			if (sp.model) throw new RepoError('Choose a provider for the screening model', 400);
+			s.providerId = null;
+			s.model = null;
+		} else {
+			const providerId = sp.providerId ?? s.providerId;
+			if (!providerId) throw new RepoError('Choose a provider for the screening model', 400);
+			const p = getProvider(providerId);
+			if (!p)
+				throw new RepoError('Screening providerId does not refer to a configured provider', 400);
+			let model = sp.model !== undefined ? sp.model || null : s.model;
+			if (sp.model === undefined && model && !p.exposedModels.includes(model)) model = null;
+			if (model && !p.exposedModels.includes(model)) throw new RepoError(notExposed(model, p), 400);
+			s.providerId = p.id;
+			s.model = model;
+		}
+	}
+	return next;
 }
 
 /**
@@ -585,6 +688,7 @@ export function updateSettings(patch: SettingsPatch): AppSettings {
 	if (patch.globalConcurrency !== undefined) next.globalConcurrency = patch.globalConcurrency;
 	if (patch.disagreementThreshold !== undefined)
 		next.disagreementThreshold = patch.disagreementThreshold;
+	if (patch.integrity) next.integrity = applyIntegrityPatch(cur.integrity, patch.integrity);
 	const ap = patch.assistant;
 	if (ap) {
 		const a = next.assistant;
@@ -616,13 +720,7 @@ export function updateSettings(patch: SettingsPatch): AppSettings {
 				let model = ap.model !== undefined ? ap.model || null : a.model;
 				if (ap.model === undefined && model && !p.exposedModels.includes(model)) model = null;
 				if (model && !p.exposedModels.includes(model))
-					throw new RepoError(
-						`Model "${model}" is not exposed by provider "${p.label}"` +
-							(p.exposedModels.length
-								? ` (exposed: ${quoteList(p.exposedModels)})`
-								: ' (no models exposed yet: connect the provider and choose models)'),
-						400
-					);
+					throw new RepoError(notExposed(model, p), 400);
 				a.providerId = p.id;
 				a.model = model;
 			}
@@ -632,6 +730,12 @@ export function updateSettings(patch: SettingsPatch): AppSettings {
 		"INSERT INTO settings (key, value) VALUES ('app', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
 		JSON.stringify(next)
 	);
+	// The judge-facing text depends on the policy and on which screening flags count.
+	if (
+		next.integrity.hiddenTextPolicy !== cur.integrity.hiddenTextPolicy ||
+		next.integrity.screening.minConfidence !== cur.integrity.screening.minConfidence
+	)
+		refreshAllContentHashes();
 	return next;
 }
 
@@ -860,7 +964,11 @@ function sourceExists(sourcePath: string | null): boolean {
 	}
 }
 
-function rowToDocument(r: Row, files: DocumentFile[]): EvalDocument {
+function rowToDocument(
+	r: Row,
+	files: DocumentFile[],
+	integrity: EvalDocument['integrity'] = null
+): EvalDocument {
 	return {
 		id: txt(r.id),
 		rubricId: txt(r.rubric_id),
@@ -873,11 +981,15 @@ function rowToDocument(r: Row, files: DocumentFile[]): EvalDocument {
 		contentHash: txt(r.content_hash),
 		hasSource: sourceExists(str(r.source_path)),
 		skipped: j<EvalDocument['skipped']>(r.skipped, []),
+		integrity,
+		screening: screeningOf(r),
 		status: r.status as EvalDocument['status'],
 		error: str(r.error),
 		uploadedAt: txt(r.uploaded_at)
 	};
 }
+
+const minConfidence = () => getSettings().integrity.screening.minConfidence;
 
 export function listDocuments(rubricId: string): EvalDocument[] {
 	const byDoc = new Map<string, DocumentFile[]>();
@@ -890,15 +1002,28 @@ export function listDocuments(rubricId: string): EvalDocument[] {
 		if (list) list.push(f);
 		else byDoc.set(f.documentId, [f]);
 	}
-	return all(
+	const rows = all(
 		'SELECT * FROM documents WHERE rubric_id = ? ORDER BY uploaded_at, filename',
 		rubricId
-	).map((r) => rowToDocument(r, byDoc.get(txt(r.id)) ?? []));
+	);
+	const summaries = integritySummaries(
+		rows.map((r) => txt(r.id)),
+		minConfidence()
+	);
+	return rows.map((r) =>
+		rowToDocument(r, byDoc.get(txt(r.id)) ?? [], summaries.get(txt(r.id)) ?? null)
+	);
 }
 
 export function getDocument(id: string): EvalDocument | undefined {
 	const r = one('SELECT * FROM documents WHERE id = ?', id);
-	return r ? rowToDocument(r, listDocumentFiles(id)) : undefined;
+	return r
+		? rowToDocument(
+				r,
+				listDocumentFiles(id),
+				integritySummaries([id], minConfidence()).get(id) ?? null
+			)
+		: undefined;
 }
 
 /** A submission's files in reading order. */
@@ -961,6 +1086,8 @@ export function createDocument(input: {
 		contentHash: documentContentHash([]),
 		hasSource: sourceExists(input.sourcePath ?? null),
 		skipped: input.skipped ?? [],
+		integrity: null,
+		screening: { status: 'none', at: null, error: null },
 		status: input.status ?? 'processing',
 		error: null,
 		uploadedAt: now()
@@ -1008,17 +1135,57 @@ export function updateDocument(
 }
 
 /**
- * Recompute and store a submission's contentHash (sha256 over its files' sha256s in file order).
- * Called whenever files are added or removed; grades whose documentHash differs become stale.
+ * The judge-facing pages of a submission under the current integrity settings (hidden-text policy,
+ * screening flags ≥ minConfidence), plus the scans/flags they were built from. See integrity.judgeView.
+ */
+export function getJudgeView(documentId: string): JudgeView {
+	const s = getSettings().integrity;
+	return judgeView(
+		documentId,
+		getDocumentPages(documentId),
+		s.hiddenTextPolicy,
+		s.screening.minConfidence
+	);
+}
+
+/**
+ * Recompute and store a submission's contentHash: sha256 over its files' sha256s in file order, plus
+ * the digest of the judge-facing text when that differs from the raw text (hash.documentContentHash).
+ * Called whenever files are added/removed/scanned, screening results change, or the hidden-text policy /
+ * screening minConfidence change; grades whose documentHash differs become stale.
  */
 export function refreshContentHash(documentId: string): string {
 	const shas = all(
 		'SELECT sha256 FROM document_files WHERE document_id = ? ORDER BY ord, id',
 		documentId
 	).map((r) => txt(r.sha256));
-	const hash = documentContentHash(shas);
+	const s = getSettings().integrity;
+	const digest = judgeTextDigest(
+		documentId,
+		getDocumentPages(documentId),
+		s.hiddenTextPolicy,
+		s.screening.minConfidence
+	);
+	const hash = documentContentHash(shas, digest);
 	run('UPDATE documents SET content_hash = ? WHERE id = ?', hash, documentId);
 	return hash;
+}
+
+/**
+ * Recompute every submission's contentHash (after an integrity-settings change). Publishes a
+ * `document` event for each submission whose hash changed. Returns their ids.
+ */
+export function refreshAllContentHashes(): string[] {
+	const changed: string[] = [];
+	for (const r of all('SELECT id, content_hash FROM documents')) {
+		const id = txt(r.id);
+		if (refreshContentHash(id) !== txt(r.content_hash)) changed.push(id);
+	}
+	for (const id of changed) {
+		const d = getDocument(id);
+		if (d) publish(d.rubricId, { type: 'document', document: d });
+	}
+	return changed;
 }
 
 /** Total non-blank characters of a submission's page text (0 → no text layer). */

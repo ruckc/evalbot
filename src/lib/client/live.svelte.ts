@@ -7,6 +7,7 @@
 
 import { getContext, setContext } from 'svelte';
 import { api, errorMessage } from './api';
+import { integrityOf } from './integrity';
 import type {
 	CellAggregate,
 	ChatMessage,
@@ -14,6 +15,7 @@ import type {
 	EditProposal,
 	EvalDocument,
 	Grade,
+	IntegritySettings,
 	LiveEvent,
 	PublicJudgeConfig,
 	ResultsMatrix,
@@ -70,6 +72,8 @@ export class RubricLive {
 	disagreementThreshold = $state(0.15);
 	/** The chat assistant has a provider and model (Settings → Assistant). */
 	assistantConfigured = $state(false);
+	/** Document-integrity settings (hidden-text policy, AI screening); null until loaded. */
+	integrity = $state<IntegritySettings | null>(null);
 
 	messages = $state<ChatMessage[]>([]);
 	proposals = $state<Record<string, EditProposal>>({});
@@ -128,6 +132,7 @@ export class RubricLive {
 			if (settings) {
 				this.disagreementThreshold = settings.disagreementThreshold;
 				this.assistantConfigured = !!(settings.assistant?.providerId && settings.assistant?.model);
+				this.integrity = integrityOf(settings);
 			}
 		} catch (e) {
 			this.error = errorMessage(e);
@@ -135,6 +140,18 @@ export class RubricLive {
 			this.loading = false;
 		}
 		await Promise.all([this.refreshResults(), this.refreshChat()]);
+	}
+
+	/** Re-reads the app settings this workspace depends on (they can change on the Settings page). */
+	async refreshSettings() {
+		try {
+			const s = await api.getSettings();
+			this.disagreementThreshold = s.disagreementThreshold;
+			this.assistantConfigured = !!(s.assistant?.providerId && s.assistant?.model);
+			this.integrity = integrityOf(s);
+		} catch (e) {
+			console.warn('settings refresh failed', e);
+		}
 	}
 
 	async refreshCriteria() {

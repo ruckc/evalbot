@@ -25,6 +25,8 @@ export interface PdfSpec {
 	extGStates?: Record<string, string>;
 	/** Extra solid-colour RGB image resources by name (w × h pixels of one colour, 0..255). */
 	images?: Record<string, { width: number; height: number; rgb: [number, number, number] }>;
+	/** Extra catalog entries (raw), e.g. `/OpenAction << /S /JavaScript /JS (app.alert(1)) >>`; `add` adds an object and returns its number. */
+	catalog?: (add: (obj: string) => number) => string;
 }
 
 /** PDF literal string with escapes. */
@@ -79,8 +81,9 @@ export function buildPdf(spec: PdfSpec): Uint8Array {
 			)
 		);
 	}
+	const catalogExtra = spec.catalog ? ` ${spec.catalog(add)}` : '';
 	objs[catalog - 1] =
-		`<< /Type /Catalog /Pages ${pagesId} 0 R /OCProperties << /OCGs [${ocg} 0 R] /D << ${spec.ocgBaseStateOff ? '/BaseState /OFF' : spec.ocgOff ? `/OFF [${ocg} 0 R]` : `/ON [${ocg} 0 R]`} >> >> >>`;
+		`<< /Type /Catalog /Pages ${pagesId} 0 R /OCProperties << /OCGs [${ocg} 0 R] /D << ${spec.ocgBaseStateOff ? '/BaseState /OFF' : spec.ocgOff ? `/OFF [${ocg} 0 R]` : `/ON [${ocg} 0 R]`} >> >>${catalogExtra} >>`;
 	objs[pagesId - 1] =
 		`<< /Type /Pages /Kids [${pageIds.map((i) => `${i} 0 R`).join(' ')}] /Count ${pageIds.length} >>`;
 	const info = spec.info
@@ -125,6 +128,8 @@ export interface DocxSpec {
 	footers?: string[];
 	/** Other package parts (path → full XML), e.g. customXml/item1.xml; content type application/xml. */
 	extraParts?: Record<string, string>;
+	/** Extra <Relationship …/> elements of word/_rels/document.xml.rels. */
+	rels?: string[];
 }
 
 const esc = (s: string) =>
@@ -168,7 +173,7 @@ export function buildDocx(spec: DocxSpec): Uint8Array {
 	files['word/document.xml'] = strToU8(
 		`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<w:document ${ns}>${spec.background ?? ''}<w:body>${spec.body}${sect}</w:body></w:document>`
 	);
-	const rels: string[] = [];
+	const rels: string[] = [...(spec.rels ?? [])];
 	if (spec.comments != null) {
 		files['word/comments.xml'] = strToU8(`<w:comments ${ns}>${spec.comments}</w:comments>`);
 		overrides.push(`<Override PartName="/word/comments.xml" ContentType="${ct('comments')}"/>`);

@@ -6,13 +6,17 @@ export const DOCX_CONTENT_TYPE =
 	'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 
 /**
- * Serve a stored submission file with a safe content-disposition filename: PDFs inline, .docx as an
- * attachment (browsers can't display it).
+ * Serve a stored submission file with a safe content-disposition filename: PDFs inline (unless
+ * `download`), .docx always as an attachment (browsers can't display it). Submissions are untrusted:
+ * `Content-Security-Policy: sandbox` makes a directly opened file an opaque-origin document without
+ * scripts, forms, popups or same-origin access (pdf.js in the app reads the bytes with fetch, which the
+ * header does not affect); `nosniff` stops content-type guessing.
  */
 export async function fileResponse(
 	path: string,
 	filename: string,
-	kind: DocumentFile['kind'] = 'pdf'
+	kind: DocumentFile['kind'] = 'pdf',
+	opts: { download?: boolean } = {}
 ): Promise<Response> {
 	let bytes: Buffer;
 	try {
@@ -30,8 +34,9 @@ export async function fileResponse(
 		headers: {
 			'content-type': docx ? DOCX_CONTENT_TYPE : 'application/pdf',
 			'content-length': String(bytes.byteLength),
-			'content-disposition': `${docx ? 'attachment' : 'inline'}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
+			'content-disposition': `${docx || opts.download ? 'attachment' : 'inline'}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(filename)}`,
 			'cache-control': 'private, max-age=3600',
+			'content-security-policy': 'sandbox',
 			'x-content-type-options': 'nosniff'
 		}
 	});

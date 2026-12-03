@@ -5,6 +5,7 @@
 	import { untrack } from 'svelte';
 	import { api, errorMessage } from '#lib/client/api';
 	import { SUBMISSION_ACCEPT, plural } from '#lib/client/documents';
+	import { isolate } from '#lib/client/bidi';
 	import type { EvalDocument } from '#lib/types';
 
 	let {
@@ -74,7 +75,7 @@
 
 <Dialog
 	bind:open={dialog.open}
-	title={current ? `Add files to ${current.filename}` : 'Add files'}
+	title={current ? `Add files to ${isolate(current.filename)}` : 'Add files'}
 	size="md"
 >
 	<div class="addbody">

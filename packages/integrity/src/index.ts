@@ -3,8 +3,34 @@
 export { scanPdf } from './pdf.ts';
 export { scanDocx } from './docx.ts';
 export { dedupeFindings, SCANNER_VERSION, verdict, type ScanVerdict } from './findings.ts';
-export { DocxError, extractDocx, type DocxExtract } from './docx-extract.ts';
+export {
+	DocxError,
+	extractDocx,
+	type DocxExtract,
+	// Extractor internals, exported for the app's extractor specs.
+	estimatedPages,
+	parseXml
+} from './docx-extract.ts';
 export { ZipError, zipLimits, type ZipLimits } from './zip.ts';
+export {
+	DEFAULT_PARSE_LIMITS,
+	extractFileText,
+	extractPdfPages,
+	ParseLimitError,
+	scanFile,
+	type ExtractedText,
+	type ParseLimits
+} from './parse.ts';
+export {
+	altChunkText,
+	docxActiveContent,
+	EXECUTABLE_EXTENSIONS,
+	fieldActiveContent,
+	pdfActiveContentFromBytes,
+	uriScheme
+} from './active.ts';
+export { scanName } from './names.ts';
+export type { ParseMessage, ParseRequest } from './worker.ts';
 export {
 	assessInstruction,
 	despace,
@@ -60,14 +86,7 @@ export type {
 } from './types.ts';
 
 import type { IntegritySummary } from './types.ts';
-import { scanDocx } from './docx.ts';
-import { scanPdf } from './pdf.ts';
-import type { ScanFinding, ScanResult } from './types.ts';
-
-/** Scan one stored file by kind (as in document_files.kind). */
-export function scanFile(kind: 'pdf' | 'docx', bytes: Uint8Array): Promise<ScanResult> {
-	return kind === 'docx' ? scanDocx(bytes) : scanPdf(bytes);
-}
+import type { ScanFinding } from './types.ts';
 
 /** Summary counts for a submission from its files' findings (scannedAt = when the last file was scanned). */
 export function summarize(

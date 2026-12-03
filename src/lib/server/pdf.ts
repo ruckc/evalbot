@@ -2,13 +2,14 @@
 // archive; adding/removing files of an existing submission.
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { extractText, getDocumentProxy } from 'unpdf';
+import { extractPdfPages } from '@evalbot/integrity';
 import type { DocumentFile, EvalDocument } from '#lib/types';
 import { documentUploadDir, fileStoragePath, resolveStoragePath, sourceStoragePath } from './db';
 import { sha256 } from './hash';
 import * as repo from './repo';
 import { publish } from './events';
-import { DocxError, extractDocx } from './docx';
+import { parseFile } from './parse';
+import { contentChanged, recordScan, refreshNameFindings } from './scanning';
 import {
 	basename,
 	DOCM_REASON,
@@ -28,16 +29,9 @@ import {
 export const NO_TEXT_MESSAGE = 'No extractable text (scanned PDF? OCR it first).';
 export const DOCX_NO_TEXT_MESSAGE = 'No extractable text (the Word document looks empty).';
 
-/** Extract per-page text (1-based pages). */
-export async function extractPages(bytes: Uint8Array): Promise<{ page: number; text: string }[]> {
-	// pdf.js may transfer/detach the buffer; give it a copy.
-	const pdf = await getDocumentProxy(new Uint8Array(bytes));
-	try {
-		const { text } = await extractText(pdf, { mergePages: false });
-		return text.map((t, i) => ({ page: i + 1, text: t ?? '' }));
-	} finally {
-		await (pdf as unknown as { destroy?: () => Promise<void> }).destroy?.().catch(() => {});
-	}
+/** Extract per-page text (1-based pages), in-process (ingest uses the parse workers, see ./parse). */
+export function extractPages(bytes: Uint8Array): Promise<{ page: number; text: string }[]> {
+	return extractPdfPages(bytes);
 }
 
 export type ZipMode = 'single' | 'split';
@@ -208,8 +202,10 @@ const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /**
  * Store files in an existing submission (orders `startOrder`, `startOrder + 1`, …): each at
- * uploads/<docId>/<fileId>.<pdf|docx>, with its per-page text. A file that fails to parse gets status
- * 'error' (with the reason). Never throws for bad content. Returns the stored files.
+ * uploads/<docId>/<fileId>.<pdf|docx>, with its per-page text and its integrity scan (both in a parse
+ * worker, under the parse limits — see ./parse). A file that fails to parse or exceeds a limit gets
+ * status 'error' (with the reason); a failed scan is non-fatal (info finding "scan failed: …").
+ * Never throws for bad content. Returns the stored files.
  */
 export async function ingestFiles(
 	documentId: string,
@@ -234,14 +230,11 @@ export async function ingestFiles(
 		});
 		try {
 			writeFileSync(resolveStoragePath(fileStoragePath(documentId, fileId, f.kind)), f.bytes);
-			let pages: { page: number; text: string }[];
-			let pageBasis: DocumentFile['pageBasis'] = 'pdf';
-			if (f.kind === 'docx') {
-				const out = extractDocx(f.bytes);
-				pages = out.pages;
-				pageBasis = out.pageBasis;
-			} else pages = await extractPages(f.bytes);
+			const parsed = await parseFile(f.kind, f.bytes, { extract: true, scan: true });
+			if (!parsed.text) throw new Error(parsed.textError ?? 'Could not be read');
+			const { pages, pageBasis } = parsed.text;
 			repo.setFilePages(documentId, fileId, pages);
+			recordScan(documentId, { id: fileId, kind: f.kind }, parsed.scan, parsed.scanError);
 			const chars = pages.reduce((a, p) => a + p.text.trim().length, 0);
 			// Not fatal, but grading a file without text is pointless — surface it.
 			repo.updateDocumentFile(fileId, {
@@ -251,10 +244,7 @@ export async function ingestFiles(
 				error: chars === 0 ? (f.kind === 'docx' ? DOCX_NO_TEXT_MESSAGE : NO_TEXT_MESSAGE) : null
 			});
 		} catch (e) {
-			repo.updateDocumentFile(fileId, {
-				status: 'error',
-				error: e instanceof DocxError ? e.message : message(e)
-			});
+			repo.updateDocumentFile(fileId, { status: 'error', error: message(e) });
 		}
 	}
 	const wanted = new Set(ids);
@@ -266,6 +256,7 @@ export async function ingestFiles(
  * 'ready' if any file parsed (error = no-text note when there is no text at all), else 'error'.
  */
 export function finalizeDocument(id: string): EvalDocument {
+	refreshNameFindings(id);
 	repo.refreshContentHash(id);
 	const files = repo.listDocumentFiles(id);
 	if (!files.length) return repo.getDocument(id)!;
@@ -330,6 +321,7 @@ export async function ingestPrepared(
 		} else {
 			await ingestFiles(id, s.files, 0);
 			final = finalizeDocument(id);
+			final = (await contentChanged(id, { screeningInvalid: true, autoScreen: true })) ?? final;
 		}
 	} catch (e) {
 		final = repo.updateDocument(id, { status: 'error', error: message(e) });
@@ -482,7 +474,10 @@ export function reprocessDocument(id: string): Promise<ReprocessResult> {
 			);
 		}
 		repo.updateDocument(id, { skipped });
-		const document = finalizeDocument(id);
+		let document = finalizeDocument(id);
+		if (added.length)
+			document =
+				(await contentChanged(id, { screeningInvalid: true, autoScreen: true })) ?? document;
 		publish(document.rubricId, { type: 'document', document });
 		return { document, added, stillSkipped: skipped.length };
 	});
@@ -547,7 +542,10 @@ export function addFilesToDocument(
 			additions.flatMap((a) => a.files)
 		);
 		const added = await ingestFiles(id, withUniqueNames(doc, keep), nextOrder(doc));
-		const document = finalizeDocument(id);
+		let document = finalizeDocument(id);
+		if (added.length)
+			document =
+				(await contentChanged(id, { screeningInvalid: true, autoScreen: true })) ?? document;
 		publish(document.rubricId, { type: 'document', document });
 		return { document, added, skipped: [...additions.flatMap((a) => a.skipped), ...dupes] };
 	});
@@ -555,10 +553,12 @@ export function addFilesToDocument(
 
 /** Remove one file (not the last: 409). Grades are kept and go stale by content hash. */
 export function deleteFileFromDocument(id: string, fileId: string): Promise<EvalDocument> {
-	return exclusive(id, () => {
+	return exclusive(id, async () => {
 		requireDocument(id);
 		repo.deleteDocumentFile(id, fileId);
-		const document = finalizeDocument(id);
+		let document = finalizeDocument(id);
+		document =
+			(await contentChanged(id, { screeningInvalid: true, autoScreen: false })) ?? document;
 		publish(document.rubricId, { type: 'document', document });
 		return document;
 	});

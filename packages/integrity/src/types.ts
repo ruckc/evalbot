@@ -1,6 +1,6 @@
 // Types of the integrity scanner (hidden / AI-targeted content in submissions).
-// The finding / summary / policy types mirror EvalBot's `src/lib/types.ts` structurally, so the app can
-// store ScanFindings as DocumentFindings without conversion. The library owns them: it never imports the app.
+// The library owns the finding / summary / policy types; EvalBot's `src/lib/types.ts` re-exports them
+// (type-only), so there is one definition. The library never imports the app.
 
 export type FindingKind =
 	// PDF
@@ -25,7 +25,13 @@ export type FindingKind =
 	| 'unicode-bidi' // bidirectional override/isolate controls
 	| 'unicode-homoglyph' // mixed-script lookalike words
 	| 'injection-phrase' // text addressing an AI/evaluator, score demands, fake role/system markers
-	| 'encoded-blob'; // long base64/hex blobs that may hide instructions
+	| 'encoded-blob' // long base64/hex blobs that may hide instructions
+	// Active content (never executed; flagged because evaluators may open the original files)
+	| 'pdf-active-content' // JavaScript, OpenAction/AA/Launch/SubmitForm/ImportData actions, odd URI schemes, embedded files, encryption
+	| 'docx-active-content' // external relationships (remote templates/resources), DDE/INCLUDE* fields, OLE objects, altChunk
+	// Names and model screening
+	| 'filename-injection' // instruction-like text or Unicode tricks in a file name / archive path (scanName)
+	| 'llm-injection'; // passage flagged by an LLM screening model (the caller runs the model)
 
 export type FindingSeverity = 'info' | 'warning' | 'high';
 
@@ -33,7 +39,12 @@ export type FindingSeverity = 'info' | 'warning' | 'high';
 export interface DocumentFinding {
 	id: string;
 	documentId: string;
+	/** File the finding belongs to (a submission-name finding is attached to the submission's first file). */
 	fileId: string;
+	/** 'scan' = deterministic detectors (incl. names); 'screen' = LLM screening. Absent = 'scan'. */
+	source?: 'scan' | 'screen';
+	/** LLM screening: the model's confidence (0..1); null/absent for scan findings. */
+	confidence?: number | null;
 	/** Within the file; null for document-level findings (metadata). */
 	page: number | null;
 	kind: FindingKind;
@@ -72,7 +83,10 @@ export interface IntegritySummary {
 export type FindingBox = NonNullable<DocumentFinding['bbox']>;
 
 /** A finding before it is stored (the caller adds id, documentId and fileId). */
-export type ScanFinding = Omit<DocumentFinding, 'id' | 'documentId' | 'fileId'>;
+export type ScanFinding = Omit<
+	DocumentFinding,
+	'id' | 'documentId' | 'fileId' | 'source' | 'confidence'
+>;
 
 /** A piece of text a human reader does not see. */
 export interface HiddenSegment {

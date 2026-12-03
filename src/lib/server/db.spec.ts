@@ -194,8 +194,14 @@ describe('migration v2 → v3 (judge personas, per-provider concurrency)', () =>
 					updatedAt: t
 				});
 			const d = db();
-			// rewind to the v2 schema (undo v11, v10, v9, v8, v7, v6, v5, then v3)
+			// rewind to the v2 schema (undo v12, v11, v10, v9, v8, v7, v6, v5, then v3)
 			d.exec(`
+			DROP TABLE document_findings;
+			DROP TABLE file_scans;
+			ALTER TABLE documents DROP COLUMN screening_status;
+			ALTER TABLE documents DROP COLUMN screening_at;
+			ALTER TABLE documents DROP COLUMN screening_error;
+			ALTER TABLE documents DROP COLUMN screening_hash;
 			DROP TABLE queue_items;
 			DROP TABLE queue_state;
 			ALTER TABLE documents DROP COLUMN content_hash;
@@ -680,6 +686,111 @@ describe('migration v10 → v11 (durable queue)', () => {
 		d.exec(`INSERT INTO queue_items (key,kind,seq,rubric_id,document_id,criterion_id,judge_id,enqueued_at)
 			VALUES ('k','grade',1,'r','d','c1','j','${t}'), ('compile:c2','compile',2,'r',NULL,'c2',NULL,'${t}')`);
 		d.exec(`DELETE FROM criteria WHERE id = 'c1'`);
+		expect(
+			d
+				.prepare('SELECT key FROM queue_items')
+				.all()
+				.map((r) => r.key)
+		).toEqual(['compile:c2']);
+		expect(d.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+		d.close();
+	});
+});
+
+describe('migration v11 → v12 (document integrity)', () => {
+	it('adds findings/scans/screening state, keeps queue items and allows screen items', () => {
+		const d = new DatabaseSync(':memory:');
+		d.exec('PRAGMA foreign_keys = ON');
+		migrate(d, 11);
+		const t = '2026-01-01T00:00:00.000Z';
+		d.exec(`
+		INSERT INTO providers (id,label,kind,exposed_models,created_at) VALUES ('p','A','anthropic','["m"]','${t}');
+		INSERT INTO judges (id,label,provider_id,model,enabled,temperature,created_at) VALUES ('j','J','p','m',1,0,'${t}');
+		INSERT INTO rubrics (id,name,created_at,updated_at) VALUES ('r','R','${t}','${t}');
+		INSERT INTO criteria (id,rubric_id,title,updated_at) VALUES ('c1','r','C1','${t}'), ('c2','r','C2','${t}');
+		INSERT INTO documents (id,rubric_id,filename,size_bytes,page_count,sha256,status,uploaded_at,content_hash)
+			VALUES ('d','r','a.pdf',1,1,'s','ready','${t}','H');
+		INSERT INTO document_files (id,document_id,filename,ord,size_bytes,page_count,sha256,status,storage_path)
+			VALUES ('f','d','a.pdf',0,1,1,'s','ready','uploads/d/f.pdf');
+		INSERT INTO grades (id,rubric_id,document_id,criterion_id,judge_id,criterion_hash,rubric_version,status,score,created_at,updated_at,document_hash)
+			VALUES ('g','r','d','c1','j','h',1,'done',2,'${t}','${t}','H');
+		INSERT INTO queue_items (key,kind,seq,status,rubric_id,document_id,criterion_id,judge_id,enqueued_at,interruptions,options)
+			VALUES ('grade:d:c1:j','grade',3,'running','r','d','c1','j','${t}',1,'{"onlyStale":true}'),
+			       ('compile:c2','compile',4,'queued','r',NULL,'c2',NULL,'${t}',0,'{"batch":"b","concurrency":2}');
+		`);
+		migrate(d, 12);
+		expect(
+			Number((d.prepare('PRAGMA user_version').get() as { user_version: number }).user_version)
+		).toBe(12);
+		// queue items survive unchanged
+		expect(
+			d
+				.prepare(
+					'SELECT key, kind, seq, status, interruptions, options FROM queue_items ORDER BY seq'
+				)
+				.all()
+				.map((r) => ({ ...r }))
+		).toEqual([
+			{
+				key: 'grade:d:c1:j',
+				kind: 'grade',
+				seq: 3,
+				status: 'running',
+				interruptions: 1,
+				options: '{"onlyStale":true}'
+			},
+			{
+				key: 'compile:c2',
+				kind: 'compile',
+				seq: 4,
+				status: 'queued',
+				interruptions: 0,
+				options: '{"batch":"b","concurrency":2}'
+			}
+		]);
+		// existing documents: unscanned, no screening, content hash and grades untouched
+		expect({
+			...d
+				.prepare(
+					'SELECT content_hash, screening_status, screening_at, screening_error, screening_hash FROM documents'
+				)
+				.get()
+		}).toEqual({
+			content_hash: 'H',
+			screening_status: 'none',
+			screening_at: null,
+			screening_error: null,
+			screening_hash: null
+		});
+		expect(d.prepare('SELECT COUNT(*) AS n FROM file_scans').get()).toEqual({ n: 0 });
+		expect(d.prepare('SELECT document_hash FROM grades').get()).toEqual({ document_hash: 'H' });
+		// screen items need a document; no criterion
+		d.exec(`INSERT INTO queue_items (key,kind,seq,rubric_id,document_id,enqueued_at)
+			VALUES ('screen:d','screen',5,'r','d','${t}')`);
+		expect(() =>
+			d.exec(
+				`INSERT INTO queue_items (key,kind,seq,rubric_id,enqueued_at) VALUES ('screen:x','screen',6,'r','${t}')`
+			)
+		).toThrow();
+		expect(() =>
+			d.exec(`INSERT INTO queue_items (key,kind,seq,rubric_id,document_id,judge_id,enqueued_at)
+				VALUES ('grade:x','grade',7,'r','d','j','${t}')`)
+		).toThrow();
+		d.exec(`
+		INSERT INTO document_findings (id,document_id,file_id,source,page,kind,severity,excerpt,detail,hidden,created_at)
+			VALUES ('x1','d','f','scan',1,'pdf-tiny-text','warning','e','t',1,'${t}');
+		INSERT INTO file_scans (file_id,document_id,scanner_version,scanned_at,hidden_chars,pages)
+			VALUES ('f','d','v','${t}',3,'[]');
+		`);
+		expect(() =>
+			d.exec(`INSERT INTO document_findings (id,document_id,source,kind,severity,created_at)
+				VALUES ('x2','d','other','k','high','${t}')`)
+		).toThrow();
+		// findings, scans and screen items go with their file / document
+		d.exec(`DELETE FROM document_files WHERE id = 'f'`);
+		expect(d.prepare('SELECT COUNT(*) AS n FROM document_findings').get()).toEqual({ n: 0 });
+		expect(d.prepare('SELECT COUNT(*) AS n FROM file_scans').get()).toEqual({ n: 0 });
+		d.exec(`DELETE FROM documents WHERE id = 'd'`);
 		expect(
 			d
 				.prepare('SELECT key FROM queue_items')

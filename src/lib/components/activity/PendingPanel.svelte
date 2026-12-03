@@ -20,6 +20,7 @@
 	import { resolve } from '$app/paths';
 	import { api, errorMessage, type QueueCancelSelector } from '#lib/client/api';
 	import { queue } from '#lib/client/queue.svelte';
+	import { isolate } from '#lib/client/bidi';
 	import type { QueueItem } from '#lib/types';
 
 	let {
@@ -190,10 +191,23 @@
 
 	function context(i: QueueItem): string {
 		const parts = [i.rubricName ?? rubricName?.(i.rubricId) ?? 'Rubric'];
-		if (i.kind === 'grade') parts.push(i.documentName ?? 'Submission');
+		if (i.kind === 'screen') {
+			parts.push(`Screening ${i.documentName ? isolate(i.documentName) : 'submission'}`);
+			return parts.join(' › ');
+		}
+		if (i.kind === 'grade') parts.push(i.documentName ? isolate(i.documentName) : 'Submission');
 		parts.push(i.criterionTitle ?? 'Criterion');
 		return parts.join(' › ');
 	}
+
+	const KIND_TAG: Record<
+		QueueItem['kind'],
+		{ label: string; intent: 'accent' | 'secondary' | 'warning' }
+	> = {
+		grade: { label: 'Grading', intent: 'accent' },
+		compile: { label: 'Compile', intent: 'secondary' },
+		screen: { label: 'Screening', intent: 'warning' }
+	};
 </script>
 
 {#if queue.available && queue.loaded && items.length === 0}
@@ -302,8 +316,8 @@
 						{/if}
 					</td>
 					<td>
-						<Tag size="sm" intent={i.kind === 'grade' ? 'accent' : 'secondary'}>
-							{i.kind === 'grade' ? 'Grading' : 'Compile'}
+						<Tag size="sm" intent={(KIND_TAG[i.kind] ?? KIND_TAG.compile).intent}>
+							{(KIND_TAG[i.kind] ?? KIND_TAG.compile).label}
 						</Tag>
 					</td>
 					<td>
@@ -317,7 +331,12 @@
 					</td>
 					<td>
 						<span class="clip" title={i.judgeLabel ?? undefined}>
-							{i.judgeLabel ?? (i.kind === 'compile' ? 'Assistant' : '—')}
+							{i.judgeLabel ??
+								(i.kind === 'compile'
+									? 'Assistant'
+									: i.kind === 'screen'
+										? 'Screening model'
+										: '—')}
 						</span>
 					</td>
 					<td>

@@ -24,6 +24,7 @@
 		toasts
 	} from '@ruckc/truss-ui';
 	import InlineName from '#lib/components/InlineName.svelte';
+	import IntegrityPanel from '#lib/components/settings/IntegrityPanel.svelte';
 	import JudgeDialog from '#lib/components/JudgeDialog.svelte';
 	import ModelPicker from '#lib/components/ModelPicker.svelte';
 	import ProviderDialog from '#lib/components/ProviderDialog.svelte';
@@ -595,7 +596,7 @@
 
 <Page
 	title="Settings"
-	subtitle="LLM providers, judges, the refinement assistant, grading and diagnostics"
+	subtitle="LLM providers, judges, the refinement assistant, grading, document integrity and diagnostics"
 >
 	{#if loading}
 		<div class="center"><Spinner label="Loading settings" /></div>
@@ -1038,6 +1039,10 @@
 							</div>
 						</div>
 					</Panel>
+
+					<div id="integrity">
+						<IntegrityPanel {providers} {settings} onsaved={(s: AppSettings) => (settings = s)} />
+					</div>
 
 					<div id="diagnostics">
 						<Panel

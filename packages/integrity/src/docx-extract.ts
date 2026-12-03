@@ -1,6 +1,6 @@
-// Word (.docx) text extraction: readable text per page from the OOXML package. A copy of EvalBot's
-// extractor (src/lib/server/docx.ts): the DOCX scanner derives page numbers and visible text from it,
-// so the two must stay identical (the app can import extractDocx from this package instead).
+// Word (.docx) text extraction: readable text per page from the OOXML package. EvalBot's only .docx
+// extractor (the app imports extractDocx from this package); the DOCX scanner derives page numbers and
+// visible text from it.
 // - The package is a zip: only the needed parts are inflated, with the same guards as uploaded zips.
 // - XML is parsed with saxes (no DTD support at all: a DOCTYPE is rejected, so no entity expansion /
 //   XXE). Elements are matched by namespace URI (transitional and strict OOXML).

@@ -516,8 +516,94 @@ export const MIGRATIONS: Migration[] = [
 	// v10: .docx files + retained sources + document content hash
 	migrateV10,
 	// v11: durable work queue (queue_items) + pause flag (queue_state)
-	migrateV11
+	migrateV11,
+	// v12: document integrity (findings, per-file scans, screening state) + queue kind 'screen'
+	migrateV12
 ];
+
+/**
+ * v12 (document integrity):
+ * - `document_findings`: one row per integrity finding (DocumentFinding) of a submission file
+ *   (`file_id` FK cascade; NULL = submission level), `source` 'scan' (detectors, file names) or 'screen'
+ *   (LLM screening: `confidence`, `category`, and the flagged span `span_start`/`span_end` in the page's
+ *   candidate text, used for the judge text), `bbox` JSON, `ord` = order within the file's scan.
+ * - `file_scans`: per-file scan state — `scanner_version`, `scanned_at`, `hidden_chars`, `pages` (JSON
+ *   ScannedPage[]: visible text + hidden segments, what judgeText / quote checks need; NULL when the scan
+ *   failed, with `error`). No row = never scanned: existing files are scanned by the startup rescan.
+ * - `documents.screening_status` ('none' | 'queued' | 'running' | 'done' | 'error'), `screening_at`,
+ *   `screening_error`, `screening_hash` (hash of the scanned content the last screening ran on).
+ * - `queue_items` rebuilt: kind also 'screen' (document_id required), criterion_id nullable (required for
+ *   'grade' and 'compile' rows). Existing rows are copied unchanged.
+ * Content hashes and grades are untouched here; a document's hash changes only once a scan shows that
+ * the judge-facing text differs from the raw text its grades were made on.
+ */
+function migrateV12(d: DatabaseSync): void {
+	d.exec(`
+	CREATE TABLE document_findings (
+		id TEXT PRIMARY KEY,
+		document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+		file_id TEXT REFERENCES document_files(id) ON DELETE CASCADE,
+		source TEXT NOT NULL DEFAULT 'scan' CHECK (source IN ('scan', 'screen')),
+		ord INTEGER NOT NULL DEFAULT 0,
+		page INTEGER,
+		kind TEXT NOT NULL,
+		severity TEXT NOT NULL CHECK (severity IN ('info', 'warning', 'high')),
+		excerpt TEXT NOT NULL DEFAULT '',
+		detail TEXT NOT NULL DEFAULT '',
+		hidden INTEGER NOT NULL DEFAULT 0,
+		bbox TEXT,
+		confidence REAL,
+		category TEXT,
+		span_start INTEGER,
+		span_end INTEGER,
+		created_at TEXT NOT NULL
+	);
+	CREATE INDEX document_findings_document ON document_findings(document_id, source);
+	CREATE INDEX document_findings_file ON document_findings(file_id);
+	CREATE TABLE file_scans (
+		file_id TEXT PRIMARY KEY REFERENCES document_files(id) ON DELETE CASCADE,
+		document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+		scanner_version TEXT NOT NULL,
+		scanned_at TEXT NOT NULL,
+		hidden_chars INTEGER NOT NULL DEFAULT 0,
+		pages TEXT,
+		error TEXT
+	);
+	CREATE INDEX file_scans_document ON file_scans(document_id);
+	ALTER TABLE documents ADD COLUMN screening_status TEXT NOT NULL DEFAULT 'none';
+	ALTER TABLE documents ADD COLUMN screening_at TEXT;
+	ALTER TABLE documents ADD COLUMN screening_error TEXT;
+	ALTER TABLE documents ADD COLUMN screening_hash TEXT;
+	CREATE TABLE queue_items_v12 (
+		key TEXT PRIMARY KEY,
+		kind TEXT NOT NULL CHECK (kind IN ('grade', 'compile', 'screen')),
+		seq INTEGER NOT NULL UNIQUE,
+		status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running')),
+		rubric_id TEXT NOT NULL REFERENCES rubrics(id) ON DELETE CASCADE,
+		document_id TEXT REFERENCES documents(id) ON DELETE CASCADE,
+		criterion_id TEXT REFERENCES criteria(id) ON DELETE CASCADE,
+		judge_id TEXT REFERENCES judges(id) ON DELETE CASCADE,
+		enqueued_at TEXT NOT NULL,
+		started_at TEXT,
+		interruptions INTEGER NOT NULL DEFAULT 0,
+		prev_grade TEXT,
+		options TEXT NOT NULL DEFAULT '{}',
+		CHECK (kind <> 'grade' OR (document_id IS NOT NULL AND judge_id IS NOT NULL AND criterion_id IS NOT NULL)),
+		CHECK (kind <> 'compile' OR criterion_id IS NOT NULL),
+		CHECK (kind <> 'screen' OR document_id IS NOT NULL)
+	);
+	INSERT INTO queue_items_v12 (key, kind, seq, status, rubric_id, document_id, criterion_id, judge_id,
+		enqueued_at, started_at, interruptions, prev_grade, options)
+	SELECT key, kind, seq, status, rubric_id, document_id, criterion_id, judge_id,
+		enqueued_at, started_at, interruptions, prev_grade, options FROM queue_items;
+	DROP TABLE queue_items;
+	ALTER TABLE queue_items_v12 RENAME TO queue_items;
+	CREATE INDEX queue_items_rubric ON queue_items(rubric_id);
+	CREATE INDEX queue_items_document ON queue_items(document_id);
+	CREATE INDEX queue_items_criterion ON queue_items(criterion_id);
+	CREATE INDEX queue_items_judge ON queue_items(judge_id);
+	`);
+}
 
 /**
  * v11 (durable queue):

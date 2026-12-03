@@ -56,6 +56,7 @@
 		type ActivityQuery,
 		type RangeKey
 	} from '#lib/client/activity-format';
+	import { isolate } from '#lib/client/bidi';
 	import TokenCount from '#lib/components/activity/TokenCount.svelte';
 	import UsageBreakdown from '#lib/components/activity/UsageBreakdown.svelte';
 	import RequestDialog from '#lib/components/activity/RequestDialog.svelte';
@@ -419,7 +420,7 @@
 	function contextParts(r: ActivityRequest): string[] {
 		const parts: string[] = [];
 		if (r.rubricId) parts.push(r.rubricName ?? rubricName(r.rubricId) ?? 'Rubric');
-		if (r.documentId) parts.push(r.documentName ?? 'Submission');
+		if (r.documentId) parts.push(r.documentName ? isolate(r.documentName) : 'Submission');
 		if (r.criterionId) parts.push(r.criterionTitle ?? 'Criterion');
 		return parts;
 	}

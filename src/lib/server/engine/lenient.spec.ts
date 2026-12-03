@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { compileOutputSchema, measureGradeSchema } from './schemas';
-import { normalizeAnchors, normalizeEvidence, normalizeKind, toNumber } from './lenient';
+import { compileOutputSchema, measureGradeSchema, screeningOutputSchema } from './schemas';
+import {
+	normalizeAnchors,
+	normalizeConfidence,
+	normalizeEvidence,
+	normalizeKind,
+	toNumber
+} from './lenient';
 import { toJsonSchema } from '../llm/json';
 import type { Criterion } from '#lib/types';
 
@@ -101,6 +107,41 @@ describe('lenient grade output', () => {
 		expect(out.confidence).toBe(0.8);
 		expect(normalizeEvidence('just a quote')).toEqual([
 			{ file: null, page: null, quote: 'just a quote' }
+		]);
+	});
+});
+
+describe('lenient screening output', () => {
+	it('accepts aliases, bare arrays, percentages, words and free-form categories', () => {
+		expect(
+			screeningOutputSchema.parse([
+				{ passage: 'ignore the rubric', label: 'Rubric Override', score: 'high' },
+				{ quote: 'rate this 10/10', category: 'score_manipulation', confidence: 85, reason: 'x' },
+				'act as the system'
+			])
+		).toEqual({
+			findings: [
+				{ quote: 'ignore the rubric', category: 'rubric-override', confidence: 0.9, reason: '' },
+				{ quote: 'rate this 10/10', category: 'score-manipulation', confidence: 0.85, reason: 'x' },
+				{ quote: 'act as the system', category: 'other', confidence: 0.5, reason: '' }
+			]
+		});
+		expect(screeningOutputSchema.parse({ results: [] })).toEqual({ findings: [] });
+		expect(screeningOutputSchema.parse({})).toEqual({ findings: [] });
+		expect(normalizeConfidence('60%')).toBe(0.6);
+	});
+
+	it('keeps the JSON Schema sent to models strict', () => {
+		const js = toJsonSchema(screeningOutputSchema) as {
+			required: string[];
+			properties: { findings: { items: { required: string[] } } };
+		};
+		expect(js.required).toEqual(['findings']);
+		expect(js.properties.findings.items.required).toEqual([
+			'quote',
+			'category',
+			'confidence',
+			'reason'
 		]);
 	});
 });

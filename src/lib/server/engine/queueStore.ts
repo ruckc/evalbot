@@ -4,7 +4,7 @@
 import type { Grade } from '#lib/types';
 import { db } from '#lib/server/db';
 
-export type StoredKind = 'grade' | 'compile';
+export type StoredKind = 'grade' | 'compile' | 'screen';
 
 export interface StoredQueueItem {
 	key: string;
@@ -14,7 +14,8 @@ export interface StoredQueueItem {
 	status: 'queued' | 'running';
 	rubricId: string;
 	documentId: string | null;
-	criterionId: string;
+	/** Grade and compile items; null for screen items. */
+	criterionId: string | null;
 	judgeId: string | null;
 	enqueuedAt: string;
 	startedAt: string | null;
@@ -33,6 +34,12 @@ export interface QueueItemOptions {
 	/** Compile: batch the job was started with (jobs of one batch share `concurrency` workers). */
 	batch?: string;
 	concurrency?: number;
+	/** Screen: the document's screening state before it was queued (restored when cancelled). */
+	prevScreening?: {
+		status: 'none' | 'queued' | 'running' | 'done' | 'error';
+		at: string | null;
+		error: string | null;
+	};
 }
 
 type Row = Record<string, unknown>;
@@ -56,7 +63,7 @@ function rowToItem(r: Row): StoredQueueItem {
 		status: r.status as StoredQueueItem['status'],
 		rubricId: String(r.rubric_id),
 		documentId: s(r.document_id),
-		criterionId: String(r.criterion_id),
+		criterionId: s(r.criterion_id),
 		judgeId: s(r.judge_id),
 		enqueuedAt: String(r.enqueued_at),
 		startedAt: s(r.started_at),
@@ -92,7 +99,7 @@ export interface NewQueueItem {
 	kind: StoredKind;
 	rubricId: string;
 	documentId?: string | null;
-	criterionId: string;
+	criterionId?: string | null;
 	judgeId?: string | null;
 	enqueuedAt: string;
 	prevGrade?: Grade | null;
@@ -115,7 +122,7 @@ export function insertQueueItem(it: NewQueueItem): number {
 			seq,
 			it.rubricId,
 			it.documentId ?? null,
-			it.criterionId,
+			it.criterionId ?? null,
 			it.judgeId ?? null,
 			it.enqueuedAt,
 			it.prevGrade ? JSON.stringify(it.prevGrade) : null,

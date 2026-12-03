@@ -3,6 +3,7 @@
 	import { ChatComposer, ChatMessage, ChatStatus, ChatThread } from '@ruckc/truss-chat';
 	import { resolve } from '$app/paths';
 	import ProposalCard from './ProposalCard.svelte';
+	import SafeMarkdown from './SafeMarkdown.svelte';
 	import { errorMessage } from '#lib/client/api';
 	import { getRubricLive } from '#lib/client/live.svelte';
 	import type { ChatMessage as Msg, EditProposal } from '#lib/types';
@@ -82,17 +83,21 @@
 			</div>
 		{/if}
 		{#each live.messages as m (m.id)}
-			<ChatMessage
-				role={m.role}
-				text={m.content}
-				label={m.role === 'assistant' ? 'Assistant' : 'You'}
-			/>
+			{#if m.role === 'assistant'}
+				<ChatMessage role="assistant" text={m.content} label="Assistant">
+					{#snippet content()}<SafeMarkdown text={m.content} headingOffset={2} />{/snippet}
+				</ChatMessage>
+			{:else}
+				<ChatMessage role="user" text={m.content} label="You" />
+			{/if}
 			{#each proposalsFor(m) as p (p.id)}
 				<div class="proposal"><ProposalCard proposal={p} {live} /></div>
 			{/each}
 		{/each}
 		{#each streamingIds as id (id)}
-			<ChatMessage role="assistant" label="Assistant" text={live.streaming[id]} streaming typing />
+			<ChatMessage role="assistant" label="Assistant" text={live.streaming[id]} streaming typing>
+				{#snippet content()}<SafeMarkdown text={live.streaming[id]} headingOffset={2} />{/snippet}
+			</ChatMessage>
 		{/each}
 		{#if live.chatBusy && streamingIds.length === 0}
 			<ChatStatus label="Thinking…" />

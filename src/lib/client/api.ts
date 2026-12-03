@@ -11,6 +11,8 @@ import type {
 	Criterion,
 	DiagnosticsSettings,
 	DocumentFile,
+	DocumentFinding,
+	IntegritySettings,
 	DocumentPage,
 	EditProposal,
 	EvalDocument,
@@ -80,12 +82,18 @@ export type QueueCancelSelector = {
 	documentId?: string;
 	criterionId?: string;
 	judgeId?: string;
-	kind?: 'grade' | 'compile';
+	kind?: QueueItem['kind'];
 	all?: boolean;
+};
+
+/** `PATCH /api/settings` integrity part: fields merged; `screening` merged field by field. */
+export type IntegrityPatch = Partial<Omit<IntegritySettings, 'screening'>> & {
+	screening?: Partial<IntegritySettings['screening']>;
 };
 
 /** `PATCH /api/settings` body: `assistant` is merged field by field; `providerId: null` clears provider + model. */
 export type SettingsPatch = {
+	integrity?: IntegrityPatch;
 	assistant?: Partial<AssistantConfig>;
 	globalConcurrency?: number;
 	disagreementThreshold?: number;
@@ -166,10 +174,27 @@ function one<T>(json: unknown, key: string): T {
 	return json as T;
 }
 
+/** A submission in `{document}` or bare form (has `id` + `files`), else null. */
+function docOf(json: unknown): EvalDocument | null {
+	const d = one<unknown>(json, 'document');
+	return d && typeof d === 'object' && 'id' in d && 'files' in d ? (d as EvalDocument) : null;
+}
+
+/** `{queued: n}` or `{queued: ids[]}` → count; otherwise the fallback. */
+function queuedOf(json: unknown, fallback: number): number {
+	if (json && typeof json === 'object' && 'queued' in json) {
+		if (Array.isArray(json.queued)) return json.queued.length;
+		const n = Number(json.queued);
+		return Number.isFinite(n) ? n : fallback;
+	}
+	return fallback;
+}
+
 // ---------- activity (LLM request log) ----------
 
 /** Filters shared by `GET /api/activity` and `/api/activity/summary`. Empty values are omitted. */
 export interface ActivityFilters {
+	/** Includes 'screen' (prompt-injection screening). */
 	purpose?: LlmPurpose | '';
 	providerId?: string;
 	judgeId?: string;
@@ -509,6 +534,34 @@ export const api = {
 	documentFilePageUrl(id: string, fileId: string, page?: number | null) {
 		const base = `/api/documents/${encodeURIComponent(id)}/files/${encodeURIComponent(fileId)}`;
 		return page ? `${base}#page=${page}` : base;
+	},
+
+	// document integrity
+	/** GET /api/documents/[id]/findings (optionally one file's). */
+	async documentFindings(id: string, fileId?: string, f?: Fetch) {
+		const qs = fileId ? `?fileId=${encodeURIComponent(fileId)}` : '';
+		return list<DocumentFinding>(
+			await request('GET', `/api/documents/${encodeURIComponent(id)}/findings${qs}`, undefined, f),
+			'findings'
+		);
+	},
+	/** POST /api/documents/[id]/rescan — re-runs the integrity scan; resolves to the updated submission when returned. */
+	async rescanDocument(id: string): Promise<EvalDocument | null> {
+		const json = await request<unknown>('POST', `/api/documents/${encodeURIComponent(id)}/rescan`);
+		return docOf(json);
+	},
+	/** POST /api/documents/[id]/screen — queues LLM prompt-injection screening of one submission. */
+	async screenDocument(id: string): Promise<{ queued: number; document: EvalDocument | null }> {
+		const json = await request<unknown>('POST', `/api/documents/${encodeURIComponent(id)}/screen`);
+		return { queued: queuedOf(json, 1), document: docOf(json) };
+	},
+	/** POST /api/rubrics/[id]/screen — queues screening of every submission of a rubric. */
+	async screenRubric(rubricId: string): Promise<{ queued: number }> {
+		const json = await request<unknown>(
+			'POST',
+			`/api/rubrics/${encodeURIComponent(rubricId)}/screen`
+		);
+		return { queued: queuedOf(json, 0) };
 	},
 
 	// results & grading

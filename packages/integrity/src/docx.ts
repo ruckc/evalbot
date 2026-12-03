@@ -9,6 +9,7 @@
 import type { FindingKind } from './types.ts';
 import { DocxError, extractDocx } from './docx-extract.ts';
 import { unzipParts, WORD_MAIN, WORD_TEMPLATE_MAIN, ZipError } from './zip.ts';
+import { docxActiveContent, fieldActiveContent } from './active.ts';
 import {
 	contrastRatio,
 	HIGHLIGHT,
@@ -658,6 +659,7 @@ function fieldFindings(code: string, page: number): ScanFinding[] {
 			bbox: null
 		});
 	out.push(...scanText(code, { page, hidden: true, source: 'field code', skipInjection: true }));
+	out.push(...fieldActiveContent(code, page));
 	return out;
 }
 
@@ -1053,6 +1055,11 @@ export function scanDocxSync(bytes: Uint8Array): ScanResult {
 		pages,
 		metadataTexts(tree(names.core), tree(names.app), tree(names.custom))
 	);
-	result.findings = dedupeFindings([...result.findings, ...notes, ...sweepParts(sweep)]);
+	result.findings = dedupeFindings([
+		...result.findings,
+		...notes,
+		...sweepParts(sweep),
+		...docxActiveContent(bytes)
+	]);
 	return result;
 }

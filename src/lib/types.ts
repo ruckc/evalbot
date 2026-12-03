@@ -1,5 +1,6 @@
 // Shared domain types used by both server and client code.
 // This file is the contract between the server, engine and UI layers — change it deliberately.
+import type { HiddenTextPolicy, IntegritySummary } from '@evalbot/integrity';
 
 export type ProviderKind = 'anthropic' | 'openai' | 'gemini' | 'openai-compatible';
 
@@ -311,7 +312,11 @@ export interface EvalDocument {
 	/** Integrity scan summary (null until scanned). Findings: GET /api/documents/[id]/findings. */
 	integrity: IntegritySummary | null;
 	/** LLM screening state for the current content. */
-	screening: { status: 'none' | 'queued' | 'running' | 'done' | 'error'; at: string | null; error: string | null };
+	screening: {
+		status: 'none' | 'queued' | 'running' | 'done' | 'error';
+		at: string | null;
+		error: string | null;
+	};
 	status: 'processing' | 'ready' | 'error';
 	error: string | null;
 	uploadedAt: string;
@@ -378,6 +383,9 @@ export interface CellAggregate {
 	disagreement: boolean;
 	stale: boolean; // any done grade whose criterionHash !== criterion.hash, judgeHash !== judge.configHash or documentHash !== document.contentHash, or missing enabled-judge grades
 	pending: boolean; // any queued/running
+	/** Evidence quotes (done grades) found in hidden text / in passages flagged by LLM screening. */
+	hiddenEvidence?: number;
+	flaggedEvidence?: number;
 }
 
 export interface DocumentSummary {
@@ -385,6 +393,9 @@ export interface DocumentSummary {
 	/** Weighted total on 0..100 across graded leaf criteria (mean across judges). */
 	total: number | null;
 	complete: boolean;
+	/** Sums of the cells' hiddenEvidence / flaggedEvidence for this submission. */
+	hiddenEvidence?: number;
+	flaggedEvidence?: number;
 }
 
 export interface ResultsMatrix {
@@ -535,7 +546,7 @@ export interface QueueCounts {
 
 // ---------- LLM request log (Activity tab) ----------
 
-export type LlmPurpose = 'grade' | 'compile' | 'chat' | 'provider-test';
+export type LlmPurpose = 'grade' | 'compile' | 'chat' | 'provider-test' | 'screen';
 
 /** Token usage as reported by the provider; null where the provider doesn't report that figure. */
 export interface TokenUsage {
@@ -663,72 +674,25 @@ export interface LlmPayload {
 
 // ---------- Document integrity (hidden / AI-targeted content) ----------
 
-export type FindingKind =
-	// PDF
-	| 'pdf-invisible-render' // text render mode 3 (invisible) or 7 (clip only)
-	| 'pdf-low-contrast-text' // fill colour (near) equal to the background beneath it, e.g. white on white
-	| 'pdf-tiny-text' // effective font size below a readable threshold
-	| 'pdf-off-page-text' // text outside the page's visible crop box
-	| 'pdf-covered-text' // text drawn underneath an opaque shape/image
-	| 'pdf-annotation-text' // text in annotations / form fields / hidden layers (OCG off)
-	| 'pdf-metadata' // instruction-like text in document info / XMP metadata
-	// DOCX
-	| 'docx-hidden-text' // w:vanish / w:specVanish / webHidden
-	| 'docx-low-contrast-text' // run colour (near) equal to its background/shading/highlight
-	| 'docx-tiny-text' // run size below a readable threshold
-	| 'docx-comment' // comments content
-	| 'docx-alt-text' // image/shape alt text (descr/title)
-	| 'docx-offpage-textbox' // text boxes positioned off the page
-	| 'docx-metadata' // core/custom document properties
-	// Any text
-	| 'unicode-invisible' // zero-width / invisible format characters
-	| 'unicode-tags' // Unicode TAG characters (U+E0000–E007F) — "ASCII smuggling"
-	| 'unicode-bidi' // bidirectional override/isolate controls
-	| 'unicode-homoglyph' // mixed-script lookalike words
-	| 'injection-phrase' // text addressing an AI/evaluator, score demands, fake role/system markers
-	| 'encoded-blob' // long base64/hex blobs that may hide instructions
-	// Active content (not executed by EvalBot; flagged because evaluators may open the originals)
-	| 'pdf-active-content' // JavaScript, OpenAction/Launch actions, embedded files, encryption/restrictions
-	| 'docx-active-content' // external relationships (remote templates/images), DDE fields, INCLUDETEXT/INCLUDEPICTURE, OLE objects, altChunk
-	// Names and model screening
-	| 'filename-injection' // instruction-like text or Unicode tricks in a file name / archive path
-	| 'llm-injection'; // passage flagged by the LLM screening model
-
-export type FindingSeverity = 'info' | 'warning' | 'high';
-
-/** One integrity finding in a submission's file. */
-export interface DocumentFinding {
-	id: string;
-	documentId: string;
-	fileId: string;
-	page: number | null; // within the file; null for document-level (metadata)
-	kind: FindingKind;
-	severity: FindingSeverity;
-	/** Text involved, made safe for display (control/tag chars rendered visibly), max ~500 chars. */
-	excerpt: string;
-	/** Human explanation, e.g. "White text (#FFFFFF) on white background, 8 pt". */
-	detail: string;
-	/** True when this text is NOT visible to a human reader (hidden by any technique above). */
-	hidden: boolean;
-	/** Optional location on the page in PDF user-space units (for highlighting in the viewer). */
-	bbox: { x: number; y: number; width: number; height: number } | null;
-}
-
-/**
- * What judges receive from hidden content:
- * - 'exclude' (default): hidden text is removed from the judge-facing text (kept for review)
- * - 'annotate': included, wrapped in explicit markers telling the judge it is hidden and untrusted
- * - 'include': included as-is (not recommended)
- */
-export type HiddenTextPolicy = 'exclude' | 'annotate' | 'include';
-
-export interface IntegritySummary {
-	documentId: string;
-	findings: number;
-	high: number;
-	warning: number;
-	info: number;
-	hiddenChars: number; // total characters of hidden text found
-	scannedAt: string | null;
-	scannerVersion: string | null;
-}
+// One source of truth: the detector library (`@evalbot/integrity`, packages/integrity/src/types.ts) owns
+// these types. Type-only re-export: erased at runtime, so client code can import them from here.
+//
+// - FindingKind: PDF (pdf-invisible-render, pdf-low-contrast-text, pdf-tiny-text, pdf-off-page-text,
+//   pdf-covered-text, pdf-annotation-text, pdf-metadata), DOCX (docx-hidden-text, docx-low-contrast-text,
+//   docx-tiny-text, docx-comment, docx-alt-text, docx-offpage-textbox, docx-metadata), any text
+//   (unicode-invisible, unicode-tags, unicode-bidi, unicode-homoglyph, injection-phrase, encoded-blob),
+//   active content (pdf-active-content, docx-active-content — never executed; flagged because evaluators
+//   may open the originals), names (filename-injection) and LLM screening (llm-injection).
+// - DocumentFinding: {id, documentId, fileId, source?: 'scan' | 'screen', confidence?: number | null, page,
+//   kind, severity, excerpt (display-safe, ≤ ~500 chars), detail, hidden, bbox}. A submission-name finding
+//   is attached to the submission's first file.
+// - HiddenTextPolicy: 'exclude' (default: hidden text removed from the judge-facing text) | 'annotate'
+//   (included, wrapped in explicit untrusted markers) | 'include' (as-is, not recommended).
+// - IntegritySummary: {documentId, findings, high, warning, info, hiddenChars, scannedAt, scannerVersion}.
+export type {
+	DocumentFinding,
+	FindingKind,
+	FindingSeverity,
+	HiddenTextPolicy,
+	IntegritySummary
+} from '@evalbot/integrity';

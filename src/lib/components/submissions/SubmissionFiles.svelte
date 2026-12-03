@@ -22,6 +22,7 @@
 		plural
 	} from '#lib/client/documents';
 	import { viewer } from '#lib/client/viewer.svelte';
+	import { isolate } from '#lib/client/bidi';
 	import { downloadUrl } from '#lib/client/download';
 	import type { DocumentFile, EvalDocument } from '#lib/types';
 
@@ -58,7 +59,7 @@
 
 	async function removeFile(f: DocumentFile) {
 		await dialogs.confirm(
-			`Remove “${f.filename}” from “${d.filename}”? Judges will no longer see it, and this submission's grades become outdated.`,
+			`Remove “${isolate(f.filename)}” from “${isolate(d.filename)}”? Judges will no longer see it, and this submission's grades become outdated.`,
 			{
 				title: 'Remove file',
 				intent: 'danger',
@@ -140,7 +141,7 @@
 		<Callout intent="warning" title={skippedSummary()}>
 			<ul class="skipped">
 				{#each d.skipped as s (s.path + s.reason)}
-					<li><code>{s.path}</code> — {s.reason}</li>
+					<li><code><bdi>{s.path}</bdi></code> — {s.reason}</li>
 				{/each}
 			</ul>
 			{#if !d.hasSource}
@@ -173,7 +174,7 @@
 	{#if files.length === 0}
 		<Text size="sm" tone="muted">No files in this submission.</Text>
 	{:else}
-		<ol class="filelist" aria-label={`Files of ${d.filename}`}>
+		<ol class="filelist" aria-label={`Files of ${isolate(d.filename)}`}>
 			{#each files as f, i (f.id)}
 				{@const hint = pageBasisHint(f)}
 				<li class="file">
@@ -188,7 +189,7 @@
 							>
 								{kindLabel(f)}
 							</Tag>
-							<span class="fname">{f.filename}</span>
+							<span class="fname"><bdi>{f.filename}</bdi></span>
 							{#if hint}
 								<Tag
 									size="sm"
@@ -201,7 +202,7 @@
 							{/if}
 						</span>
 						{#if f.archivePath && f.archivePath !== f.filename}
-							<Text as="span" size="xs" tone="muted" class="apath">{f.archivePath}</Text>
+							<Text as="span" size="xs" tone="muted" class="apath"><bdi>{f.archivePath}</bdi></Text>
 						{/if}
 						{#if f.error}
 							<Text as="span" size="xs" tone="danger">{f.error}</Text>

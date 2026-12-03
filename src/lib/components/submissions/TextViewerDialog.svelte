@@ -15,6 +15,7 @@
 		type TextViewRequest
 	} from '#lib/client/documents';
 	import { inViewer, viewer } from '#lib/client/viewer.svelte';
+	import { isolate } from '#lib/client/bidi';
 	import type { DocumentFile, EvalDocument } from '#lib/types';
 
 	let { request }: { request: TextViewRequest | null } = $props();
@@ -116,7 +117,7 @@
 
 <Dialog
 	bind:open={viewOpen}
-	title={viewing ? `${viewing.filename} — extracted text` : 'Submission'}
+	title={viewing ? `${isolate(viewing.filename)} — extracted text` : 'Submission'}
 	size="xl"
 >
 	{#if pagesLoading}
@@ -140,7 +141,7 @@
 		<Accordion
 			multiple
 			bind:open={openFiles}
-			items={groups.map((g) => ({ id: g.fileId, title: g.fileName }))}
+			items={groups.map((g) => ({ id: g.fileId, title: isolate(g.fileName) }))}
 		>
 			{#snippet title(id)}
 				{@const g = groups.find((x) => x.fileId === id)}

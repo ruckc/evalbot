@@ -22,9 +22,25 @@ const diagnosticsSchema = z
 	})
 	.partial();
 
+const integritySchema = z
+	.object({
+		hiddenTextPolicy: z.enum(['exclude', 'annotate', 'include']),
+		screening: z
+			.object({
+				enabled: z.boolean(),
+				providerId: z.string().min(1).nullable(),
+				model: z.string().min(1).nullable(),
+				autoOnUpload: z.boolean(),
+				minConfidence: z.number().min(0).max(1)
+			})
+			.partial()
+	})
+	.partial();
+
 const patchSchema = z.object({
 	assistant: assistantSchema.optional(),
 	diagnostics: diagnosticsSchema.optional(),
+	integrity: integritySchema.optional(),
 	globalConcurrency: z.number().int().min(1).max(64).optional(),
 	disagreementThreshold: z.number().min(0).max(1).optional()
 });
@@ -33,9 +49,13 @@ const patchSchema = z.object({
 export const GET: RequestHandler = () => respond(() => json(repo.getSettings()));
 
 /**
- * { assistant?: Partial<AssistantConfig>, diagnostics?: Partial<DiagnosticsSettings>, globalConcurrency?,
- * disagreementThreshold? } → AppSettings. Assistant and diagnostics fields are merged
- * (capturePayloads off|failures|all, maxPayloadMB integer 10..10000); the repo validates provider/model (400). providerId: null clears both.
+ * { assistant?: Partial<AssistantConfig>, diagnostics?: Partial<DiagnosticsSettings>, integrity?:
+ * { hiddenTextPolicy?, screening?: Partial<IntegritySettings['screening']> }, globalConcurrency?,
+ * disagreementThreshold? } → AppSettings. Assistant, diagnostics and integrity fields are merged
+ * (capturePayloads off|failures|all, maxPayloadMB integer 10..10000); the repo validates provider/model
+ * for the assistant and the screening model (400: provider must exist, model must be exposed).
+ * providerId: null clears both. Changing hiddenTextPolicy or screening.minConfidence recomputes every
+ * submission's content hash: grades of submissions whose judge-facing text changes become stale.
  */
 export const PATCH: RequestHandler = ({ request }) =>
 	respond(async () => json(repo.updateSettings(await body(request, patchSchema))));

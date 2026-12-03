@@ -13,8 +13,11 @@
 		rows,
 		criterion,
 		name,
+		suspect = false,
 		onopen
 	}: {
+		/** A judge cited hidden text or a flagged passage (possible manipulation). */
+		suspect?: boolean;
 		cell: CellAggregate | undefined;
 		rows: JudgeCell[];
 		criterion: Criterion;
@@ -53,6 +56,11 @@
 		<span class="tiphead">
 			{criterion.title} · mean {fmtScore(mean)}{sigma !== null ? ` · σ ${sigma.toFixed(1)}` : ''}
 		</span>
+		{#if suspect}
+			<span class="tsus">
+				⚠ A judge cited hidden text or a flagged passage — possible manipulation
+			</span>
+		{/if}
 		{#each rows as r (r.judgeId)}
 			<span class="tiprow">
 				<span class="tl">{r.judge?.label ?? 'Unknown judge'}</span>
@@ -75,10 +83,12 @@
 		class="cell"
 		data-heat={heat(cell?.meanNormalized)}
 		data-testid="summary-cell"
-		aria-label={`${name}: ${mean === null ? 'not graded' : `mean ${fmtScore(mean)}`}. ${stripLabel}${sigma !== null ? '. Judges disagree' : ''}`}
+		aria-label={`${name}: ${mean === null ? 'not graded' : `mean ${fmtScore(mean)}`}. ${stripLabel}${sigma !== null ? '. Judges disagree' : ''}${suspect ? '. A judge cited hidden or flagged text' : ''}`}
 		onclick={onopen}
 	>
-		<span class="score">{fmtScore(mean)}</span>
+		<span class="score">
+			{fmtScore(mean)}{#if suspect}<span class="sus" aria-hidden="true">⚠</span>{/if}
+		</span>
 		<JudgeStrip
 			{rows}
 			scaleMin={criterion.scaleMin}
@@ -145,6 +155,17 @@
 		font-size: var(--tr-text-md);
 		line-height: 1.15rem;
 		font-variant-numeric: tabular-nums;
+	}
+	.sus {
+		margin-inline-start: 2px;
+		font-size: 11px;
+		color: var(--tr-danger-text, var(--tr-danger));
+		vertical-align: top;
+	}
+	.tsus {
+		color: var(--tr-danger-text, var(--tr-danger));
+		font-weight: 600;
+		margin-bottom: 2px;
 	}
 	.status {
 		display: flex;

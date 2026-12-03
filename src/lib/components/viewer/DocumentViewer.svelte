@@ -27,6 +27,8 @@
 	import { loadPdfJs, openPdf } from '#lib/client/pdfjs';
 	import { findQuote, rangesBySegment, splitHighlighted } from '#lib/client/quote-match';
 	import type { DocumentPage, EvalDocument } from '#lib/types';
+	import type { PdfBox } from '#lib/client/viewer.svelte';
+	import { isolate } from '#lib/client/bidi';
 	import { PdfPages, type PageSize } from './pdf-pages';
 	import { SwipePager, WheelPager, type Step } from './paging';
 
@@ -36,8 +38,14 @@
 		fileId = undefined,
 		page = null,
 		quote = null,
+		bbox = null,
+		bboxLabel = null,
 		seq = 0
 	}: {
+		/** Area to outline on the opening page (PDF user space). */
+		bbox?: PdfBox | null;
+		/** Label shown with the outlined area. */
+		bboxLabel?: string | null;
 		open?: boolean;
 		/** The submission to show. */
 		doc: EvalDocument | null | undefined;
@@ -66,6 +74,13 @@
 	let quoteFileId = $state<string | null>(null);
 	let quotePage = $state<number | null>(null);
 	let activeQuote = $state<string | null>(null);
+	/** Outlined area: on this file + page only. */
+	let boxTarget = $state<{
+		fileId: string;
+		page: number;
+		box: PdfBox;
+		label: string | null;
+	} | null>(null);
 
 	const file = $derived(files.find((f) => f.id === curFileId) ?? files[0]);
 	const isPdf = $derived(file?.kind !== 'docx');
@@ -77,10 +92,17 @@
 		const fid = fileId;
 		const pg = page;
 		const q = quote?.trim() || null;
+		const bx = bbox;
+		const bl = bboxLabel;
 		untrack(() => {
 			const fs = filesOf(doc);
 			curFileId = fid && fs.some((f) => f.id === fid) ? fid : fs[0]?.id;
 			curPage = Math.max(1, pg ?? 1);
+			boxTarget =
+				bx && curFileId && pg && [bx.x, bx.y, bx.width, bx.height].every(Number.isFinite)
+					? { fileId: curFileId, page: pg, box: bx, label: bl ?? null }
+					: null;
+			boxRect = null;
 			activeQuote = q;
 			quoteFileId = q ? (curFileId ?? null) : null;
 			quotePage = q ? (pg ?? null) : null;
@@ -235,7 +257,8 @@
 	function selectFile(id: string) {
 		if (id === curFileId) return;
 		curFileId = id;
-		curPage = id === quoteFileId && quotePage ? quotePage : 1;
+		curPage =
+			id === quoteFileId && quotePage ? quotePage : id === boxTarget?.fileId ? boxTarget.page : 1;
 		pager.reset();
 	}
 
@@ -475,6 +498,61 @@
 		};
 	});
 
+	// Outlined area (e.g. an integrity finding): PDF user space → fractions of the page box, so the
+	// overlay scales with the page. convertToViewportPoint applies the view box origin and rotation.
+	let boxRect = $state<{ key: string; l: number; t: number; w: number; h: number } | null>(null);
+	$effect(() => {
+		const p = pdfPages;
+		const n = curPage;
+		const bt = boxTarget;
+		if (!p || !bt || p.fileId !== bt.fileId || n !== bt.page || !pageReady) return;
+		let stale = false;
+		p.page(n)
+			.then((pg) => {
+				if (stale) return;
+				const vp = pg.getViewport({ scale: 1 });
+				const { x, y, width, height } = bt.box;
+				const [x1, y1] = vp.convertToViewportPoint(x, y) as [number, number];
+				const [x2, y2] = vp.convertToViewportPoint(x + width, y + height) as [number, number];
+				const pad = 2; // keep a thin box visible
+				const l = Math.min(x1, x2) - pad;
+				const t = Math.min(y1, y2) - pad;
+				boxRect = {
+					key: `${p.fileId}:${n}`,
+					l: l / vp.width,
+					t: t / vp.height,
+					w: (Math.abs(x2 - x1) + 2 * pad) / vp.width,
+					h: (Math.abs(y2 - y1) + 2 * pad) / vp.height
+				};
+				revealBox();
+			})
+			.catch(() => {});
+		return () => {
+			stale = true;
+		};
+	});
+	const shownBox = $derived(
+		boxRect && boxTarget && boxRect.key === `${curFileId}:${curPage}` ? boxRect : null
+	);
+	/** Whether the box is (at least partly) on the page; off-page text gets a note instead. */
+	const boxOffPage = $derived(
+		!!shownBox &&
+			(shownBox.l + shownBox.w <= 0 ||
+				shownBox.t + shownBox.h <= 0 ||
+				shownBox.l >= 1 ||
+				shownBox.t >= 1)
+	);
+
+	function revealBox() {
+		void tick().then(() => {
+			const el = stageEl;
+			const box = el?.querySelector('.ev-box');
+			if (!el || !box || el.scrollHeight <= el.clientHeight + 1) return;
+			const top = box.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop;
+			el.scrollTop = Math.max(0, top - el.clientHeight / 3);
+		});
+	}
+
 	function markRanges(div: HTMLElement, ranges: [number, number][]) {
 		const text = div.textContent ?? '';
 		div.replaceChildren(
@@ -572,11 +650,11 @@
 	const announce = $derived(
 		total ? `${approx ? 'Page ~' : 'Page '}${curPage} of ${approx ? '~' : ''}${total}` : ''
 	);
-	const title = $derived(file?.filename ?? doc?.filename ?? 'Document');
+	const title = $derived(isolate(file?.filename ?? doc?.filename ?? 'Document'));
 	const fileOptions = $derived(
 		files.map((f) => ({
 			value: f.id,
-			label: f.filename,
+			label: isolate(f.filename),
 			description: `${kindLabel(f)} · ${approxPages(f) ? '~' : ''}${f.pageCount} page${f.pageCount === 1 ? '' : 's'}`
 		}))
 	);
@@ -621,7 +699,7 @@
 						fieldClass="filesel"
 					/>
 				{:else if file}
-					<span class="fname" title={file.filename}>{file.filename}</span>
+					<span class="fname" title={isolate(file.filename)}><bdi>{file.filename}</bdi></span>
 				{/if}
 				{#if file}
 					<Tag size="sm" variant="outlined" intent={file.kind === 'docx' ? 'primary' : 'neutral'}>
@@ -681,6 +759,28 @@
 				/>
 			{/if}
 
+			{#if boxTarget && boxTarget.fileId === curFileId}
+				<div class="grp quote" aria-live="polite">
+					{#if curPage !== boxTarget.page}
+						<Button
+							size="sm"
+							variant="minimal"
+							icon="arrow-left"
+							onclick={() => go(boxTarget?.page ?? 1)}
+						>
+							Flagged area on p. {boxTarget.page}
+						</Button>
+					{:else if boxOffPage}
+						<Tag size="sm" intent="danger" icon="warning">
+							Flagged text lies outside the visible page
+						</Tag>
+					{:else if shownBox}
+						<Tag size="sm" intent="danger" icon="warning" title={boxTarget.label ?? undefined}>
+							Flagged area outlined
+						</Tag>
+					{/if}
+				</div>
+			{/if}
 			{#if currentHl}
 				<div class="grp quote" aria-live="polite">
 					{#if currentHl.status === 'found'}
@@ -801,6 +901,17 @@
 					>
 						<div class="canvas" bind:this={canvasHost}></div>
 						<div class="textLayer" bind:this={textLayerEl}></div>
+						{#if shownBox && !boxOffPage}
+							<div
+								class="ev-box"
+								style:left="{shownBox.l * 100}%"
+								style:top="{shownBox.t * 100}%"
+								style:width="{shownBox.w * 100}%"
+								style:height="{shownBox.h * 100}%"
+								title={boxTarget?.label ?? 'Flagged area'}
+								aria-hidden="true"
+							></div>
+						{/if}
 						{#if rendering}
 							<div class="pagespin"><Spinner size={28} label="Rendering page" /></div>
 						{/if}
@@ -1043,6 +1154,32 @@
 		z-index: 0;
 		cursor: default;
 		user-select: none;
+	}
+	.ev-box {
+		position: absolute;
+		z-index: 2;
+		box-sizing: border-box;
+		min-width: 6px;
+		min-height: 6px;
+		border: 2px solid rgb(220 38 38 / 0.95);
+		background: rgb(220 38 38 / 0.12);
+		border-radius: 2px;
+		box-shadow: 0 0 0 3px rgb(220 38 38 / 0.25);
+		pointer-events: none;
+		animation: ev-box-pulse 1.2s ease-out 2;
+	}
+	@keyframes ev-box-pulse {
+		0% {
+			box-shadow: 0 0 0 0 rgb(220 38 38 / 0.6);
+		}
+		100% {
+			box-shadow: 0 0 0 12px rgb(220 38 38 / 0);
+		}
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.ev-box {
+			animation: none;
+		}
 	}
 	.ev-page :global(mark.ev-hl) {
 		color: transparent;
