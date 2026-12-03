@@ -1,8 +1,8 @@
-// Minimal namespace-aware XML → tree parser for the DOCX scanner (saxes, like #lib/server/docx).
+// Minimal namespace-aware XML → tree parser for the DOCX scanner (saxes, like docx-extract.ts).
 // Unlike the extractor's parser it keeps every element (section properties, shading, drawings,
 // comment anchors) and the text of every element. A DOCTYPE is rejected (no entity expansion / XXE).
 import { SaxesParser, type SaxesTagNS } from 'saxes';
-import { DocxError } from '../docx';
+import { DocxError } from './docx-extract.ts';
 
 export interface XNode {
 	/** "<prefix>:<local>" with a canonical prefix for known namespaces (see NS), else "*:<local>". */
@@ -32,15 +32,11 @@ const NS: Record<string, string> = {
 	'http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes': 'vt'
 };
 
-/** Elements whose content is never displayed and never needed (deleted text, field codes). */
-const SKIP = new Set([
-	'w:del',
-	'w:delText',
-	'w:moveFrom',
-	'w:instrText',
-	'w:rPrChange',
-	'w:pPrChange'
-]);
+/**
+ * Elements whose content is never displayed and never needed (deleted text, revision records).
+ * Field instruction codes (w:instrText) are kept: the scanner checks them, `allText` ignores them.
+ */
+const SKIP = new Set(['w:del', 'w:delText', 'w:moveFrom', 'w:rPrChange', 'w:pPrChange']);
 
 export function decodeXml(bytes: Uint8Array): string {
 	if (bytes[0] === 0xff && bytes[1] === 0xfe) return new TextDecoder('utf-16le').decode(bytes);
@@ -110,10 +106,14 @@ export function find(n: XNode | undefined, name: string): XNode | undefined {
 	return undefined;
 }
 
-/** All text below a node (w:t and any other element text), paragraphs separated by newlines. */
+/**
+ * All text below a node (w:t and any other element text, except field instruction codes),
+ * paragraphs separated by newlines.
+ */
 export function allText(n: XNode): string {
 	let out = n.text;
 	for (const c of n.children) {
+		if (c.name === 'w:instrText') continue;
 		const t = allText(c);
 		if (!t) continue;
 		out += c.name === 'w:p' && out && !out.endsWith('\n') ? `\n${t}` : t;

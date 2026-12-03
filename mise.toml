@@ -5,3 +5,15 @@ uv = "latest"
 [tasks."datasets:injection"]
 description = "Download public prompt-injection PDF datasets into test-data/injection (git-ignored). Args: all | bento | cracked"
 run = "bash scripts/download-injection-datasets.sh"
+
+[tasks."integrity:eval"]
+description = "Evaluate the integrity detector on the downloaded injection datasets. Args: [bento|cracked|all] [--sample N] [--limit N] [--seed S] [--jobs N] [--excerpts N]"
+run = "node packages/integrity/scripts/eval.ts"
+
+[tasks.verify]
+description = "Type-check, run all tests, and lint (what must pass before committing)"
+run = ["npm run check", "npm test", "npm run lint"]
+
+[tasks."integrity:test"]
+description = "Run the integrity detector library's tests"
+run = "npm run test:integrity"

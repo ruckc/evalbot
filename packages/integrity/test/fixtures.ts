@@ -1,7 +1,8 @@
 // Test helpers: hand-written PDFs and .docx packages exercising the hidden-content detectors.
 // Used by the integrity specs only.
 import { strToU8, zipSync } from 'fflate';
-import { W_NS } from '../testing/docxFixture';
+
+export const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 
 export interface PdfPageSpec {
 	/** Raw content stream. Resources: font /F1 (Helvetica), image /Im1 (1×1 grey), /GSa (ca 0.5), /oc1 (OCG, off when `ocgOff`). */
@@ -18,6 +19,12 @@ export interface PdfSpec {
 	info?: Record<string, string>;
 	/** Make the optional content group /oc1 off by default. */
 	ocgOff?: boolean;
+	/** Turn every optional content group off through the default config's /BaseState /OFF. */
+	ocgBaseStateOff?: boolean;
+	/** Extra ExtGState resources by name, e.g. { GS0: '/ca 0' } (dictionary body). */
+	extGStates?: Record<string, string>;
+	/** Extra solid-colour RGB image resources by name (w × h pixels of one colour, 0..255). */
+	images?: Record<string, { width: number; height: number; rgb: [number, number, number] }>;
 }
 
 /** PDF literal string with escapes. */
@@ -52,6 +59,14 @@ export function buildPdf(spec: PdfSpec): Uint8Array {
 		'<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >>\nstream\n\x80\nendstream'
 	);
 	const gs = add('<< /Type /ExtGState /ca 0.5 >>');
+	const extraGs = Object.entries(spec.extGStates ?? {}).map(
+		([name, body]) => `/${name} ${add(`<< /Type /ExtGState ${body} >>`)} 0 R`
+	);
+	const extraImages = Object.entries(spec.images ?? {}).map(([name, im]) => {
+		let px = '';
+		for (let i = 0; i < im.width * im.height; i++) px += String.fromCharCode(...im.rgb);
+		return `/${name} ${add(`<< /Type /XObject /Subtype /Image /Width ${im.width} /Height ${im.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length ${px.length} >>\nstream\n${px}\nendstream`)} 0 R`;
+	});
 	const ocg = add('<< /Type /OCG /Name (Hidden layer) >>');
 	const pageIds: number[] = [];
 	for (const p of spec.pages) {
@@ -60,12 +75,12 @@ export function buildPdf(spec: PdfSpec): Uint8Array {
 		const box = p.mediaBox ?? [0, 0, 612, 792];
 		pageIds.push(
 			add(
-				`<< /Type /Page /Parent ${pagesId} 0 R /MediaBox [${box.join(' ')}] /Resources << /Font << /F1 ${font} 0 R >> /XObject << /Im1 ${image} 0 R >> /ExtGState << /GSa ${gs} 0 R >> /Properties << /oc1 ${ocg} 0 R >> >> /Contents ${content} 0 R${annots.length ? ` /Annots [${annots.map((a) => `${a} 0 R`).join(' ')}]` : ''} >>`
+				`<< /Type /Page /Parent ${pagesId} 0 R /MediaBox [${box.join(' ')}] /Resources << /Font << /F1 ${font} 0 R >> /XObject << /Im1 ${image} 0 R ${extraImages.join(' ')} >> /ExtGState << /GSa ${gs} 0 R ${extraGs.join(' ')} >> /Properties << /oc1 ${ocg} 0 R >> >> /Contents ${content} 0 R${annots.length ? ` /Annots [${annots.map((a) => `${a} 0 R`).join(' ')}]` : ''} >>`
 			)
 		);
 	}
 	objs[catalog - 1] =
-		`<< /Type /Catalog /Pages ${pagesId} 0 R /OCProperties << /OCGs [${ocg} 0 R] /D << ${spec.ocgOff ? `/OFF [${ocg} 0 R]` : `/ON [${ocg} 0 R]`} >> >> >>`;
+		`<< /Type /Catalog /Pages ${pagesId} 0 R /OCProperties << /OCGs [${ocg} 0 R] /D << ${spec.ocgBaseStateOff ? '/BaseState /OFF' : spec.ocgOff ? `/OFF [${ocg} 0 R]` : `/ON [${ocg} 0 R]`} >> >> >>`;
 	objs[pagesId - 1] =
 		`<< /Type /Pages /Kids [${pageIds.map((i) => `${i} 0 R`).join(' ')}] /Count ${pageIds.length} >>`;
 	const info = spec.info
@@ -105,6 +120,11 @@ export interface DocxSpec {
 	core?: Record<string, string>;
 	/** docProps/custom.xml properties (name → string value). */
 	custom?: Record<string, string>;
+	/** Inner XML of <w:hdr> / <w:ftr> parts (word/header1.xml…, word/footer1.xml…). */
+	headers?: string[];
+	footers?: string[];
+	/** Other package parts (path → full XML), e.g. customXml/item1.xml; content type application/xml. */
+	extraParts?: Record<string, string>;
 }
 
 const esc = (s: string) =>
@@ -156,6 +176,20 @@ export function buildDocx(spec: DocxSpec): Uint8Array {
 			'<Relationship Id="rIdC" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments" Target="comments.xml"/>'
 		);
 	}
+	for (const [what, list] of [
+		['header', spec.headers ?? []],
+		['footer', spec.footers ?? []]
+	] as const)
+		list.forEach((inner, i) => {
+			const tag = what === 'header' ? 'w:hdr' : 'w:ftr';
+			const name = `${what}${i + 1}.xml`;
+			files[`word/${name}`] = strToU8(`<${tag} ${ns}>${inner}</${tag}>`);
+			overrides.push(`<Override PartName="/word/${name}" ContentType="${ct(what)}"/>`);
+			rels.push(
+				`<Relationship Id="rId${what}${i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/${what}" Target="${name}"/>`
+			);
+		});
+	for (const [path, xml] of Object.entries(spec.extraParts ?? {})) files[path] = strToU8(xml);
 	if (spec.styles != null) {
 		files['word/styles.xml'] = strToU8(`<w:styles ${ns}>${spec.styles}</w:styles>`);
 		overrides.push(`<Override PartName="/word/styles.xml" ContentType="${ct('styles')}"/>`);

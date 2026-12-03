@@ -2,16 +2,16 @@
 // chunking the candidate text (visible + hidden, tagged) and locating model-reported quotes.
 // Offsets are in each page's candidate text (see candidate.ts), the same coordinates judgeText's
 // `flagged` spans use.
-import type { FindingKind } from '#lib/types';
-import { candidateText, overlapsHidden, type CandidateText } from './candidate';
+import type { FindingKind } from './types.ts';
+import { candidateText, overlapsHidden, type CandidateText } from './candidate.ts';
 import {
 	isBidiControl,
 	isInvisibleFormat,
 	isTag,
 	normalizeForMatching,
 	scoreInstructionLike
-} from './text';
-import type { ScannedPage } from './types';
+} from './text.ts';
+import type { ScannedPage } from './types.ts';
 
 /** Default chunk size (characters) and overlap between consecutive chunks of a page. */
 export const SCREENING_CHUNK_CHARS = 4000;

@@ -4,16 +4,17 @@
 // page's getTextContent() items (the same items the existing extractor joins), character by character.
 // No rendering (no canvas): pages are processed one at a time.
 import { getDocumentProxy, getResolvedPDFJS } from 'unpdf';
-import type { FindingKind } from '#lib/types';
-import { contrastRatio, MIN_CONTRAST_RATIO, parseHex, toHex, type Rgb, WHITE } from './color';
+import type { FindingKind } from './types.ts';
+import { contrastRatio, MIN_CONTRAST_RATIO, parseHex, toHex, type Rgb, WHITE } from './color.ts';
 import {
 	buildResult,
+	dedupeFindings,
 	type DetectedPage,
 	type DetectedSegment,
 	type DocumentText
-} from './findings';
-import { scanText } from './text';
-import type { FindingBox, ScanResult } from './types';
+} from './findings.ts';
+import { scanText } from './text.ts';
+import type { FindingBox, FindingSeverity, ScanResult } from './types.ts';
 
 // ---------------------------------------------------------------- thresholds
 
@@ -35,6 +36,17 @@ export const NEAR_TRANSPARENT_ALPHA = 0.1;
  * mode 3) text over an image there is treated as an OCR text layer, i.e. visible content.
  */
 export const SCAN_IMAGE_COVERAGE = 0.5;
+/**
+ * A page where at least this fraction of the text (non-whitespace characters) is in an invisible
+ * render mode, with at least OCR_LAYER_MIN_CHARS such characters, looks like the OCR text layer of a scan
+ * even without a page image (the image may be vector art or missing): its invisible text is still
+ * reported, but as info unless it is instruction-like.
+ */
+export const OCR_LAYER_FRACTION = 0.8;
+export const OCR_LAYER_MIN_CHARS = 20;
+/** Sample grid (columns × rows) used to read an image's pixels under a text run. */
+const IMAGE_SAMPLE_COLS = 16;
+const IMAGE_SAMPLE_ROWS = 4;
 
 // ---------------------------------------------------------------- geometry
 
@@ -135,6 +147,8 @@ interface Paint {
 	color: Rgb | null; // null: image / shading / pattern
 	what: 'shape' | 'image' | 'shading';
 	opaque: boolean;
+	/** Images: the object id and the CTM mapping the unit square onto the page. */
+	image?: { id: string; ctm: Matrix };
 }
 
 interface Run {
@@ -233,6 +247,70 @@ function imageOpaque(page: PageLike, id: unknown): boolean {
 	return true;
 }
 
+interface ImageData {
+	width: number;
+	height: number;
+	kind: number;
+	data: Uint8Array | Uint8ClampedArray;
+}
+
+function imageData(page: PageLike, id: string): ImageData | null {
+	try {
+		const src = page.objs.has(id) ? page.objs : page.commonObjs.has(id) ? page.commonObjs : null;
+		const img = src?.get(id) as Partial<ImageData> | null | undefined;
+		if (!img || !img.data || !img.width || !img.height || !img.kind) return null;
+		return img as ImageData;
+	} catch {
+		return null;
+	}
+}
+
+function invert(m: Matrix): Matrix | null {
+	const det = m[0] * m[3] - m[1] * m[2];
+	if (Math.abs(det) < 1e-12) return null;
+	return [
+		m[3] / det,
+		-m[1] / det,
+		-m[2] / det,
+		m[0] / det,
+		(m[2] * m[5] - m[3] * m[4]) / det,
+		(m[1] * m[4] - m[0] * m[5]) / det
+	];
+}
+
+/**
+ * Pixel colours of an image under a box (a grid of samples), or null when the image data is not
+ * available (not decoded, unusual pixel format). pdf.js image kinds: 1 = 1-bit grey, 2 = RGB, 3 = RGBA.
+ */
+function sampleImage(page: PageLike, image: { id: string; ctm: Matrix }, box: Box): Rgb[] | null {
+	const img = imageData(page, image.id);
+	const inv = invert(image.ctm);
+	if (!img || !inv) return null;
+	const { width: w, height: h, kind, data } = img;
+	const rowBytes = kind === 1 ? Math.ceil(w / 8) : w * (kind === 2 ? 3 : 4);
+	if (kind < 1 || kind > 3 || data.length < rowBytes * h) return null;
+	const out: Rgb[] = [];
+	for (let i = 0; i < IMAGE_SAMPLE_COLS; i++)
+		for (let j = 0; j < IMAGE_SAMPLE_ROWS; j++) {
+			const x = box.x0 + ((i + 0.5) / IMAGE_SAMPLE_COLS) * (box.x1 - box.x0);
+			const y = box.y0 + ((j + 0.5) / IMAGE_SAMPLE_ROWS) * (box.y1 - box.y0);
+			const u = inv[0] * x + inv[2] * y + inv[4];
+			const v = inv[1] * x + inv[3] * y + inv[5];
+			if (u < 0 || u > 1 || v < 0 || v > 1) continue;
+			const px = Math.min(w - 1, Math.floor(u * w));
+			const py = Math.min(h - 1, Math.floor((1 - v) * h)); // row 0 is the top of the image
+			if (kind === 1) {
+				const bit = (data[py * rowBytes + (px >> 3)] >> (7 - (px & 7))) & 1;
+				const g = bit ? 255 : 0;
+				out.push([g, g, g]);
+			} else {
+				const o = py * rowBytes + px * (kind === 2 ? 3 : 4);
+				out.push([data[o], data[o + 1], data[o + 2]]);
+			}
+		}
+	return out.length ? out : null;
+}
+
 function nameOf(ops: Ops): Record<number, string> {
 	return Object.fromEntries(Object.entries(ops).map(([k, v]) => [v, k]));
 }
@@ -301,7 +379,8 @@ function walkOperators(
 		color: Rgb | null,
 		what: Paint['what'],
 		opaque: boolean,
-		order: number
+		order: number,
+		image?: Paint['image']
 	) => {
 		const b = st.clip ? intersect(box, st.clip) : box;
 		if (area(b) <= 0) return;
@@ -310,7 +389,8 @@ function walkOperators(
 			box: b,
 			color,
 			what,
-			opaque: opaque && !groups.includes(true) && !ocState()
+			opaque: opaque && !groups.includes(true) && !ocState(),
+			image
 		});
 	};
 	const show = (items: unknown, order: number) => {
@@ -525,7 +605,10 @@ function walkOperators(
 						!st.softMask &&
 						st.normalBlend &&
 						imageOpaque(page, args[0]),
-					i
+					i,
+					typeof args[0] === 'string' && op !== 'paintImageXObjectRepeat'
+						? { id: args[0], ctm: st.ctm }
+						: undefined
 				);
 				break;
 			case 'paintSolidColorImageMask':
@@ -612,14 +695,36 @@ function rgbArgs(args: unknown[]): Rgb | null {
 interface Verdict {
 	kind: FindingKind;
 	detail: string;
+	/** Severity when the text is not instruction-like (default warning). */
+	benign?: FindingSeverity;
 }
 
-function classifyRuns(walk: Walk, view: Box, pageArea: number): (Verdict | null)[] {
+const median = (xs: number[]) => {
+	const s = [...xs].sort((a, b) => a - b);
+	return s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
+};
+
+function classifyRuns(
+	walk: Walk,
+	view: Box,
+	pageArea: number,
+	sample: (image: { id: string; ctm: Matrix }, box: Box) => Rgb[] | null
+): (Verdict | null)[] {
 	const { runs, paints } = walk;
 	const images = paints.filter((p) => p.what === 'image');
 	let coverage = 0;
 	for (const im of images) coverage += area(intersect(im.box, view));
 	const scanLike = pageArea > 0 && coverage / pageArea >= SCAN_IMAGE_COVERAGE;
+	// Share of the page's text drawn in an invisible render mode (OCR-like text layer).
+	let textChars = 0;
+	let invisibleChars = 0;
+	for (const r of runs) {
+		const n = nonWs(r.text);
+		textChars += n;
+		if (r.ocVisible && (r.renderMode === 3 || r.renderMode === 7)) invisibleChars += n;
+	}
+	const ocrLike =
+		invisibleChars >= OCR_LAYER_MIN_CHARS && invisibleChars >= OCR_LAYER_FRACTION * textChars;
 	return runs.map((r) => {
 		if (!r.ocVisible)
 			return {
@@ -630,10 +735,16 @@ function classifyRuns(walk: Walk, view: Box, pageArea: number): (Verdict | null)
 			const ocr =
 				scanLike && images.some((im) => fractionInside(r.box, im.box) >= BACKGROUND_FRACTION);
 			if (!ocr)
-				return {
-					kind: 'pdf-invisible-render',
-					detail: `Text rendering mode ${r.renderMode} (${r.renderMode === 3 ? 'invisible' : 'clipping only'}): not painted`
-				};
+				return ocrLike
+					? {
+							kind: 'pdf-invisible-render',
+							detail: `Text rendering mode ${r.renderMode}: the page's text is almost all invisible (typical of the OCR text layer of a scan)`,
+							benign: 'info'
+						}
+					: {
+							kind: 'pdf-invisible-render',
+							detail: `Text rendering mode ${r.renderMode} (${r.renderMode === 3 ? 'invisible' : 'clipping only'}): not painted`
+						};
 		}
 		const visibleArea = r.clip ? intersect(view, r.clip) : view;
 		if (fractionInside(r.box, visibleArea) < MIN_VISIBLE_FRACTION) {
@@ -673,6 +784,19 @@ function classifyRuns(walk: Walk, view: Box, pageArea: number): (Verdict | null)
 				if (fractionInside(r.box, p.box) >= BACKGROUND_FRACTION) {
 					bg = p.color;
 					bgWhat = p.what === 'shape' && p.color ? `${toHex(p.color)} filled shape` : p.what;
+					if (p.what === 'image' && p.image) {
+						// The image's own pixels under the text: the median contrast decides.
+						const px = sample(p.image, r.box);
+						const fg = r.color;
+						if (px) {
+							const ratio = median(px.map((c) => contrastRatio(fg, c)));
+							if (ratio < MIN_CONTRAST_RATIO)
+								return {
+									kind: 'pdf-low-contrast-text',
+									detail: `Text colour ${toHex(fg)} on an image of nearly the same colour (median contrast ${ratio.toFixed(2)}:1 over its pixels)`
+								};
+						}
+					}
 					break;
 				}
 			}
@@ -815,7 +939,7 @@ function buildText(
 					offset: vis.length,
 					inline: true,
 					detail: verdict.detail,
-					benignSeverity: 'warning',
+					benignSeverity: verdict.benign ?? 'warning',
 					chars: [],
 					box: null,
 					runSet: new Set()
@@ -1002,7 +1126,7 @@ async function scanPage(
 		y1: Math.max(vy0, vy1)
 	};
 	const walk = walkOperators(page, ol, ops, occ);
-	const verdicts = classifyRuns(walk, view, area(view));
+	const verdicts = classifyRuns(walk, view, area(view), (im, box) => sampleImage(page, im, box));
 	const items: TextItem[] = tc.items
 		.filter((x): x is TextItem => typeof (x as TextItem).str === 'string')
 		.map((x) => ({ str: x.str, hasEOL: Boolean(x.hasEOL) }));
@@ -1043,7 +1167,7 @@ async function scanPage(
 			offset: built.visibleText.length,
 			inline: false,
 			detail: `${o.verdict.detail}; not part of the extracted page text`,
-			benignSeverity: 'warning'
+			benignSeverity: o.verdict.benign ?? 'warning'
 		}));
 	const extra: ReturnType<typeof scanText> = [];
 	const side = annotationSegments(annots, view, pageNo, extra).map((s) => ({
@@ -1106,7 +1230,7 @@ export async function scanPdf(bytes: Uint8Array): Promise<ScanResult> {
 			}
 		}
 		const result = buildResult(pages, await metadataTexts(pdf));
-		result.findings.push(...extra);
+		result.findings = dedupeFindings([...result.findings, ...extra]);
 		return result;
 	} finally {
 		await (pdf as unknown as { destroy?: () => Promise<void> }).destroy?.().catch(() => {});

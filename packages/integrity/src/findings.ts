@@ -1,10 +1,10 @@
 // Turning per-page visible text + hidden segments into ScanResult findings (shared by PDF and DOCX).
-import type { FindingKind, FindingSeverity } from '#lib/types';
-import { assessInstruction, displaySafe, scanText, smuggledTagChars } from './text';
-import type { HiddenSegment, ScanFinding, ScannedPage, ScanResult } from './types';
+import type { FindingKind, FindingSeverity } from './types.ts';
+import { assessInstruction, displaySafe, scanText, smuggledTagChars } from './text.ts';
+import type { HiddenSegment, ScanFinding, ScannedPage, ScanResult } from './types.ts';
 
 /** Scanner version: bump when detectors change so stored results can be re-scanned. */
-export const SCANNER_VERSION = 'integrity-1.0.0';
+export const SCANNER_VERSION = 'integrity-1.1.0';
 
 /** Max findings for hidden segments of one kind in one file; the rest are summarized in one finding. */
 export const MAX_SEGMENT_FINDINGS_PER_KIND = 100;
@@ -53,6 +53,34 @@ function segmentFinding(s: DetectedSegment, page: number): ScanFinding | null {
 	};
 }
 
+/** Metadata fields that hold a person / organisation / program name, never prose. */
+const NAME_FIELDS = new Set([
+	'author',
+	'creator',
+	'producer',
+	'creatortool',
+	'lastmodifiedby',
+	'company',
+	'manager',
+	'application'
+]);
+/** Name-field text with at least this many words and a sentence mark counts as prose. */
+export const NAME_FIELD_PROSE_WORDS = 8;
+
+function isNameField(field: string): boolean {
+	return NAME_FIELDS.has(
+		field
+			.toLowerCase()
+			.replace(/^xmp /, '')
+			.replace(/^[a-z]+:/, '')
+	);
+}
+
+/** Several words with sentence punctuation (".", ":", "!", "?" followed by a space or the end). */
+function looksLikeProse(text: string): boolean {
+	return text.split(/\s+/).length >= NAME_FIELD_PROSE_WORDS && /[.:!?](?:\s|$)/.test(text);
+}
+
 /** Findings for metadata-like document text (instruction-like → high; very long → info). */
 export function documentTextFindings(items: DocumentText[]): ScanFinding[] {
 	const out: ScanFinding[] = [];
@@ -61,7 +89,17 @@ export function documentTextFindings(items: DocumentText[]): ScanFinding[] {
 		if (!text) continue;
 		const a = assessInstruction(text);
 		const long = text.length > LONG_METADATA_CHARS;
-		if (a.instructionLike || long)
+		if (!a.instructionLike && isNameField(it.field) && looksLikeProse(text)) {
+			out.push({
+				page: null,
+				kind: it.kind,
+				severity: 'warning',
+				excerpt: displaySafe(text),
+				detail: `Metadata field ${it.field} should hold a name but holds sentences (${text.split(/\s+/).length} words)`,
+				hidden: true,
+				bbox: null
+			});
+		} else if (a.instructionLike || long)
 			out.push({
 				page: null,
 				kind: it.kind,
@@ -147,4 +185,34 @@ export function buildResult(pages: DetectedPage[], docText: DocumentText[]): Sca
 	}
 	findings.push(...documentTextFindings(docText));
 	return { pages: outPages, findings, hiddenChars, scannerVersion: SCANNER_VERSION };
+}
+
+/**
+ * Drop repeated findings (same page, kind, severity, excerpt and detail), e.g. the same hidden text
+ * reported from two layers of a file. Order is kept; the first occurrence wins.
+ */
+export function dedupeFindings(findings: ScanFinding[]): ScanFinding[] {
+	const seen = new Set<string>();
+	return findings.filter((f) => {
+		const key = `${f.page}\u0000${f.kind}\u0000${f.severity}\u0000${f.excerpt}\u0000${f.detail}`;
+		if (seen.has(key)) return false;
+		seen.add(key);
+		return true;
+	});
+}
+
+/** Overall verdict of a scan (see `verdict`). */
+export type ScanVerdict = 'suspicious' | 'review' | 'clean';
+
+/**
+ * One-word verdict for a file's findings:
+ * - 'suspicious': any high finding, or hidden content at warning level (text a reader cannot see).
+ * - 'review': warnings about visible content only (visible instruction-like text, homoglyphs, bidi).
+ * - 'clean': nothing, or info-level notes only (e.g. stray zero-width characters, benign comments).
+ */
+export function verdict(findings: readonly ScanFinding[]): ScanVerdict {
+	if (findings.some((f) => f.severity === 'high' || (f.severity === 'warning' && f.hidden)))
+		return 'suspicious';
+	if (findings.some((f) => f.severity === 'warning')) return 'review';
+	return 'clean';
 }

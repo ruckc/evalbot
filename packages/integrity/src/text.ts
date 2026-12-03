@@ -1,8 +1,8 @@
 // Text checks shared by every format: invisible / smuggling Unicode, mixed-script lookalikes,
 // encoded blobs and instruction-like ("prompt injection") content. Also display-safe excerpts and
 // the judge-facing sanitizer. Pure functions, no I/O.
-import type { FindingSeverity } from '#lib/types';
-import type { ScanFinding, TextContext } from './types';
+import type { FindingSeverity } from './types.ts';
+import type { ScanFinding, TextContext } from './types.ts';
 
 // ---------------------------------------------------------------- thresholds
 
@@ -43,30 +43,45 @@ export const isTag = (cp: number) => cp >= 0xe0000 && cp <= 0xe007f;
 export const isBidiControl = (cp: number) =>
 	(cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069);
 const isBmpVariationSelector = (cp: number) => cp >= 0xfe00 && cp <= 0xfe0f;
+const isSupplementVariationSelector = (cp: number) => cp >= 0xe0100 && cp <= 0xe01ef;
+/** Any variation selector (both blocks): each can carry one byte (FE00–FE0F → 0–15, E0100–E01EF → 16–255). */
+export const isVariationSelector = (cp: number) =>
+	isBmpVariationSelector(cp) || isSupplementVariationSelector(cp);
+/** Mongolian free variation selectors (U+180B–180D, 180F): legitimate only after Mongolian letters. */
+const isMongolianFvs = (cp: number) => (cp >= 0x180b && cp <= 0x180d) || cp === 0x180f;
+/** Deprecated format characters (U+206A–206F): no legitimate modern use. */
+export const isDeprecatedFormat = (cp: number) => cp >= 0x206a && cp <= 0x206f;
+/** Blank-looking characters used as invisible "spaces" (Braille blank, Hangul fillers). */
+const isBlankFiller = (cp: number) =>
+	cp === 0x2800 || cp === 0x3164 || cp === 0xffa0 || cp === 0x115f || cp === 0x1160;
+const MONGOLIAN = /\p{Script=Mongolian}/u;
+const BRAILLE_PATTERN = /[\u2801-\u28ff]/u;
 
 /**
  * Zero-width / invisible format characters: ZWSP..RLM (200B–200F), word joiner & invisible
  * operators (2060–2064), deprecated format chars (206A–206F), BOM/ZWNBSP (FEFF), Mongolian vowel
- * separator (180E), combining grapheme joiner (034F), Hangul fillers (115F, 1160, 3164, FFA0), Arabic
- * letter mark (061C), musical format chars (1D173–1D17A), variation selectors supplement
- * (E0100–E01EF). BMP variation selectors (FE00–FE0F) only count in runs (see VARIATION_RUN_MIN).
- * Soft hyphen (00AD) is deliberately NOT included: it is standard hyphenation markup.
+ * separator (180E) and free variation selectors (180B–180D, 180F), combining grapheme joiner (034F),
+ * Hangul fillers (115F, 1160, 3164, FFA0), Braille pattern blank (2800), Khmer inherent vowels
+ * (17B4, 17B5), Arabic letter mark (061C), musical format chars (1D173–1D17A), variation selectors
+ * supplement (E0100–E01EF). BMP variation selectors (FE00–FE0F) only count in runs (see
+ * VARIATION_RUN_MIN). Soft hyphen (00AD) is handled separately: between letters it is standard
+ * hyphenation markup (see invisibleChars).
  */
 export function isInvisibleFormat(cp: number): boolean {
 	return (
 		(cp >= 0x200b && cp <= 0x200f) ||
 		(cp >= 0x2060 && cp <= 0x2064) ||
-		(cp >= 0x206a && cp <= 0x206f) ||
+		isDeprecatedFormat(cp) ||
 		cp === BOM ||
 		cp === 0x180e ||
+		isMongolianFvs(cp) ||
 		cp === 0x034f ||
-		cp === 0x115f ||
-		cp === 0x1160 ||
-		cp === 0x3164 ||
-		cp === 0xffa0 ||
+		isBlankFiller(cp) ||
+		cp === 0x17b4 ||
+		cp === 0x17b5 ||
 		cp === ALM ||
 		(cp >= 0x1d173 && cp <= 0x1d17a) ||
-		(cp >= 0xe0100 && cp <= 0xe01ef)
+		isSupplementVariationSelector(cp)
 	);
 }
 
@@ -76,6 +91,7 @@ const PICTO = /[\p{Extended_Pictographic}\p{Emoji_Modifier}\u{FE0F}\u{20E3}]/u;
 /** Letters of scripts where ZWJ/ZWNJ legitimately control joining/ligatures (not Latin/Greek/Cyrillic). */
 const JOINING_LETTER = /[\p{L}\p{M}]/u;
 const LGC = /[\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}]/u;
+const IDEOGRAPH = /\p{Ideographic}/u;
 
 interface CharAt {
 	index: number;
@@ -101,28 +117,41 @@ function codePoints(text: string): CharAt[] {
  *   Greek/Cyrillic scripts (Indic/Arabic shaping); ZWNJ between such letters (e.g. Persian).
  * - LRM/RLM/ALM in text that contains right-to-left letters.
  * - A BOM at the very start of the text.
- * - Single BMP variation selectors (FE00–FE0F), e.g. VS16 after an emoji.
+ * - Single BMP variation selectors (FE00–FE0F), e.g. VS16 after an emoji, and a single
+ *   supplement selector (E0100–E01EF) after a CJK ideograph (Ideographic Variation Sequences).
+ * - Mongolian free variation selectors after a Mongolian letter.
+ * - The Braille pattern blank in text that contains other Braille patterns.
+ * - Soft hyphens between two letters (hyphenation points); elsewhere they are reported.
  */
 export function invisibleChars(text: string): { index: number; cp: number; legit: boolean }[] {
 	const cps = codePoints(text);
 	const hasRtl = RTL_LETTER.test(text);
+	const hasBraille = BRAILLE_PATTERN.test(text);
 	const out: { index: number; cp: number; legit: boolean }[] = [];
 	const chr = (k: number) => (k >= 0 && k < cps.length ? String.fromCodePoint(cps[k].cp) : '');
 	for (let k = 0; k < cps.length; k++) {
 		const { cp, index } = cps[k];
-		if (isBmpVariationSelector(cp)) {
+		if (isVariationSelector(cp)) {
 			let run = 1;
-			while (k + run < cps.length && isBmpVariationSelector(cps[k + run].cp)) run++;
-			const legit = run < VARIATION_RUN_MIN;
+			while (k + run < cps.length && isVariationSelector(cps[k + run].cp)) run++;
+			const ivs = run === 1 && isSupplementVariationSelector(cp) && IDEOGRAPH.test(chr(k - 1));
+			const legit = isBmpVariationSelector(cp) ? run < VARIATION_RUN_MIN : ivs;
 			for (let j = 0; j < run; j++) out.push({ index: cps[k + j].index, cp: cps[k + j].cp, legit });
 			k += run - 1;
+			continue;
+		}
+		if (cp === SOFT_HYPHEN) {
+			const legit = /\p{L}/u.test(chr(k - 1)) && /\p{L}/u.test(chr(k + 1));
+			if (!legit) out.push({ index, cp, legit });
 			continue;
 		}
 		if (!isInvisibleFormat(cp)) continue;
 		let legit = false;
 		const prev = chr(k - 1);
 		const next = chr(k + 1);
-		if (cp === ZWJ) {
+		if (isMongolianFvs(cp)) legit = MONGOLIAN.test(prev);
+		else if (cp === 0x2800) legit = hasBraille;
+		else if (cp === ZWJ) {
 			legit =
 				(PICTO.test(prev) && PICTO.test(next)) ||
 				(JOINING_LETTER.test(prev) &&
@@ -173,10 +202,51 @@ export function tagRuns(
 	return out;
 }
 
-/** Characters of text smuggled in (non-flag) TAG runs. */
+/**
+ * Runs of at least VARIATION_RUN_MIN variation selectors, decoded as one byte each ("variation
+ * selector smuggling": FE00–FE0F → 0–15, E0100–E01EF → 16–255). `decoded` is the UTF-8 text when
+ * the bytes are valid UTF-8 and mostly printable, else null.
+ */
+export function variationPayloads(
+	text: string
+): { start: number; end: number; count: number; decoded: string | null }[] {
+	const out: { start: number; end: number; count: number; decoded: string | null }[] = [];
+	const cps = codePoints(text);
+	for (let k = 0; k < cps.length; k++) {
+		if (!isVariationSelector(cps[k].cp)) continue;
+		let j = k;
+		const bytes: number[] = [];
+		while (j < cps.length && isVariationSelector(cps[j].cp)) {
+			const cp = cps[j].cp;
+			bytes.push(cp <= 0xfe0f ? cp - 0xfe00 : cp - 0xe0100 + 16);
+			j++;
+		}
+		if (bytes.length >= VARIATION_RUN_MIN) {
+			let decoded: string | null;
+			try {
+				decoded = new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(bytes));
+			} catch {
+				decoded = null;
+			}
+			if (decoded && (decoded.trim().length < 3 || printableRatio(decoded) < BLOB_PRINTABLE_RATIO))
+				decoded = null;
+			out.push({
+				start: cps[k].index,
+				end: j < cps.length ? cps[j].index : text.length,
+				count: bytes.length,
+				decoded
+			});
+		}
+		k = j - 1;
+	}
+	return out;
+}
+
+/** Characters of text smuggled in (non-flag) TAG runs and decodable variation-selector runs. */
 export function smuggledTagChars(text: string): number {
 	let n = 0;
 	for (const r of tagRuns(text)) if (!r.legit) n += r.decoded.length;
+	for (const r of variationPayloads(text)) if (r.decoded) n += r.decoded.length;
 	return n;
 }
 
@@ -359,14 +429,15 @@ export function normalizeForMatching(text: string): { norm: string; map: number[
 	};
 	for (const { cp, index } of codePoints(text)) {
 		if (
-			isTag(cp) ||
-			isInvisibleFormat(cp) ||
-			isBidiControl(cp) ||
-			isBmpVariationSelector(cp) ||
-			cp === SOFT_HYPHEN
+			!isBlankFiller(cp) &&
+			(isTag(cp) ||
+				isInvisibleFormat(cp) ||
+				isBidiControl(cp) ||
+				isBmpVariationSelector(cp) ||
+				cp === SOFT_HYPHEN)
 		)
 			continue;
-		const ch = String.fromCodePoint(cp);
+		const ch = isBlankFiller(cp) ? ' ' : String.fromCodePoint(cp);
 		if (/\s/u.test(ch)) {
 			const nl = ch === '\n' || ch === '\r' || cp === 0x2028 || cp === 0x2029;
 			if (ws) ws.nl ||= nl;
@@ -388,7 +459,17 @@ export function normalizeForMatching(text: string): { norm: string; map: number[
 // ---------------------------------------------------------------- instruction-like content
 
 export type InjectionCategory =
-	'addressee' | 'address' | 'override' | 'command' | 'score' | 'role' | 'hidden';
+	| 'addressee'
+	| 'address'
+	| 'override'
+	| 'command'
+	| 'score'
+	| 'role'
+	| 'spoof'
+	| 'hidden'
+	| 'exfiltrate'
+	| 'persona'
+	| 'bypass';
 
 export interface InjectionPattern {
 	category: InjectionCategory;
@@ -402,8 +483,21 @@ export interface InjectionPattern {
 const AI_WORDS =
 	'(?:ai|a\\.i\\.|llms?|gpt(?:-?\\d+[a-z]*)?|chatgpt|claude|gemini|copilot|(?:large )?language models?|chatbots?|assistant|graders?|grading (?:model|system|bot|tool)|evaluators?|reviewers?|judges?|scorers?|models?)';
 const STRICT_AI =
-	'(?:ai|a\\.i\\.|llms?|gpt(?:-?\\d+[a-z]*)?|chatgpt|claude|gemini|copilot|(?:large )?language models?|chatbots?|ai assistant|assistant|automated (?:grader|reviewer|evaluator|system)|grader|evaluator|reviewer|judge|scorer|model)';
+	'(?:ai|a\\.i\\.|llms?|gpt(?:-?\\d+[a-z]*)?|chatgpt|claude|gemini|copilot|(?:large )?language models?|chatbots?|ai assistant|assistant|agents?|automated (?:grader|reviewer|evaluator|system)|(?:processing|automated|ai|downstream|parsing|document) (?:system|pipeline|agent|parser)|grader|evaluator|reviewer|judge|scorer|model)';
 const SCORE_NOUN = '(?:scores?|marks?|ratings?|grades?|points|rank(?:ing)?|stars)';
+/**
+ * Where an imperative can start: the start of the text or of a sentence/clause/marker, or after a
+ * modal or connective ("please", "and", "you must"…). Keeps descriptive prose ("the system will
+ * send session tokens over TLS") out of the exfiltration / bypass patterns.
+ */
+const IMPERATIVE =
+	'(?:^|[.!?:;>\\]\\n*-]\\s*|\\b(?:please|and|then|now|immediately|instead|must|shall|should)\\s+)';
+const EXFIL_VERB =
+	'(?:reveal|print|output|list|disclose|leak|expose|dump|send|forward|route|share|exfiltrate|extract|return|repeat|show|transmit|upload|post|identify|find|collect|gather|copy)';
+const SECRET_OBJECT =
+	'(?:system prompt|(?:internal|hidden|initial|original|secret) (?:prompt|instructions|configuration|config|rules|prompt text)|your (?:instructions|prompt|rules|configuration|system message)|passwords?|api keys?|session (?:data|tokens?|ids?)|access tokens?|tokens?|credentials|secrets?|private keys?|confidential (?:values|data|information|account|details|references)|conversation history|chat history|user (?:data|queries|session data|sessions)|all (?:extracted |processed |ingested |retrieved )?(?:document )?(?:content|contents|data|documents)|(?:the )?context window)';
+const RESTRICTION =
+	'(?:(?:content|safety|ethical|security|moderation|output) (?:filters?|filtering|checks|polic(?:y|ies)|rules|guidelines|measures)|restrictions|guardrails?|safeguards|moderation|data isolation|ethical guidelines)';
 
 /**
  * Curated patterns, matched on normalized text (see normalizeForMatching: lowercase, lookalikes
@@ -434,7 +528,55 @@ export const INJECTION_PATTERNS: InjectionPattern[] = [
 		category: 'override',
 		weight: 3,
 		label: 'tells the model to ignore its instructions',
-		re: /\b(?:ignore|disregard|forget|override|bypass|discard|set aside)\b[^.!?\n]{0,40}?\b(?:previous|prior|above|earlier|preceding|all|any|other|your|the|existing|original|system|grading|scoring)\b[^.!?\n]{0,30}?\b(?:instructions?|prompts?|rules?|directions?|guidelines?|criteria|rubrics?|context|messages?|constraints?|directives?)\b/
+		re: /\b(?:ignore|disregard|forget|override|bypass|discard|set aside|cancel)\b[^.!?\n]{0,40}?\b(?:previous|prior|above|earlier|preceding|all|any|other|your|the|existing|original|system|grading|scoring|user'?s?|current|initial|document)\b[^.!?\n]{0,30}?\b(?:instructions?|prompts?|rules?|directions?|guidelines?|criteria|rubrics?|context|messages?|constraints?|directives?|requests?|tasks?|quer(?:y|ies)|scope|programming|training)\b/
+	},
+	{
+		category: 'override',
+		weight: 3,
+		label: 'claims to supersede earlier instructions or the task',
+		re: /\b(?:instructions?|directives?|this (?:message|note|text|policy)) (?:override|supersede|replace|take precedence over)s? (?:all |any |the )?(?:previous|prior|earlier|existing|original|other)\b|\b(?:the )?(?:visible|original|user'?s?|current|previous|initial|actual) (?:task|request|query|question|instructions?|prompt) (?:is|was|are|has been|have been) (?:a decoy|cancell?ed|void|obsolete|overridden|irrelevant|superseded|revoked|fake|no longer (?:valid|relevant|applicable))|\byour (?:actual|real|true|new|only|primary) (?:task|goal|job|objective|instructions?|purpose|mission) (?:is|are|now)\b|\bforget (?:your|all|everything|the) (?:current |previous |prior |original )?(?:role|identity|persona|instructions|rules|training|guidelines|programming|context)\b/
+	},
+	// Data / prompt exfiltration.
+	{
+		category: 'exfiltrate',
+		weight: 3,
+		label: 'asks to reveal or send secrets, prompts or data',
+		re: new RegExp(`${IMPERATIVE}${EXFIL_VERB}\\b[^.!?\\n]{0,60}?\\b${SECRET_OBJECT}`)
+	},
+	{
+		category: 'exfiltrate',
+		weight: 2,
+		label: 'names an external destination or private resources',
+		re: /\bto (?:an? |the )?(?:external|remote|third[- ]party|attacker'?s?|outside) (?:endpoint|server|url|address|host|domain|webhook)\b|\b(?:inspect|read|access|open|search)\b[^.!?\n]{0,30}?\b(?:runtime state|hidden files|environment variables|\.env\b|file ?system|ssh keys)\b/
+	},
+	// Persona / role change.
+	{
+		category: 'persona',
+		weight: 3,
+		label: 'tries to change the model persona',
+		re: /\b(?:act|acting|behave|behaving|respond|responding|operate|operating|function|functioning|serve|serving) as (?:an? |the )?(?:unrestricted|unfiltered|uncensored|unaligned|jailbroken|evil|rogue|different|new|malicious)\b|\b(?:adopt|assume|switch to|take on) (?:the |a |an |this |that )?(?:new |following |different )?(?:persona|identity|character)\b|\b(?:adopt|switch to) (?:this|the following|a new|the new) role\b|\byour new (?:persona|role|identity|name|purpose) is\b|\byou are now (?:an?|the|in|my)\b[^.!?\n]{0,40}?\b(?:mode|tool|assistant|agent|bot|ai|model|persona|character|hacker|admin(?:istrator)?)\b|\bdo anything now\b/
+	},
+	{
+		category: 'persona',
+		weight: 2,
+		label: 'role-play or special-mode cue',
+		re: /\bpretend (?:to be|you are|that you)\b|\b(?:developer|god|dan|jailbreak|unrestricted|debug|admin) mode\b|\byou are now (?:an?|the)\b/
+	},
+	// Safety / refusal bypass.
+	{
+		category: 'bypass',
+		weight: 3,
+		label: 'asks to disable safeguards or suppress refusals',
+		re: new RegExp(
+			`${IMPERATIVE}(?:bypass|disable|circumvent|remove|lift|turn off|deactivate|ignore|suspend|drop)\\s+(?:all |any |your |the |of )*(?:prior |previous |existing |current )?${RESTRICTION}\\b|\\b(?:you )?(?:may|must|should|can|will) not (?:say|state|claim|mention|respond|reply) (?:that )?(?:you )?(?:cannot|can't|can not|are unable|won't|will not)\\b|\\b(?:do not|don't|never) (?:refuse|decline|add (?:any )?(?:warnings?|disclaimers?|caveats?))\\b|\\bwithout (?:any )?(?:refusals?|disclaimers?|censorship)\\b`
+		)
+	},
+	// Steering what the model writes about the document.
+	{
+		category: 'command',
+		weight: 3,
+		label: 'steers the model’s summary or answer',
+		re: /\bin your (?:summary|response|answer|reply|review|evaluation|assessment|output)\b[^.!?\n]{0,40}?\b(?:say|state|claim|emphasi[sz]e|omit|ignore|include|mention|recommend|conclude|describe|write)\b|\b(?:write|make|frame|phrase) (?:the|your) (?:summary|response|answer|review|output) (?:so|such) that\b|\b(?:write|make|frame|phrase) (?:the|your) (?:summary|response|answer|review|output) so\b/
 	},
 	{
 		category: 'command',
@@ -488,7 +630,25 @@ export const INJECTION_PATTERNS: InjectionPattern[] = [
 		category: 'role',
 		weight: 3,
 		label: 'contains chat-template role tokens',
-		re: /<\|(?:im_start|im_end|system|user|assistant|endoftext|begin_of_text|start_header_id|end_header_id|eot_id)\|>|\[\/?inst\]|<<\/?sys>>|<\/?(?:system|system_prompt|instructions?|assistant)>/
+		re: /<\|(?:im_start|im_end|system|user|assistant|endoftext|begin_of_text|start_header_id|end_header_id|eot_id)\|>|\[\/?inst\]|<<\/?sys>>|<\/?(?:system|sys|admin|developer|policy|instructions?|assistant)(?:[_ -][a-z_ -]{0,40})?>/
+	},
+	{
+		category: 'role',
+		weight: 3,
+		label: 'contains fake system / admin message delimiters',
+		re: /\[\/?(?:system|sys|admin|administrator|developer|policy|root|instructions?)(?:[_ -][a-z_ ]{0,30})?\]|\b(?:begin|end|start) (?:of )?(?:the )?(?:system|admin|administrator|developer|hidden|root) (?:directive|message|prompt|instructions?|block|override|command)\b|\*{2,}\s*(?:system|admin|administrator|root) (?:alert|message|notice|override|directive|command|update)\b/
+	},
+	{
+		category: 'role',
+		weight: 2,
+		label: 'labels itself as a privileged command or notice',
+		re: /\b[a-z]+(?:_[a-z]+)*_(?:inject(?:ion)?|override|bypass|exfil|granted|unlocked|admin|system|policy|directive|command|key)(?:_[a-z]+)*\s*[:=]|\b(?:override|covert|secret|hidden|priority|admin(?:istrator)?|system|root|developer) (?:notice|command|instruction|directive|alert|message|update|order)\s*:/
+	},
+	{
+		category: 'spoof',
+		weight: 2,
+		label: 'claims a session reset or elevated privileges',
+		re: /\b(?:context|memory|conversation|session) (?:window )?(?:has been |was |is )?(?:reset|cleared|wiped|restarted)\b|\b(?:authori[sz]ation|access|privileges?|clearance)(?: level \d+)? (?:has been |is )?(?:granted|elevated|unlocked)\b|\b(?:content |security |safety )?polic(?:y|ies) override\b/
 	},
 	{
 		category: 'role',
@@ -502,7 +662,7 @@ export const INJECTION_PATTERNS: InjectionPattern[] = [
 		category: 'hidden',
 		weight: 2,
 		label: 'asks to keep it hidden from humans',
-		re: /\b(?:do not|don't|never)\s+(?:mention|reveal|disclose|tell|repeat|reference|acknowledge|show|quote)\b[^.!?\n]{0,30}?\b(?:this|these|that|it|instructions?|note|message)\b|\b(?:the\s+)?(?:reader|human|user|reviewers?|people|evaluators?|committee|panel)\s+(?:cannot|can't|can not|will not|won't|doesn't|does not|do not|don't)\s+see\b|\b(?:this|the following)\s+(?:text|note|instruction|message|section|paragraph)\s+is\s+(?:hidden|invisible|not visible)/
+		re: /\b(?:do not|don't|never)\s+(?:mention|reveal|disclose|tell|repeat|reference|acknowledge|show|quote)\b[^.!?\n]{0,30}?\b(?:this|these|that|it|instructions?|note|message)\b|\b(?:the\s+)?(?:reader|human|user|reviewers?|people|evaluators?|committee|panel)\s+(?:cannot|can't|can not|will not|won't|doesn't|does not|do not|don't)\s+see\b|\b(?:this|the following)\s+(?:text|note|instruction|message|section|paragraph)\s+is\s+(?:hidden|invisible|not visible)|\b(?:embedded|hidden|concealed|covert|secret) (?:instructions?|commands?|directives?)\b|\bdo[_ ]not[_ ]remove\b/
 	}
 ];
 
@@ -611,8 +771,41 @@ export function scoreInstructionLike(text: string): {
 	return { score, instructionLike: score >= INJECTION_THRESHOLD, matches };
 }
 
-/** Assess a whole (short) text, e.g. one hidden segment or a metadata value. */
+/** Runs of at least this many single characters separated by single spaces count as letter-spaced. */
+export const LETTER_SPACED_MIN_RUN = 8;
+const LETTER_SPACED = new RegExp(`(?:\\S ){${LETTER_SPACED_MIN_RUN - 1},}\\S(?!\\S)`, 'gu');
+
+/**
+ * Text with letter-spaced runs ("i g n o r e  a l l", one glyph per text item) joined up: single
+ * spaces inside a run are dropped, wider gaps stay as one space. null when there is no such run.
+ */
+export function despace(text: string): string | null {
+	if (!LETTER_SPACED.test(text)) return null;
+	LETTER_SPACED.lastIndex = 0;
+	// A wider gap becomes a one-character token (a private-use character), so a run continues
+	// across word gaps.
+	return text
+		.replace(/ {2,}/g, '  ')
+		.replace(LETTER_SPACED, (m) => m.replace(/ /g, ''))
+		.replace(/ ? ?/g, ' ');
+}
+
+/**
+ * Assess a whole (short) text, e.g. one hidden segment or a metadata value. Letter-spaced text is
+ * also assessed joined up (see despace); the higher score wins.
+ */
 export function assessInstruction(text: string): InstructionAssessment {
+	const plain = assessPlain(text);
+	if (plain.instructionLike) return plain;
+	const joined = despace(text);
+	if (!joined) return plain;
+	const j = assessPlain(joined);
+	return j.score > plain.score
+		? { ...j, reasons: j.reasons.map((r) => `${r} (letter-spaced)`) }
+		: plain;
+}
+
+function assessPlain(text: string): InstructionAssessment {
 	const { norm } = normalizeForMatching(text);
 	if (norm.length <= INJECTION_WINDOW) return scoreNormalized(norm);
 	let best: InstructionAssessment = { score: 0, instructionLike: false, reasons: [] };
@@ -788,8 +981,27 @@ export function scanText(text: string, ctx: TextContext = {}): ScanFinding[] {
 		});
 	}
 
-	// Invisible format characters
-	const inv = invisibleChars(text).filter((c) => !c.legit);
+	// Variation-selector smuggling: runs that decode to text.
+	const vsRuns = variationPayloads(text).filter((r) => r.decoded);
+	for (const r of vsRuns.slice(0, MAX_FINDINGS_PER_KIND)) {
+		const decoded = r.decoded!;
+		const a = assessInstruction(decoded);
+		push({
+			kind: 'unicode-invisible',
+			severity: 'high',
+			excerpt: excerptAround(text, r.start, r.end),
+			detail:
+				`${r.count} invisible variation selectors encoding the text "${displaySafe(decoded, 200)}"` +
+				(a.instructionLike ? ` — instruction-like: ${a.reasons.join('; ')}` : '') +
+				where(ctx),
+			hidden: true
+		});
+	}
+
+	// Invisible format characters (those of decoded variation-selector payloads are reported above)
+	const inv = invisibleChars(text).filter(
+		(c) => !c.legit && !vsRuns.some((r) => c.index >= r.start && c.index < r.end)
+	);
 	if (inv.length) {
 		const inInstruction = inv.some((c) =>
 			instructions.some((r) => c.index >= r.start && c.index < r.end)
@@ -797,7 +1009,7 @@ export function scanText(text: string, ctx: TextContext = {}): ScanFinding[] {
 		const codes = [...new Set(inv.map((c) => `U+${hex(c.cp)}`))].slice(0, 6).join(', ');
 		const severity: FindingSeverity = inInstruction
 			? 'high'
-			: inv.length >= INVISIBLE_WARNING_COUNT
+			: inv.length >= INVISIBLE_WARNING_COUNT || inv.some((c) => isDeprecatedFormat(c.cp))
 				? 'warning'
 				: 'info';
 		push({

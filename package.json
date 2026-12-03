@@ -2,6 +2,9 @@
 	"name": "evalbot",
 	"version": "0.0.1",
 	"private": true,
+	"workspaces": [
+		"packages/*"
+	],
 	"type": "module",
 	"imports": {
 		"#lib": "./src/lib/index.js",
@@ -13,12 +16,14 @@
 		"preview": "vite preview",
 		"start": "node scripts/start.js",
 		"prepare": "svelte-kit sync || echo ''",
-		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json && npm run check -w @evalbot/integrity",
 		"check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",
 		"lint": "prettier --check . && eslint .",
 		"format": "prettier --write .",
 		"test:unit": "vitest",
-		"test": "npm run test:unit -- --run"
+		"test": "npm run test:unit -- --run",
+		"test:integrity": "vitest --run --project integrity",
+		"integrity:eval": "node packages/integrity/scripts/eval.ts"
 	},
 	"devDependencies": {
 		"@eslint/js": "^10.0.1",
@@ -41,6 +46,7 @@
 	},
 	"dependencies": {
 		"@anthropic-ai/sdk": "^1.16.0",
+		"@evalbot/integrity": "*",
 		"@google/genai": "^3.6.1",
 		"@ruckc/truss-chart": "^1.64.3",
 		"@ruckc/truss-chat": "^1.64.3",

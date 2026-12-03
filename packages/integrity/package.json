@@ -1,0 +1,38 @@
+{
+	"name": "@evalbot/integrity",
+	"version": "0.1.0",
+	"private": true,
+	"description": "Document-integrity detector: hidden text, Unicode smuggling and prompt-injection cues in PDF and DOCX files.",
+	"license": "UNLICENSED",
+	"type": "module",
+	"exports": {
+		".": {
+			"types": "./src/index.ts",
+			"default": "./src/index.ts"
+		},
+		"./package.json": "./package.json"
+	},
+	"files": [
+		"src",
+		"README.md",
+		"LICENSE"
+	],
+	"scripts": {
+		"test": "vitest --run",
+		"check": "tsc -p tsconfig.json",
+		"eval": "node scripts/eval.ts"
+	},
+	"engines": {
+		"node": ">=24"
+	},
+	"dependencies": {
+		"fflate": "^0.8.3",
+		"saxes": "^6.0.0",
+		"unpdf": "^2.2.3"
+	},
+	"devDependencies": {
+		"@types/node": "^26",
+		"typescript": "^6.0.3",
+		"vitest": "^5.1.2"
+	}
+}

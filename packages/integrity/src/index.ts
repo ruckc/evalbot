@@ -1,10 +1,13 @@
 // Integrity scanner: hidden / AI-targeted content in submissions (see README.md in this folder).
 // Pure: no database, no filesystem. Callers store findings and choose the judge-facing text.
-export { scanPdf } from './pdf';
-export { scanDocx } from './docx';
-export { SCANNER_VERSION } from './findings';
+export { scanPdf } from './pdf.ts';
+export { scanDocx } from './docx.ts';
+export { dedupeFindings, SCANNER_VERSION, verdict, type ScanVerdict } from './findings.ts';
+export { DocxError, extractDocx, type DocxExtract } from './docx-extract.ts';
+export { ZipError, zipLimits, type ZipLimits } from './zip.ts';
 export {
 	assessInstruction,
+	despace,
 	displaySafe,
 	INJECTION_PATTERNS,
 	INJECTION_THRESHOLD,
@@ -14,9 +17,15 @@ export {
 	type InstructionMatch,
 	sanitizeForJudge,
 	scanText,
+	variationPayloads,
 	type InstructionAssessment
-} from './text';
-export { candidateText, overlapsHidden, type CandidatePart, type CandidateText } from './candidate';
+} from './text.ts';
+export {
+	candidateText,
+	overlapsHidden,
+	type CandidatePart,
+	type CandidateText
+} from './candidate.ts';
 export {
 	chunkForScreening,
 	locateSpan,
@@ -24,7 +33,7 @@ export {
 	SCREENING_CHUNK_CHARS,
 	SCREENING_OVERLAP_CHARS,
 	type ScreeningChunk
-} from './screening';
+} from './screening.ts';
 export {
 	FLAGGED_PASSAGE_WRAPPER,
 	flaggedPassage,
@@ -35,20 +44,25 @@ export {
 	quoteHitsHidden,
 	removedMarker,
 	type QuoteLocation
-} from './judge';
+} from './judge.ts';
 export type {
+	DocumentFinding,
+	FindingKind,
+	FindingSeverity,
+	HiddenTextPolicy,
+	IntegritySummary,
 	FindingBox,
 	HiddenSegment,
 	ScanFinding,
 	ScannedPage,
 	ScanResult,
 	TextContext
-} from './types';
+} from './types.ts';
 
-import type { IntegritySummary } from '#lib/types';
-import { scanDocx } from './docx';
-import { scanPdf } from './pdf';
-import type { ScanFinding, ScanResult } from './types';
+import type { IntegritySummary } from './types.ts';
+import { scanDocx } from './docx.ts';
+import { scanPdf } from './pdf.ts';
+import type { ScanFinding, ScanResult } from './types.ts';
 
 /** Scan one stored file by kind (as in document_files.kind). */
 export function scanFile(kind: 'pdf' | 'docx', bytes: Uint8Array): Promise<ScanResult> {

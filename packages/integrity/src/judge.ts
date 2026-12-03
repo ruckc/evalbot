@@ -1,8 +1,8 @@
 // Judge-facing text under a HiddenTextPolicy, and matching evidence quotes against hidden text.
-import type { HiddenTextPolicy } from '#lib/types';
-import { normalizeForMatching, sanitizeForJudge } from './text';
-import { candidateText } from './candidate';
-import type { HiddenSegment, ScannedPage } from './types';
+import type { HiddenTextPolicy } from './types.ts';
+import { normalizeForMatching, sanitizeForJudge } from './text.ts';
+import { candidateText } from './candidate.ts';
+import type { HiddenSegment, ScannedPage } from './types.ts';
 
 /** Marker line for removed hidden text under policy 'exclude'. */
 export function removedMarker(n: number): string {

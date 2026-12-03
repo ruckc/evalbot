@@ -6,7 +6,7 @@ import {
 	sanitizeForJudge,
 	scanText,
 	smuggledTagChars
-} from './text';
+} from '../src/text.ts';
 
 const tags = (s: string) =>
 	[...s].map((c) => String.fromCodePoint(0xe0000 + c.charCodeAt(0))).join('');

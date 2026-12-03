@@ -1,0 +1,36 @@
+@evalbot/integrity — part of EvalBot. Private package; not licensed for distribution outside the
+EvalBot repository.
+
+THIRD-PARTY NOTICES
+
+Several detection techniques in this package (rendered-contrast checks against image backgrounds,
+whole-page OCR-layer handling, additional invisible Unicode characters, raw package-part sweeps of
+.docx files, finding de-duplication, the one-word verdict) and the 14-document regression corpus in
+test/htd-corpus.spec.ts were informed by hidden-text-detector. No code was copied: the techniques
+were reimplemented in TypeScript and the corpus was regenerated with this package's own fixture
+builders.
+
+  hidden-text-detector — https://github.com/wppoland/hidden-text-detector
+
+  MIT License
+
+  Copyright (c) 2026 WPPoland
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+  associated documentation files (the "Software"), to deal in the Software without restriction,
+  including without limitation the rights to use, copy, modify, merge, publish, distribute,
+  sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or
+  substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+  NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+  DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT
+  OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+Evaluation datasets (downloaded separately into test-data/injection, never committed):
+  - CrackedPDFs (volkthienpreecha/crackedpdfs on Hugging Face), MIT.
+  - BentoUniAcc/PDF_Injection_Synthetic_Dataset (Hugging Face), no stated license — local use only.

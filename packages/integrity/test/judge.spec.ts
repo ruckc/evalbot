@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { judgeText, locateQuote, quoteHitsHidden } from './judge';
-import { scanText } from './text';
-import type { ScannedPage } from './types';
+import { judgeText, locateQuote, quoteHitsHidden } from '../src/judge.ts';
+import { scanText } from '../src/text.ts';
+import type { ScannedPage } from '../src/types.ts';
 
 const pages: ScannedPage[] = [
 	{

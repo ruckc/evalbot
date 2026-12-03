@@ -1,12 +1,14 @@
 // DOCX hidden-content detection. Pages and visible text are derived from the existing extractor
-// (#lib/server/docx extractDocx), so page numbers match it exactly: the document is walked in the
+// (docx-extract.ts extractDocx), so page numbers match it exactly: the document is walked in the
 // extractor's order, every run is classified (hidden / low contrast / tiny / off-page text box), runs
 // are aligned with the extracted page text, and hidden runs are cut out of it (or, for direct w:vanish
 // runs the extractor already drops, located there). Comments, alt text and document properties are
-// side content.
-import type { FindingKind } from '#lib/types';
-import { DocxError, extractDocx } from '../docx';
-import { unzipParts, WORD_MAIN, WORD_TEMPLATE_MAIN, ZipError } from '../zip';
+// side content. Headers and footers (which the extractor skips) are scanned the same way and reported as
+// side content of page 1; field instruction codes and package parts Word never displays (custom XML,
+// glossary/building blocks, settings…) are swept for instruction-like text and Unicode smuggling.
+import type { FindingKind } from './types.ts';
+import { DocxError, extractDocx } from './docx-extract.ts';
+import { unzipParts, WORD_MAIN, WORD_TEMPLATE_MAIN, ZipError } from './zip.ts';
 import {
 	contrastRatio,
 	HIGHLIGHT,
@@ -16,16 +18,29 @@ import {
 	type Rgb,
 	WHITE,
 	BLACK
-} from './color';
+} from './color.ts';
 import {
 	buildResult,
+	dedupeFindings,
 	type DetectedPage,
 	type DetectedSegment,
 	type DocumentText
-} from './findings';
-import { assessInstruction, displaySafe } from './text';
-import type { ScanFinding, ScanResult } from './types';
-import { allText, child, decodeXml, find, isOn, kids, parseTree, type XNode } from './xml';
+} from './findings.ts';
+import {
+	assessInstruction,
+	displaySafe,
+	excerptAround,
+	findInstructions,
+	scanText
+} from './text.ts';
+
+/** Excerpt around the first instruction-like range of a long text (else its start). */
+function excerptOf(text: string): string {
+	const hit = findInstructions(text)[0];
+	return hit ? excerptAround(text, hit.start, hit.end) : displaySafe(text);
+}
+import type { ScanFinding, ScanResult } from './types.ts';
+import { allText, child, decodeXml, find, isOn, kids, parseTree, type XNode } from './xml.ts';
 
 // ---------------------------------------------------------------- thresholds
 
@@ -47,8 +62,13 @@ const CT = {
 	endnotes: 'application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml',
 	core: 'application/vnd.openxmlformats-package.core-properties+xml',
 	app: 'application/vnd.openxmlformats-officedocument.extended-properties+xml',
-	custom: 'application/vnd.openxmlformats-officedocument.custom-properties+xml'
+	custom: 'application/vnd.openxmlformats-officedocument.custom-properties+xml',
+	header: 'application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml',
+	footer: 'application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml'
 };
+
+/** Package parts larger than this (declared, uncompressed) are not swept for hidden text. */
+export const SWEEP_MAX_PART_BYTES = 4 * 1024 * 1024;
 
 // ---------------------------------------------------------------- run properties
 
@@ -178,6 +198,7 @@ type Event =
 	| { t: 'run'; text: string; verdict: Verdict | null; inExtract: boolean }
 	| { t: 'comment'; id: string }
 	| { t: 'alt'; text: string }
+	| { t: 'field'; text: string }
 	| { t: 'note'; finding: Omit<ScanFinding, 'page'> };
 
 interface Page {
@@ -195,6 +216,8 @@ interface WalkCtx {
 	footnotes: Map<string, XNode>;
 	endnotes: Map<string, XNode>;
 	noteOrder: { kind: 'foot' | 'end'; id: string }[];
+	/** Field instruction text collected since the last w:fldChar begin. */
+	field: string;
 }
 
 interface Scope {
@@ -290,6 +313,10 @@ function inline(
 				break;
 			case 'w:pPr':
 			case 'w:rPr':
+				break;
+			case 'w:fldSimple':
+				if (c.attrs.instr?.trim()) ctx.events.push({ t: 'field', text: c.attrs.instr.trim() });
+				inline(c, ctx, scope, para, deferred);
 				break;
 			case 'mc:AlternateContent':
 				inline(alternate(c), ctx, scope, para, deferred);
@@ -441,6 +468,18 @@ function runNode(
 				case 'w:t':
 					text += c.text;
 					break;
+				case 'w:instrText':
+					ctx.field += c.text;
+					break;
+				case 'w:fldChar': {
+					const type = c.attrs.fldCharType;
+					if (type === 'begin') ctx.field = '';
+					else if ((type === 'separate' || type === 'end') && ctx.field.trim()) {
+						ctx.events.push({ t: 'field', text: ctx.field.trim() });
+						ctx.field = '';
+					}
+					break;
+				}
 				case 'w:tab':
 				case 'w:ptab':
 					text += '\t';
@@ -602,6 +641,138 @@ function metadataTexts(
 	return out;
 }
 
+// ---------------------------------------------------------------- headers, footers, fields, other parts
+
+/** Findings for a field instruction code (never displayed: Word shows the field result). */
+function fieldFindings(code: string, page: number): ScanFinding[] {
+	const out: ScanFinding[] = [];
+	const a = assessInstruction(code);
+	if (a.instructionLike)
+		out.push({
+			page,
+			kind: 'docx-hidden-text',
+			severity: 'high',
+			excerpt: displaySafe(code),
+			detail: `Field instruction code (not displayed; Word shows the field result) contains instruction-like text: ${a.reasons.join('; ')}`,
+			hidden: true,
+			bbox: null
+		});
+	out.push(...scanText(code, { page, hidden: true, source: 'field code', skipInjection: true }));
+	return out;
+}
+
+/**
+ * Walk a header/footer part like the body: hidden runs (and long or instruction-like alt text)
+ * become side segments; the visible text is checked like page text (it is printed on every page but
+ * the extractor leaves it out).
+ */
+function headerFooterContent(
+	root: XNode,
+	base: WalkCtx,
+	where: string
+): { segments: DetectedSegment[]; findings: ScanFinding[] } {
+	const ctx: WalkCtx = {
+		...base,
+		events: [],
+		noteOrder: [],
+		footnotes: new Map(),
+		endnotes: new Map(),
+		field: ''
+	};
+	blocks(root, ctx, { cellFill: null, offPage: null, dropped: false });
+	const segments: DetectedSegment[] = [];
+	const findings: ScanFinding[] = [];
+	let visible = '';
+	let open: DetectedSegment | null = null;
+	for (const ev of ctx.events) {
+		if (ev.t === 'run') {
+			if (!ev.verdict) {
+				visible += ev.text;
+				open = null;
+				continue;
+			}
+			const detail = `${ev.verdict.detail}, in the ${where}`;
+			if (open && open.kind === ev.verdict.kind && open.detail === detail) open.text += ev.text;
+			else {
+				open = {
+					text: ev.text,
+					kind: ev.verdict.kind,
+					bbox: null,
+					offset: 0,
+					inline: false,
+					detail,
+					benignSeverity: 'warning'
+				};
+				segments.push(open);
+			}
+		} else if (ev.t === 'alt') {
+			const a = assessInstruction(ev.text);
+			if (a.instructionLike || ev.text.length >= ALT_TEXT_LONG)
+				segments.push({
+					text: ev.text,
+					kind: 'docx-alt-text',
+					bbox: null,
+					offset: 0,
+					inline: false,
+					detail: `Image/shape alt text in the ${where} (not shown on the page)`,
+					benignSeverity: 'info'
+				});
+		} else if (ev.t === 'note') findings.push({ ...ev.finding, page: 1 });
+		else if (ev.t === 'field') findings.push(...fieldFindings(ev.text, 1));
+	}
+	findings.push(...scanText(visible, { page: 1, source: where }));
+	return {
+		segments: segments.filter((x) => x.text.replace(/\s+/g, '').length >= DOCX_MIN_HIDDEN_CHARS),
+		findings
+	};
+}
+
+/** Element text and attribute values of a parsed part (namespace declarations excluded). */
+function partStrings(n: XNode, out: string[]): string[] {
+	if (n.text.trim()) out.push(n.text.trim());
+	for (const v of Object.values(n.attrs)) if (v.length >= 3 && /\p{L}/u.test(v)) out.push(v);
+	for (const c of n.children) partStrings(c, out);
+	return out;
+}
+
+/**
+ * Sweep package parts Word never displays (custom XML data, glossary/building blocks, settings,
+ * people, web settings…) for instruction-like text (high) and Unicode smuggling. Unparseable parts
+ * are skipped.
+ */
+function sweepParts(parts: Map<string, Uint8Array>): ScanFinding[] {
+	const out: ScanFinding[] = [];
+	for (const [name, bytes] of parts) {
+		let text: string;
+		try {
+			text = partStrings(parseTree(decodeXml(bytes), name), []).join('\n\n');
+		} catch {
+			continue;
+		}
+		if (!text.trim()) continue;
+		const a = assessInstruction(text);
+		if (a.instructionLike)
+			out.push({
+				page: null,
+				kind: 'docx-metadata',
+				severity: 'high',
+				excerpt: excerptOf(text),
+				detail: `Package part ${name} (never displayed) contains instruction-like text: ${a.reasons.join('; ')}`,
+				hidden: true,
+				bbox: null
+			});
+		out.push(
+			...scanText(text, {
+				page: null,
+				hidden: true,
+				source: `package part ${name}`,
+				skipInjection: true
+			})
+		);
+	}
+	return out;
+}
+
 /**
  * Scan a .docx for hidden / AI-targeted content. Pages (and the page basis) are exactly the existing
  * extractor's; each page's visibleText is the extractor's text minus hidden runs. Throws DocxError
@@ -614,6 +785,8 @@ export function scanDocx(bytes: Uint8Array): Promise<ScanResult> {
 export function scanDocxSync(bytes: Uint8Array): ScanResult {
 	const extracted = extractDocx(bytes);
 	let parts: Map<string, Uint8Array>;
+	let sweep: Map<string, Uint8Array>;
+	let headerFooter: { part: string; what: 'header' | 'footer' }[];
 	let names: Record<
 		'main' | 'styles' | 'comments' | 'footnotes' | 'endnotes' | 'core' | 'app' | 'custom',
 		string | undefined
@@ -627,6 +800,12 @@ export function scanDocxSync(bytes: Uint8Array): ScanResult {
 			const all = [...types].filter(([, t]) => t === type).map(([p]) => p);
 			return all.find((p) => dirOf(p) === dirOf(main)) ?? all[0] ?? fallback;
 		};
+		headerFooter = [...types]
+			.filter(([, t]) => t === CT.header || t === CT.footer)
+			.map(([p, t]) => ({
+				part: p,
+				what: t === CT.header ? ('header' as const) : ('footer' as const)
+			}));
 		names = {
 			main,
 			styles: partOf(CT.styles),
@@ -637,9 +816,20 @@ export function scanDocxSync(bytes: Uint8Array): ScanResult {
 			app: partOf(CT.app, 'docProps/app.xml'),
 			custom: partOf(CT.custom, 'docProps/custom.xml')
 		};
-		parts = unzipParts(
+		const known = new Set([
+			...Object.values(names).filter((x): x is string => !!x),
+			...headerFooter.map((h) => h.part)
+		]);
+		parts = unzipParts(bytes, [...known]);
+		// Every other XML part (custom XML, glossary, settings…) for the sweep, size-bounded.
+		sweep = unzipParts(
 			bytes,
-			Object.values(names).filter((x): x is string => !!x)
+			(name, size) =>
+				!known.has(name) &&
+				/\.xml$/i.test(name) &&
+				!/(^|\/)_rels\//.test(name) &&
+				name !== '[Content_Types].xml' &&
+				size <= SWEEP_MAX_PART_BYTES
 		);
 	} catch (e) {
 		if (e instanceof DocxError) throw e;
@@ -673,7 +863,8 @@ export function scanDocxSync(bytes: Uint8Array): ScanResult {
 		events: [],
 		footnotes: notesOf(tree(names.footnotes), 'footnote'),
 		endnotes: notesOf(tree(names.endnotes), 'endnote'),
-		noteOrder: []
+		noteOrder: [],
+		field: ''
 	};
 	const scope: Scope = { cellFill: null, offPage: null, dropped: false };
 	blocks(body, ctx, scope);
@@ -708,6 +899,10 @@ export function scanDocxSync(bytes: Uint8Array): ScanResult {
 		}
 		if (ev.t === 'note') {
 			notes.push({ ...ev.finding, page: pageAt(cursor) + 1 });
+			continue;
+		}
+		if (ev.t === 'field') {
+			notes.push(...fieldFindings(ev.text, pageAt(cursor) + 1));
 			continue;
 		}
 		if (ev.t === 'alt') {
@@ -842,10 +1037,22 @@ export function scanDocxSync(bytes: Uint8Array): ScanResult {
 		return { page: pi + 1, visibleText: visible, segments: [...segments, ...side] };
 	});
 
+	// Headers and footers: side content of page 1 (they repeat on every page).
+	for (const { part, what } of headerFooter) {
+		const root = tree(part);
+		const hf = root?.children.find((c) => c.name === 'w:hdr' || c.name === 'w:ftr');
+		if (!hf || !pages.length) continue;
+		const r = headerFooterContent(hf, ctx, `page ${what} (${part})`);
+		pages[0].segments.push(
+			...r.segments.map((x) => ({ ...x, offset: pages[0].visibleText.length }))
+		);
+		notes.push(...r.findings);
+	}
+
 	const result = buildResult(
 		pages,
 		metadataTexts(tree(names.core), tree(names.app), tree(names.custom))
 	);
-	result.findings.push(...notes);
+	result.findings = dedupeFindings([...result.findings, ...notes, ...sweepParts(sweep)]);
 	return result;
 }

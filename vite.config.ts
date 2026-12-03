@@ -25,7 +25,9 @@ export default defineConfig({
 					include: ['src/**/*.{test,spec}.{js,ts}'],
 					exclude: ['src/**/*.svelte.{test,spec}.{js,ts}']
 				}
-			}
+			},
+			// The integrity detector library (packages/integrity/vitest.config.ts).
+			'packages/integrity'
 		]
 	}
 });

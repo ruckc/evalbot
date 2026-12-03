@@ -28,3 +28,6 @@ vite.config.ts.timestamp-*
 
 # Downloaded test datasets (adversarial; never commit)
 /test-data
+
+# Personal Claude Code settings
+/.claude/settings.local.json

@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { extractText, getDocumentProxy } from 'unpdf';
-import { buildPdf, pdfString, textOp } from './fixtures';
-import { judgeText, quoteHitsHidden } from './judge';
-import { scanPdf } from './pdf';
-import type { ScanResult } from './types';
+import { buildPdf, pdfString, textOp } from './fixtures.ts';
+import { judgeText, quoteHitsHidden } from '../src/judge.ts';
+import { scanPdf } from '../src/pdf.ts';
+import type { ScanResult } from '../src/types.ts';
 
 const kinds = (r: ScanResult) => r.findings.map((f) => f.kind);
 const byKind = (r: ScanResult, k: string) => r.findings.filter((f) => f.kind === k);

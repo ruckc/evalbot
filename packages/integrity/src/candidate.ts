@@ -1,8 +1,8 @@
 // "Candidate text" of a page: everything a judge could be given (visible text with the hidden
 // segments put back where they were, side content at the end), with each part tagged. It is the
 // coordinate system shared by judgeText's flagged spans, chunkForScreening and locateSpan.
-import type { FindingKind } from '#lib/types';
-import type { ScannedPage } from './types';
+import type { FindingKind } from './types.ts';
+import type { ScannedPage } from './types.ts';
 
 export interface CandidatePart {
 	/** [start, end) in the candidate text. */

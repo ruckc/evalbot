@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { candidateText } from './candidate';
-import { FLAGGED_PASSAGE_WRAPPER, flaggedPassage, judgeText } from './judge';
-import { chunkForScreening, locateSpan, MASK_CHAR } from './screening';
-import { INJECTION_PATTERNS, scoreInstructionLike } from './text';
-import type { ScannedPage } from './types';
+import { candidateText } from '../src/candidate.ts';
+import { FLAGGED_PASSAGE_WRAPPER, flaggedPassage, judgeText } from '../src/judge.ts';
+import { chunkForScreening, locateSpan, MASK_CHAR } from '../src/screening.ts';
+import { INJECTION_PATTERNS, scoreInstructionLike } from '../src/text.ts';
+import type { ScannedPage } from '../src/types.ts';
 
 const page: ScannedPage = {
 	page: 1,
