@@ -62,9 +62,13 @@ fi
 
 if [[ "$WHICH" == all || "$WHICH" == cracked ]]; then
 	echo "==> volkthienpreecha/crackedpdfs (~650 MB, MIT)"
+	# Metadata/labels by pattern, the two large archives by exact name (pattern matching skipped them).
 	hf download volkthienpreecha/crackedpdfs \
 		--repo-type dataset \
-		--include "pdfs/*.tar.gz" "data/*" "checksums.sha256" "LICENSE*" "README.md" \
+		--include "data/*" "checksums.sha256" "LICENSE*" "README.md" \
+		--local-dir "$DEST/crackedpdfs"
+	hf download volkthienpreecha/crackedpdfs pdfs/benign.tar.gz pdfs/injected.tar.gz \
+		--repo-type dataset \
 		--local-dir "$DEST/crackedpdfs"
 	(
 		cd "$DEST/crackedpdfs"
@@ -75,7 +79,14 @@ if [[ "$WHICH" == all || "$WHICH" == cracked ]]; then
 			echo "    (no checksums.sha256 published — skipping verification)" >&2
 		fi
 	)
-	for archive in "$DEST"/crackedpdfs/pdfs/*.tar.gz; do
+	shopt -s nullglob
+	archives=("$DEST"/crackedpdfs/pdfs/*.tar.gz)
+	shopt -u nullglob
+	if [[ ${#archives[@]} -eq 0 ]]; then
+		echo "no CrackedPDFs archives were downloaded (expected pdfs/benign.tar.gz and pdfs/injected.tar.gz)" >&2
+		exit 1
+	fi
+	for archive in "${archives[@]}"; do
 		name="$(basename "$archive" .tar.gz)"
 		out="$DEST/crackedpdfs/extracted/$name"
 		if [[ -d "$out" && -n "$(ls -A "$out" 2>/dev/null)" ]]; then
