@@ -690,9 +690,28 @@ export interface LlmPayload {
 //   (included, wrapped in explicit untrusted markers) | 'include' (as-is, not recommended).
 // - IntegritySummary: {documentId, findings, high, warning, info, hiddenChars, scannedAt, scannerVersion}.
 export type {
+	ActiveContentDetail,
 	DocumentFinding,
 	FindingKind,
 	FindingSeverity,
 	HiddenTextPolicy,
 	IntegritySummary
 } from '@evalbot/integrity';
+
+import type { DocumentFinding as LibFinding } from '@evalbot/integrity';
+
+/**
+ * A reviewer's decision on a finding. Keyed by (documentId, fingerprint) so it survives rescans.
+ * - 'dismissed': false positive / benign — hidden from the active list and the badge counts.
+ * - 'accepted': confirmed and acknowledged — stays listed (marked accepted) but no longer counts as
+ *   needing attention in the badge.
+ * Reviews never change what judges see; the hidden-text policy and screening flags do that.
+ */
+export interface FindingReview {
+	status: 'dismissed' | 'accepted';
+	note: string;
+	reviewedAt: string;
+}
+
+/** Finding as returned by the API: the library finding plus its review (null = open). */
+export type ReviewedFinding = LibFinding & { review: FindingReview | null };

@@ -57,6 +57,35 @@ export interface DocumentFinding {
 	hidden: boolean;
 	/** Optional location on the page in PDF user-space units (for highlighting in the viewer). */
 	bbox: { x: number; y: number; width: number; height: number } | null;
+	/**
+	 * Stable identity across rescans (hash of kind, file content hash, page and the normalized
+	 * offending text/target — not of ids or wording of `detail`). Used to carry review decisions over.
+	 */
+	fingerprint?: string;
+	/** For 'pdf-active-content' / 'docx-active-content': what the active content does (static analysis only). */
+	activeContent?: ActiveContentDetail | null;
+}
+
+/**
+ * Static description of a piece of active content. Nothing is ever executed: all of this comes from
+ * reading the file's structure and the code/target text.
+ */
+export interface ActiveContentDetail {
+	/** What triggers it, e.g. 'document open', 'page 3 open', 'field "email" keystroke', 'link click', 'when the .docx is opened in Word'. */
+	trigger: string;
+	/** Mechanism, e.g. 'JavaScript', 'Launch', 'SubmitForm', 'URI', 'EmbeddedFile', 'RemoteTemplate', 'DDE', 'INCLUDETEXT', 'OLE', 'altChunk', 'Encryption'. */
+	mechanism: string;
+	/** One-sentence plain-language summary, e.g. 'On open, runs JavaScript that sends form data to https://collect.example/x'. */
+	summary: string;
+	/** Targets it touches: URLs, file paths, commands, embedded file names (defanged for display, e.g. hxxps://). */
+	targets: string[];
+	/** Notable behaviours recognized in code, e.g. 'opens URL (app.launchURL)', 'submits form', 'exports embedded file', 'obfuscated (eval/unescape)'. */
+	behaviours: string[];
+	/** Code or command text, display-safe, truncated (max ~4 KB). Null when there is none (e.g. plain embedded file). */
+	code: string | null;
+	codeTruncated: boolean;
+	/** Embedded payload facts when relevant (embedded files / OLE): name, declared type, size, sha256. */
+	payload: { name: string | null; mimeType: string | null; size: number | null; sha256: string | null } | null;
 }
 
 /**

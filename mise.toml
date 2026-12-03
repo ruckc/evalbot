@@ -14,6 +14,10 @@ run = "node packages/integrity/scripts/eval.ts"
 description = "Read-only database health check: schema version, integrity, foreign keys, row counts. Arg: [path/to/evalbot.db]"
 run = "node scripts/db-check.mjs"
 
+[tasks."db:backup"]
+description = "Snapshot the database into data/backups (safe while the app runs). Arg: [label]"
+run = "node scripts/db-backup.mjs"
+
 [tasks.verify]
 description = "Type-check, run all tests, and lint (what must pass before committing)"
 run = ["npm run check", "npm test", "npm run lint"]
