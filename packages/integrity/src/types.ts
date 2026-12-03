@@ -85,7 +85,12 @@ export interface ActiveContentDetail {
 	code: string | null;
 	codeTruncated: boolean;
 	/** Embedded payload facts when relevant (embedded files / OLE): name, declared type, size, sha256. */
-	payload: { name: string | null; mimeType: string | null; size: number | null; sha256: string | null } | null;
+	payload: {
+		name: string | null;
+		mimeType: string | null;
+		size: number | null;
+		sha256: string | null;
+	} | null;
 }
 
 /**
@@ -106,6 +111,11 @@ export interface IntegritySummary {
 	hiddenChars: number;
 	scannedAt: string | null;
 	scannerVersion: string | null;
+	/**
+	 * Filled in by the app: findings a reviewer dismissed / accepted. `findings`, `high`, `warning`,
+	 * `info` and `hiddenChars` then count open (unreviewed) findings only.
+	 */
+	reviewed?: { accepted: number; dismissed: number };
 }
 
 /** Location on a page in PDF user-space units (origin bottom-left), as in DocumentFinding.bbox. */

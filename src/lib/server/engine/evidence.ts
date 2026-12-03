@@ -1,7 +1,10 @@
 // Quote verification: does a judge-cited quote actually appear in the document text?
 import {
+	activeFlags,
 	locateSpan,
 	quoteHitsHidden,
+	withoutAcceptedSegments,
+	type AcceptedFindings,
 	type FlaggedSpan,
 	type ScannedPage
 } from '@evalbot/integrity';
@@ -13,11 +16,14 @@ export interface EvidenceIntegrity {
 	scans: Map<string, ScannedPage[]>;
 	/** Screening-flagged spans per file id (candidate-text offsets). */
 	flagged: Map<string, FlaggedSpan[]>;
+	/** Reviewer-accepted findings per file id: their text counts as visible. */
+	accepted?: Map<string, AcceptedFindings>;
 }
 
 /**
  * Where a (verified or not) evidence quote comes from: 'hidden' when it matches hidden text
  * (quoteHitsHidden), 'flagged' when it lies in a passage flagged by LLM screening, else 'visible'.
+ * Accepted findings count as visible text (their hidden segments and flags are ignored here).
  * Left unset when the cited file was never scanned.
  */
 export function evidenceSource(
@@ -32,8 +38,9 @@ export function evidenceSource(
 	const scan = fileId ? integ.scans.get(fileId) : undefined;
 	if (!fileId || !scan) return undefined;
 	const pageHint = ev.verified ? ev.page : null;
-	if (quoteHitsHidden(ev.quote, scan, pageHint)) return 'hidden';
-	const flags = integ.flagged.get(fileId) ?? [];
+	const accepted = integ.accepted?.get(fileId) ?? null;
+	if (quoteHitsHidden(ev.quote, withoutAcceptedSegments(scan, accepted), pageHint)) return 'hidden';
+	const flags = activeFlags(integ.flagged.get(fileId) ?? [], accepted);
 	const candidates = pageHint != null ? [pageHint] : [...new Set(flags.map((f) => f.page))];
 	for (const page of candidates) {
 		const mine = flags.filter((f) => f.page === page);

@@ -4,6 +4,7 @@
 		Callout,
 		Cluster,
 		EmptyState,
+		Masonry,
 		MenuButton,
 		NumberInput,
 		Page,
@@ -12,7 +13,6 @@
 		SegmentedControl,
 		Select,
 		Spinner,
-		Stack,
 		Stepper,
 		Switch,
 		Table,
@@ -23,8 +23,11 @@
 		dialogs,
 		toasts
 	} from '@ruckc/truss-ui';
+	import type { Snippet } from 'svelte';
 	import InlineName from '#lib/components/InlineName.svelte';
+	import FoldSection from '#lib/components/settings/FoldSection.svelte';
 	import IntegrityPanel from '#lib/components/settings/IntegrityPanel.svelte';
+	import { Fold } from '#lib/components/settings/fold.svelte';
 	import JudgeDialog from '#lib/components/JudgeDialog.svelte';
 	import ModelPicker from '#lib/components/ModelPicker.svelte';
 	import ProviderDialog from '#lib/components/ProviderDialog.svelte';
@@ -592,6 +595,29 @@
 			? (payloadStats.compressedBytes / (savedDiagnostics.maxPayloadMB * 1024 * 1024)) * 100
 			: 0
 	);
+
+	// ---------- folds (remembered per block) ----------
+
+	// Diagnostics is rarely needed: folded by default, its status shown in the header.
+	const diagnosticsFold = new Fold('diagnostics');
+	const decisionsFold = new Fold('captureDecisions');
+	// Links to Settings → Diagnostics (from the Activity request dialog) should land on it open.
+	$effect(() => {
+		if (location.hash === '#diagnostics') diagnosticsFold.open = true;
+	});
+
+	const CAPTURE_LABEL: Record<DiagnosticsSettings['capturePayloads'], string> = {
+		off: 'Capture off',
+		failures: 'Capturing failures',
+		all: 'Capturing all'
+	};
+
+	/** The latest self-test: this page's run, else the newest forced capture since the server started. */
+	const selfTest = $derived.by((): { ok: boolean } | null => {
+		if (stReport) return { ok: stReport.ok };
+		const d = decisions.find((x) => x.forced);
+		return d ? { ok: d.decision === 'stored' } : null;
+	});
 </script>
 
 <Page
@@ -610,650 +636,694 @@
 			{#snippet actions()}<Button icon="refresh" onclick={load}>Retry</Button>{/snippet}
 		</EmptyState>
 	{:else}
-		<!-- One column; two (tables | assistant & grading) once the content is wide (see the
-		     container query in <style>). In one column the order is the same as reading the
-		     two columns left to right. -->
+		<!-- One column; two once the content is wide (min column width 860px: a 1800px viewport
+		     less the page padding and a scrollbar). The panels are packed masonry-style, each into
+		     the currently shortest column, so the columns stay about equally tall whatever the
+		     number of providers/judges or which blocks are folded. The DOM (tab, single-column)
+		     order is the list order below. -->
 		<div class="settings-page">
-			<div class="layout">
-				{#if setupStep < setupSteps.length}
-					<div class="span">
-						<Panel title="Get started">
-							<Stepper steps={setupSteps} current={setupStep} />
-						</Panel>
-					</div>
-				{/if}
-
-				<Stack gap={4}>
-					<Panel
-						title="Providers"
-						subtitle="Connect an LLM service, then choose which of its models judges and the assistant may use"
-					>
-						{#snippet actions()}
-							<Button
-								size="sm"
-								variant="filled"
-								intent="primary"
-								icon="plus"
-								onclick={openNewProvider}
-							>
-								Add provider
-							</Button>
-						{/snippet}
-						{#if providers.length === 0}
-							<EmptyState
-								icon="database"
-								title="No providers yet"
-								description="1. Connect a provider → 2. Choose models → 3. Create judges. Start with Anthropic, OpenAI, Gemini or a local OpenAI-compatible server (Ollama, vLLM, LM Studio)."
-							>
-								{#snippet actions()}
-									<Button variant="filled" intent="primary" icon="plus" onclick={openNewProvider}>
-										Add provider
-									</Button>
-								{/snippet}
-							</EmptyState>
-						{:else}
-							<Table
-								dense
-								hover
-								columns={[
-									'Provider',
-									'Connection',
-									'Models',
-									{ header: 'Parallel', align: 'end', width: '4.5rem' },
-									{ header: 'Judges', align: 'end', width: '4.5rem' },
-									{ header: '', width: '3.5rem' }
-								]}
-							>
-								{#each providers as p (p.id)}
-									<tr>
-										<td class="provider">
-											<InlineName
-												value={p.label}
-												label="Provider label"
-												save={(v: string) => renameProvider(p, v)}
-											/>
-											<Text as="div" size="xs" tone="muted">{kindLabel[p.kind]}</Text>
-											{#if p.kind === 'openai-compatible' && p.structuredOutput && structuredOutputTag[p.structuredOutput]}
-												<Tooltip
-													text={`Structured output: ${structuredOutputOptions.find((o) => o.value === p.structuredOutput)?.label ?? p.structuredOutput}`}
-												>
-													<Tag size="sm" variant="outlined" intent="accent">
-														{structuredOutputTag[p.structuredOutput]}
-													</Tag>
-												</Tooltip>
-											{/if}
-											{#if p.baseUrl}
-												<Text as="div" size="xs" mono tone="muted" wrap="anywhere">
-													{p.baseUrl}
-												</Text>
-											{/if}
-										</td>
-										<td class="connection">
-											<Cluster gap={1} align="center">
-												{#if p.status === 'connected'}
-													<Tag size="sm" intent="success" icon="success">Connected</Tag>
-												{:else if p.status === 'error'}
-													<Tag size="sm" intent="danger" icon="error">Error</Tag>
-												{:else}
-													<Tag size="sm" variant="outlined">Not connected</Tag>
-												{/if}
-												{#if p.hasApiKey}
-													<Tooltip text="API key stored">
-														<Tag size="sm" variant="outlined" icon="key">Key</Tag>
-													</Tooltip>
-												{:else if p.usesEnvKey}
-													<Tooltip text="API key from an environment variable">
-														<Tag size="sm" variant="outlined" intent="primary" icon="key">Env</Tag>
-													</Tooltip>
-												{:else if p.kind !== 'openai-compatible'}
-													<Tag size="sm" intent="warning" icon="warning">No key</Tag>
-												{/if}
-											</Cluster>
-											{#if p.status === 'error'}
-												<Text
-													as="div"
-													size="xs"
-													tone="danger"
-													wrap="anywhere"
-													class="last-error"
-													title={p.lastError ?? 'Connection failed'}
-												>
-													{p.lastError ?? 'Connection failed'}
-												</Text>
-											{/if}
-										</td>
-										<td>
-											{#if p.exposedModels.length === 0}
-												<Tag size="sm" intent={p.availableModels.length ? 'warning' : 'neutral'}>
-													0 of {p.availableModels.length} exposed
-												</Tag>
-											{:else}
-												<Text size="sm">
-													{p.exposedModels.length} of {p.availableModels.length} exposed
-												</Text>
-											{/if}
-										</td>
-										<td class="num">
-											<Tooltip text="Max parallel calls, shared by this provider's judges">
-												<span>{p.maxConcurrency}</span>
-											</Tooltip>
-										</td>
-										<td class="num">{p.judgeCount}</td>
-										<td>
-											<div class="row-menu">
-												{#if connecting[p.id]}<Spinner size={14} label="Connecting" />{/if}
-												<MenuButton
-													label={`Actions for ${p.label}`}
-													icon="more"
-													iconOnly
-													tooltip="Actions"
-													size="sm"
-													variant="minimal"
-													align="end"
-													items={[
-														{
-															label: p.status === 'connected' ? 'Refresh models' : 'Connect',
-															icon: p.status === 'connected' ? 'refresh' : 'zap',
-															disabled: !!connecting[p.id],
-															tooltip: connecting[p.id] ? 'Connecting…' : undefined,
-															onselect: () => void connect(p)
-														},
-														{ label: 'Models', icon: 'layers', onselect: () => openPicker(p) },
-														{ label: 'Edit', icon: 'edit', onselect: () => openEditProvider(p) },
-														{ divider: true },
-														{
-															label: 'Delete',
-															icon: 'trash',
-															danger: true,
-															onselect: () => void removeProvider(p)
-														}
-													]}
-												/>
-											</div>
-										</td>
-									</tr>
-								{/each}
-							</Table>
-						{/if}
-					</Panel>
-
-					<Panel
-						title="Judges"
-						subtitle="Each enabled judge grades every submission × criterion cell"
-					>
-						{#snippet actions()}
-							<Button
-								size="sm"
-								variant="filled"
-								intent="primary"
-								icon="plus"
-								disabled={!hasExposed}
-								disabledReason="Connect a provider and expose at least one model first"
-								onclick={openNewJudge}
-							>
-								Add judge
-							</Button>
-						{/snippet}
-						{#if judges.length === 0}
-							<EmptyState
-								icon="users"
-								title="No judges yet"
-								description={hasExposed
-									? 'Create a judge from one of your exposed models. Using several judges surfaces disagreement on ambiguous criteria.'
-									: 'Judges are built from exposed provider models. Connect a provider and choose its models first.'}
-							>
-								{#snippet actions()}
-									<Button
-										variant="filled"
-										intent="primary"
-										icon="plus"
-										disabled={!hasExposed}
-										disabledReason="Connect a provider and expose at least one model first"
-										onclick={openNewJudge}
-									>
-										Add judge
-									</Button>
-								{/snippet}
-							</EmptyState>
-						{:else}
-							<Table
-								dense
-								hover
-								columns={[
-									{ header: 'Enabled', width: '4.5rem' },
-									'Label',
-									'Provider / model',
-									'Persona',
-									{ header: 'Temp', align: 'end', width: '3.5rem' },
-									{ header: '', width: '3.5rem' }
-								]}
-							>
-								{#each judges as j (j.id)}
-									{@const p = providerById.get(j.providerId)}
-									{@const mname = modelName(p, j.model)}
-									<tr>
-										<td>
-											<Switch
-												checked={j.enabled}
-												aria-label={`Enable ${j.label}`}
-												onchange={(v) => toggle(j, v)}
-											/>
-										</td>
-										<td>
-											<InlineName
-												value={j.label}
-												label="Judge label"
-												save={(v: string) => renameJudge(j, v)}
-											/>
-										</td>
-										<td class="model">
-											<Text as="div" size="sm">{j.providerLabel}</Text>
-											{#if mname === j.model}
-												<Text as="div" size="xs" mono tone="muted" wrap="anywhere">{j.model}</Text>
-											{:else}
-												<!-- The display name usually embeds the id; the exact id is in the tip. -->
-												<Tooltip text={`Model id: ${j.model}`}>
-													<Text as="div" size="xs" mono tone="muted" wrap="anywhere">{mname}</Text>
-												</Tooltip>
-											{/if}
-										</td>
-										<td>
-											<Cluster gap={1} align="center">
-												{#if j.persona?.role}
-													<Tooltip text={j.persona.role}>
-														<Text size="sm">{personaName(j.persona)}</Text>
-													</Tooltip>
-												{:else}
-													<Text size="sm">{personaName(j.persona)}</Text>
-												{/if}
-												{#if j.persona}
-													<Tag size="sm" variant="outlined" intent={stanceIntent[j.persona.stance]}>
-														{stanceLabel(j.persona.stance)}
-													</Tag>
-												{/if}
-											</Cluster>
-										</td>
-										<td class="num">{j.temperature}</td>
-										<td>
-											<div class="row-menu">
-												{#if duplicating[j.id]}<Spinner size={14} label="Duplicating" />{/if}
-												<MenuButton
-													label={`Actions for ${j.label}`}
-													icon="more"
-													iconOnly
-													tooltip="Actions"
-													size="sm"
-													variant="minimal"
-													align="end"
-													items={[
-														{ label: 'Edit', icon: 'edit', onselect: () => openEditJudge(j) },
-														{
-															label: 'Duplicate',
-															icon: 'copy',
-															description: 'e.g. to add another persona on the same model',
-															disabled: !!duplicating[j.id],
-															onselect: () => void duplicate(j)
-														},
-														{ divider: true },
-														{
-															label: 'Delete',
-															icon: 'trash',
-															danger: true,
-															onselect: () => void removeJudge(j)
-														}
-													]}
-												/>
-											</div>
-										</td>
-									</tr>
-								{/each}
-							</Table>
-						{/if}
-					</Panel>
-				</Stack>
-
-				<Stack gap={4}>
-					<div id="assistant">
-						<Panel title="Assistant" subtitle="The model behind the rubric refinement chat">
-							{#snippet actions()}
-								{#if assistantConfigured}
-									<Tag size="sm" intent="success" icon="success">Configured</Tag>
-								{:else}
-									<Tag size="sm" intent="warning" icon="warning">Not configured</Tag>
-								{/if}
-							{/snippet}
-							<div class="form">
-								{#if !hasExposed}
-									<Callout intent="neutral">
-										Connect a provider and expose at least one model to choose the assistant.
-									</Callout>
-								{/if}
-								<div class="row model-row">
-									<Select
-										label="Provider"
-										placeholder="Choose a provider"
-										options={assistantProviderOptions}
-										bind:value={aProviderId}
-										onchange={onAssistantProvider}
-										disabled={assistantProviderOptions.length === 0}
-									/>
-									<Select
-										label="Model"
-										placeholder={aProvider ? 'Choose a model' : 'Choose a provider first'}
-										options={assistantModelOptions}
-										bind:value={aModel}
-										disabled={!aProvider}
-										searchable={assistantModelOptions.length > 8}
-									/>
-									<NumberInput
-										label="Temperature"
-										bind:value={aTemperature}
-										min={0}
-										max={1}
-										step={0.1}
-									/>
-								</div>
-
-								<div class="prompt-head">
-									<Select
-										label="Prompt preset"
-										options={presetOptions}
-										bind:value={presetChoice}
-										onchange={choosePreset}
-										fieldClass="preset"
-									/>
-									<Cluster gap={2} align="center">
-										{#if promptCustomized}
-											<Tag size="sm" variant="outlined" intent="primary" icon="edit">
-												{basePreset ? `Custom (based on ${basePreset.name})` : 'Custom'}
-											</Tag>
-											<Button size="sm" variant="minimal" icon="refresh" onclick={resetPrompt}>
-												Reset to preset
-											</Button>
-										{/if}
-									</Cluster>
-								</div>
-								<Textarea
-									label="System prompt"
-									bind:value={aPrompt}
-									mono
-									autosize
-									minRows={10}
-									maxRows={22}
-								/>
-								<Text size="xs" tone="muted">
-									EvalBot always adds fixed safety rules first (edits are only proposed, never
-									auto-applied; document text is treated as untrusted). Used for the refinement
-									chat; compiling measures uses a fixed prompt.
-								</Text>
-								<Cluster gap={3} align="center">
-									<Button
-										variant="filled"
-										intent="primary"
-										icon="save"
-										disabled={!assistantDirty}
-										loading={savingAssistant}
-										onclick={saveAssistant}
-									>
-										Save assistant
-									</Button>
-									{#if assistantDirty}
-										<Text size="sm" tone="muted">Unsaved changes</Text>
-									{/if}
-								</Cluster>
-							</div>
-						</Panel>
-					</div>
-
-					<Panel title="Grading" subtitle="Applies to every rubric">
-						<div class="form">
-							<div class="row">
-								<NumberInput
-									label="Global concurrency"
-									bind:value={globalConcurrency}
-									min={1}
-									max={64}
-									step={1}
-									hint="Max grading calls in flight across all judges"
-								/>
-								<NumberInput
-									label="Disagreement threshold"
-									bind:value={disagreementThreshold}
-									min={0}
-									max={1}
-									step={0.05}
-									hint="Std-dev of normalized (0–1) scores above which judges are flagged"
-								/>
-							</div>
-							<div>
-								<Button
-									variant="filled"
-									intent="primary"
-									icon="save"
-									disabled={!settingsDirty}
-									loading={savingSettings}
-									onclick={saveSettings}
-								>
-									Save grading settings
-								</Button>
-							</div>
-						</div>
-					</Panel>
-
-					<div id="integrity">
-						<IntegrityPanel {providers} {settings} onsaved={(s: AppSettings) => (settings = s)} />
-					</div>
-
-					<div id="diagnostics">
-						<Panel
-							title="Diagnostics"
-							subtitle="Capture raw HTTP requests and responses of LLM calls for debugging (Activity tab)"
-						>
-							<div class="form">
-								<SegmentedControl
-									label="Capture raw exchanges"
-									options={[
-										{ value: 'off', label: 'Off' },
-										{ value: 'failures', label: 'Failures only' },
-										{ value: 'all', label: 'All requests' }
-									]}
-									bind:value={dCapture}
-								/>
-								<Text size="sm" tone="muted">{CAPTURE_HINT[dCapture]}</Text>
-								<div class="cap">
-									<NumberInput
-										label="Storage cap (MB)"
-										bind:value={dMaxMB}
-										min={10}
-										max={10000}
-										step={10}
-										hint="Compressed size; the oldest captures are pruned first"
-									/>
-								</div>
-								<div class="usage">
-									{#if payloadStats}
-										<Text size="sm">
-											{bytes(payloadStats.compressedBytes)} in {payloadStats.requests}
-											request{payloadStats.requests === 1 ? '' : 's'}
-											<Text as="span" size="sm" tone="muted">
-												({payloadStats.count} exchange{payloadStats.count === 1 ? '' : 's'}, cap
-												{savedDiagnostics.maxPayloadMB} MB)
-											</Text>
-										</Text>
-										<ProgressBar
-											role="meter"
-											size="sm"
-											value={Math.min(100, usagePercent)}
-											intent={usagePercent > 90 ? 'warning' : 'primary'}
-											label="Captured payload storage"
-											valueText={`${bytes(payloadStats.compressedBytes)} of ${savedDiagnostics.maxPayloadMB} MB`}
-										/>
-									{:else if statsError}
-										<Text size="sm" tone="danger">Could not read storage usage: {statsError}</Text>
-									{:else}
-										<Spinner size={16} label="Loading storage usage" />
-									{/if}
-								</div>
-								<Text size="xs" tone="muted">
-									Captured bodies include the submission text sent to the model. They stay in
-									EvalBot's local database and are never sent anywhere; credential headers (API
-									keys, authorization) are never stored.
-								</Text>
-								<Cluster gap={3} align="center">
-									<Button
-										variant="filled"
-										intent="primary"
-										icon="save"
-										disabled={!diagnosticsDirty}
-										loading={savingDiagnostics}
-										onclick={saveDiagnostics}
-									>
-										Save diagnostics
-									</Button>
-									<Button
-										variant="outlined"
-										intent="danger"
-										icon="trash"
-										loading={purging}
-										disabled={!payloadStats?.count}
-										disabledReason="Nothing captured"
-										onclick={purgePayloads}
-									>
-										Purge captured payloads
-									</Button>
-									{#if diagnosticsDirty}
-										<Text size="sm" tone="muted">Unsaved changes</Text>
-									{/if}
-								</Cluster>
-
-								<div class="selftest">
-									<Text><strong>Capture self-test</strong></Text>
-									<Text size="sm" tone="muted">
-										Sends one tiny request to the provider (its first exposed model) through the
-										same path as grading, with capture forced on for that request only, and reports
-										what the capture layer saw. The saved mode is not changed.
-									</Text>
-									<div class="selftest-row">
-										<Select
-											label="Provider"
-											placeholder={providers.length ? 'Choose a provider' : 'No providers yet'}
-											options={selfTestProviderOptions}
-											bind:value={stProviderId}
-											disabled={providers.length === 0}
-										/>
-										<Button
-											variant="outlined"
-											intent="primary"
-											icon="play"
-											loading={stRunning}
-											disabled={!stProviderId}
-											disabledReason="Choose a provider"
-											onclick={runSelfTest}
-										>
-											Run self-test
-										</Button>
-									</div>
-									{#if stReport}
-										<Callout
-											intent={stReport.ok ? 'success' : 'warning'}
-											title={stReport.ok
-												? 'Capture works: payloads were stored'
-												: 'Capture did not store payloads'}
-										>
-											<ol class="steps">
-												{#each stReport.steps as st, i (i)}
-													<li class:bad={!st.ok}>
-														<span class="mark" aria-label={st.ok ? 'passed' : 'failed'}>
-															{st.ok ? '✓' : '✗'}
-														</span>
-														<span><strong>{st.name}</strong> — {st.detail}</span>
-													</li>
-												{/each}
-											</ol>
-											{#if stReport.requestId}
-												<!-- eslint-disable svelte/no-navigation-without-resolve -- resolved path + query -->
-												<a
-													href={`${resolve('/activity')}?request=${encodeURIComponent(stReport.requestId)}`}
-												>
-													Open the request in Activity
-												</a>
-												<!-- eslint-enable svelte/no-navigation-without-resolve -->
-											{/if}
-										</Callout>
-									{/if}
-								</div>
-
-								<div class="decisions">
-									<Cluster gap={2} align="center">
-										<Text><strong>Recent capture decisions</strong></Text>
-										<Button variant="minimal" size="sm" icon="refresh" onclick={loadDecisions}>
-											Refresh
-										</Button>
-									</Cluster>
-									<Text size="sm" tone="muted">
-										Why each recent request's payloads were or were not stored (kept in memory, last
-										200; cleared on restart).
-									</Text>
-									{#if decisionsError}
-										<Text size="sm" tone="danger">{decisionsError}</Text>
-									{:else if decisions.length === 0}
-										<Text size="sm" tone="muted">No LLM requests since the server started.</Text>
-									{:else}
-										<Table
-											dense
-											columns={[
-												'Time',
-												'Purpose',
-												'Provider · model',
-												'Mode',
-												{ header: 'Exch.', align: 'end', width: '3.5rem' },
-												'Decision',
-												'Reason',
-												{ header: '', width: '4rem' }
-											]}
-										>
-											{#each decisions as d (d.requestId)}
-												{@const tag = DECISION_TAG[d.decision]}
-												<tr>
-													<td class="nowrap">{timeOf(d.at)}</td>
-													<td class="nowrap">{purposeLabel(d.purpose)}</td>
-													<td>{d.providerLabel}{d.model ? ` · ${d.model}` : ''}</td>
-													<td class="nowrap">
-														{d.forced
-															? 'forced'
-															: d.modeAtStart === d.modeAtFinish
-																? d.modeAtStart
-																: `${d.modeAtStart} → ${d.modeAtFinish}`}
-													</td>
-													<td class="num">{d.exchangesObserved}</td>
-													<td><Tag size="sm" intent={tag.intent}>{tag.label}</Tag></td>
-													<td class="reason">
-														<Tooltip text={d.reason}>
-															<span class="truncate">{d.reason}</span>
-														</Tooltip>
-													</td>
-													<td>
-														<!-- eslint-disable svelte/no-navigation-without-resolve -- resolved path + query -->
-														<a
-															href={`${resolve('/activity')}?request=${encodeURIComponent(d.requestId)}`}
-														>
-															Open
-														</a>
-														<!-- eslint-enable svelte/no-navigation-without-resolve -->
-													</td>
-												</tr>
-											{/each}
-										</Table>
-									{/if}
-								</div>
-							</div>
-						</Panel>
-					</div>
-				</Stack>
-			</div>
+			{#if setupStep < setupSteps.length}
+				<Panel title="Get started">
+					<Stepper steps={setupSteps} current={setupStep} />
+				</Panel>
+			{/if}
+			<Masonry
+				items={[
+					providersPanel,
+					judgesPanel,
+					assistantPanel,
+					gradingPanel,
+					integrityPanel,
+					diagnosticsPanel
+				]}
+				item={panelItem}
+				minColumnWidth={860}
+				gap={4}
+				aria-label="Settings"
+			/>
 		</div>
 	{/if}
 </Page>
+
+{#snippet panelItem(panel: Snippet)}
+	{@render panel()}
+{/snippet}
+
+{#snippet providersPanel()}
+	<Panel
+		title="Providers"
+		subtitle="Connect an LLM service, then choose which of its models judges and the assistant may use"
+	>
+		{#snippet actions()}
+			<Button size="sm" variant="filled" intent="primary" icon="plus" onclick={openNewProvider}>
+				Add provider
+			</Button>
+		{/snippet}
+		{#if providers.length === 0}
+			<EmptyState
+				icon="database"
+				title="No providers yet"
+				description="1. Connect a provider → 2. Choose models → 3. Create judges. Start with Anthropic, OpenAI, Gemini or a local OpenAI-compatible server (Ollama, vLLM, LM Studio)."
+			>
+				{#snippet actions()}
+					<Button variant="filled" intent="primary" icon="plus" onclick={openNewProvider}>
+						Add provider
+					</Button>
+				{/snippet}
+			</EmptyState>
+		{:else}
+			<Table
+				dense
+				hover
+				columns={[
+					'Provider',
+					'Connection',
+					'Models',
+					{ header: 'Parallel', align: 'end', width: '4.5rem' },
+					{ header: 'Judges', align: 'end', width: '4.5rem' },
+					{ header: '', width: '3.5rem' }
+				]}
+			>
+				{#each providers as p (p.id)}
+					<tr>
+						<td class="provider">
+							<InlineName
+								value={p.label}
+								label="Provider label"
+								save={(v: string) => renameProvider(p, v)}
+							/>
+							<Text as="div" size="xs" tone="muted">{kindLabel[p.kind]}</Text>
+							{#if p.kind === 'openai-compatible' && p.structuredOutput && structuredOutputTag[p.structuredOutput]}
+								<Tooltip
+									text={`Structured output: ${structuredOutputOptions.find((o) => o.value === p.structuredOutput)?.label ?? p.structuredOutput}`}
+								>
+									<Tag size="sm" variant="outlined" intent="accent">
+										{structuredOutputTag[p.structuredOutput]}
+									</Tag>
+								</Tooltip>
+							{/if}
+							{#if p.baseUrl}
+								<Text as="div" size="xs" mono tone="muted" wrap="anywhere">
+									{p.baseUrl}
+								</Text>
+							{/if}
+						</td>
+						<td class="connection">
+							<Cluster gap={1} align="center">
+								{#if p.status === 'connected'}
+									<Tag size="sm" intent="success" icon="success">Connected</Tag>
+								{:else if p.status === 'error'}
+									<Tag size="sm" intent="danger" icon="error">Error</Tag>
+								{:else}
+									<Tag size="sm" variant="outlined">Not connected</Tag>
+								{/if}
+								{#if p.hasApiKey}
+									<Tooltip text="API key stored">
+										<Tag size="sm" variant="outlined" icon="key">Key</Tag>
+									</Tooltip>
+								{:else if p.usesEnvKey}
+									<Tooltip text="API key from an environment variable">
+										<Tag size="sm" variant="outlined" intent="primary" icon="key">Env</Tag>
+									</Tooltip>
+								{:else if p.kind !== 'openai-compatible'}
+									<Tag size="sm" intent="warning" icon="warning">No key</Tag>
+								{/if}
+							</Cluster>
+							{#if p.status === 'error'}
+								<Text
+									as="div"
+									size="xs"
+									tone="danger"
+									wrap="anywhere"
+									class="last-error"
+									title={p.lastError ?? 'Connection failed'}
+								>
+									{p.lastError ?? 'Connection failed'}
+								</Text>
+							{/if}
+						</td>
+						<td>
+							{#if p.exposedModels.length === 0}
+								<Tag size="sm" intent={p.availableModels.length ? 'warning' : 'neutral'}>
+									0 of {p.availableModels.length} exposed
+								</Tag>
+							{:else}
+								<Text size="sm">
+									{p.exposedModels.length} of {p.availableModels.length} exposed
+								</Text>
+							{/if}
+						</td>
+						<td class="num">
+							<Tooltip text="Max parallel calls, shared by this provider's judges">
+								<span>{p.maxConcurrency}</span>
+							</Tooltip>
+						</td>
+						<td class="num">{p.judgeCount}</td>
+						<td>
+							<div class="row-menu">
+								{#if connecting[p.id]}<Spinner size={14} label="Connecting" />{/if}
+								<MenuButton
+									label={`Actions for ${p.label}`}
+									icon="more"
+									iconOnly
+									tooltip="Actions"
+									size="sm"
+									variant="minimal"
+									align="end"
+									items={[
+										{
+											label: p.status === 'connected' ? 'Refresh models' : 'Connect',
+											icon: p.status === 'connected' ? 'refresh' : 'zap',
+											disabled: !!connecting[p.id],
+											tooltip: connecting[p.id] ? 'Connecting…' : undefined,
+											onselect: () => void connect(p)
+										},
+										{ label: 'Models', icon: 'layers', onselect: () => openPicker(p) },
+										{ label: 'Edit', icon: 'edit', onselect: () => openEditProvider(p) },
+										{ divider: true },
+										{
+											label: 'Delete',
+											icon: 'trash',
+											danger: true,
+											onselect: () => void removeProvider(p)
+										}
+									]}
+								/>
+							</div>
+						</td>
+					</tr>
+				{/each}
+			</Table>
+		{/if}
+	</Panel>
+{/snippet}
+
+{#snippet judgesPanel()}
+	<Panel title="Judges" subtitle="Each enabled judge grades every submission × criterion cell">
+		{#snippet actions()}
+			<Button
+				size="sm"
+				variant="filled"
+				intent="primary"
+				icon="plus"
+				disabled={!hasExposed}
+				disabledReason="Connect a provider and expose at least one model first"
+				onclick={openNewJudge}
+			>
+				Add judge
+			</Button>
+		{/snippet}
+		{#if judges.length === 0}
+			<EmptyState
+				icon="users"
+				title="No judges yet"
+				description={hasExposed
+					? 'Create a judge from one of your exposed models. Using several judges surfaces disagreement on ambiguous criteria.'
+					: 'Judges are built from exposed provider models. Connect a provider and choose its models first.'}
+			>
+				{#snippet actions()}
+					<Button
+						variant="filled"
+						intent="primary"
+						icon="plus"
+						disabled={!hasExposed}
+						disabledReason="Connect a provider and expose at least one model first"
+						onclick={openNewJudge}
+					>
+						Add judge
+					</Button>
+				{/snippet}
+			</EmptyState>
+		{:else}
+			<Table
+				dense
+				hover
+				columns={[
+					{ header: 'Enabled', width: '4.5rem' },
+					'Label',
+					'Provider / model',
+					'Persona',
+					{ header: 'Temp', align: 'end', width: '3.5rem' },
+					{ header: '', width: '3.5rem' }
+				]}
+			>
+				{#each judges as j (j.id)}
+					{@const p = providerById.get(j.providerId)}
+					{@const mname = modelName(p, j.model)}
+					<tr>
+						<td>
+							<Switch
+								checked={j.enabled}
+								aria-label={`Enable ${j.label}`}
+								onchange={(v) => toggle(j, v)}
+							/>
+						</td>
+						<td>
+							<InlineName
+								value={j.label}
+								label="Judge label"
+								save={(v: string) => renameJudge(j, v)}
+							/>
+						</td>
+						<td class="model">
+							<Text as="div" size="sm">{j.providerLabel}</Text>
+							{#if mname === j.model}
+								<Text as="div" size="xs" mono tone="muted" wrap="anywhere">{j.model}</Text>
+							{:else}
+								<!-- The display name usually embeds the id; the exact id is in the tip. -->
+								<Tooltip text={`Model id: ${j.model}`}>
+									<Text as="div" size="xs" mono tone="muted" wrap="anywhere">{mname}</Text>
+								</Tooltip>
+							{/if}
+						</td>
+						<td>
+							<Cluster gap={1} align="center">
+								{#if j.persona?.role}
+									<Tooltip text={j.persona.role}>
+										<Text size="sm">{personaName(j.persona)}</Text>
+									</Tooltip>
+								{:else}
+									<Text size="sm">{personaName(j.persona)}</Text>
+								{/if}
+								{#if j.persona}
+									<Tag size="sm" variant="outlined" intent={stanceIntent[j.persona.stance]}>
+										{stanceLabel(j.persona.stance)}
+									</Tag>
+								{/if}
+							</Cluster>
+						</td>
+						<td class="num">{j.temperature}</td>
+						<td>
+							<div class="row-menu">
+								{#if duplicating[j.id]}<Spinner size={14} label="Duplicating" />{/if}
+								<MenuButton
+									label={`Actions for ${j.label}`}
+									icon="more"
+									iconOnly
+									tooltip="Actions"
+									size="sm"
+									variant="minimal"
+									align="end"
+									items={[
+										{ label: 'Edit', icon: 'edit', onselect: () => openEditJudge(j) },
+										{
+											label: 'Duplicate',
+											icon: 'copy',
+											description: 'e.g. to add another persona on the same model',
+											disabled: !!duplicating[j.id],
+											onselect: () => void duplicate(j)
+										},
+										{ divider: true },
+										{
+											label: 'Delete',
+											icon: 'trash',
+											danger: true,
+											onselect: () => void removeJudge(j)
+										}
+									]}
+								/>
+							</div>
+						</td>
+					</tr>
+				{/each}
+			</Table>
+		{/if}
+	</Panel>
+{/snippet}
+
+{#snippet assistantPanel()}
+	<div id="assistant">
+		<Panel title="Assistant" subtitle="The model behind the rubric refinement chat">
+			{#snippet actions()}
+				{#if assistantConfigured}
+					<Tag size="sm" intent="success" icon="success">Configured</Tag>
+				{:else}
+					<Tag size="sm" intent="warning" icon="warning">Not configured</Tag>
+				{/if}
+			{/snippet}
+			<div class="form">
+				{#if !hasExposed}
+					<Callout intent="neutral">
+						Connect a provider and expose at least one model to choose the assistant.
+					</Callout>
+				{/if}
+				<div class="row model-row">
+					<Select
+						label="Provider"
+						placeholder="Choose a provider"
+						options={assistantProviderOptions}
+						bind:value={aProviderId}
+						onchange={onAssistantProvider}
+						disabled={assistantProviderOptions.length === 0}
+					/>
+					<Select
+						label="Model"
+						placeholder={aProvider ? 'Choose a model' : 'Choose a provider first'}
+						options={assistantModelOptions}
+						bind:value={aModel}
+						disabled={!aProvider}
+						searchable={assistantModelOptions.length > 8}
+					/>
+					<NumberInput label="Temperature" bind:value={aTemperature} min={0} max={1} step={0.1} />
+				</div>
+
+				<div class="prompt-head">
+					<Select
+						label="Prompt preset"
+						options={presetOptions}
+						bind:value={presetChoice}
+						onchange={choosePreset}
+						fieldClass="preset"
+					/>
+					<Cluster gap={2} align="center">
+						{#if promptCustomized}
+							<Tag size="sm" variant="outlined" intent="primary" icon="edit">
+								{basePreset ? `Custom (based on ${basePreset.name})` : 'Custom'}
+							</Tag>
+							<Button size="sm" variant="minimal" icon="refresh" onclick={resetPrompt}>
+								Reset to preset
+							</Button>
+						{/if}
+					</Cluster>
+				</div>
+				<Textarea
+					label="System prompt"
+					bind:value={aPrompt}
+					mono
+					autosize
+					minRows={10}
+					maxRows={22}
+				/>
+				<Text size="xs" tone="muted">
+					EvalBot always adds fixed safety rules first (edits are only proposed, never auto-applied;
+					document text is treated as untrusted). Used for the refinement chat; compiling measures
+					uses a fixed prompt.
+				</Text>
+				<Cluster gap={3} align="center">
+					<Button
+						variant="filled"
+						intent="primary"
+						icon="save"
+						disabled={!assistantDirty}
+						loading={savingAssistant}
+						onclick={saveAssistant}
+					>
+						Save assistant
+					</Button>
+					{#if assistantDirty}
+						<Text size="sm" tone="muted">Unsaved changes</Text>
+					{/if}
+				</Cluster>
+			</div>
+		</Panel>
+	</div>
+{/snippet}
+
+{#snippet gradingPanel()}
+	<Panel title="Grading" subtitle="Applies to every rubric">
+		<div class="form">
+			<div class="row">
+				<NumberInput
+					label="Global concurrency"
+					bind:value={globalConcurrency}
+					min={1}
+					max={64}
+					step={1}
+					hint="Max grading calls in flight across all judges"
+				/>
+				<NumberInput
+					label="Disagreement threshold"
+					bind:value={disagreementThreshold}
+					min={0}
+					max={1}
+					step={0.05}
+					hint="Std-dev of normalized (0–1) scores above which judges are flagged"
+				/>
+			</div>
+			<div>
+				<Button
+					variant="filled"
+					intent="primary"
+					icon="save"
+					disabled={!settingsDirty}
+					loading={savingSettings}
+					onclick={saveSettings}
+				>
+					Save grading settings
+				</Button>
+			</div>
+		</div>
+	</Panel>
+{/snippet}
+
+{#snippet integrityPanel()}
+	<div id="integrity">
+		<IntegrityPanel {providers} {settings} onsaved={(s: AppSettings) => (settings = s)} />
+	</div>
+{/snippet}
+
+{#snippet diagnosticsPanel()}
+	<div id="diagnostics">
+		<Panel
+			title="Diagnostics"
+			subtitle="Capture raw HTTP requests and responses of LLM calls for debugging (Activity tab)"
+			collapsible
+			bind:open={diagnosticsFold.open}
+		>
+			{#snippet actions()}
+				<Cluster gap={1} align="center">
+					<Tag
+						size="sm"
+						variant="outlined"
+						intent={savedDiagnostics.capturePayloads === 'off' ? 'neutral' : 'primary'}
+					>
+						{CAPTURE_LABEL[savedDiagnostics.capturePayloads]}
+					</Tag>
+					{#if selfTest}
+						<Tag
+							size="sm"
+							intent={selfTest.ok ? 'success' : 'warning'}
+							icon={selfTest.ok ? 'success' : 'warning'}
+						>
+							{selfTest.ok ? 'Self-test passed' : 'Self-test failed'}
+						</Tag>
+					{:else}
+						<Tag size="sm" variant="outlined">Self-test not run</Tag>
+					{/if}
+				</Cluster>
+			{/snippet}
+			<div class="form">
+				<SegmentedControl
+					label="Capture raw exchanges"
+					options={[
+						{ value: 'off', label: 'Off' },
+						{ value: 'failures', label: 'Failures only' },
+						{ value: 'all', label: 'All requests' }
+					]}
+					bind:value={dCapture}
+				/>
+				<Text size="sm" tone="muted">{CAPTURE_HINT[dCapture]}</Text>
+				<div class="cap">
+					<NumberInput
+						label="Storage cap (MB)"
+						bind:value={dMaxMB}
+						min={10}
+						max={10000}
+						step={10}
+						hint="Compressed size; the oldest captures are pruned first"
+					/>
+				</div>
+				<div class="usage">
+					{#if payloadStats}
+						<Text size="sm">
+							{bytes(payloadStats.compressedBytes)} in {payloadStats.requests}
+							request{payloadStats.requests === 1 ? '' : 's'}
+							<Text as="span" size="sm" tone="muted">
+								({payloadStats.count} exchange{payloadStats.count === 1 ? '' : 's'}, cap
+								{savedDiagnostics.maxPayloadMB} MB)
+							</Text>
+						</Text>
+						<ProgressBar
+							role="meter"
+							size="sm"
+							value={Math.min(100, usagePercent)}
+							intent={usagePercent > 90 ? 'warning' : 'primary'}
+							label="Captured payload storage"
+							valueText={`${bytes(payloadStats.compressedBytes)} of ${savedDiagnostics.maxPayloadMB} MB`}
+						/>
+					{:else if statsError}
+						<Text size="sm" tone="danger">Could not read storage usage: {statsError}</Text>
+					{:else}
+						<Spinner size={16} label="Loading storage usage" />
+					{/if}
+				</div>
+				<Text size="xs" tone="muted">
+					Captured bodies include the submission text sent to the model. They stay in EvalBot's
+					local database and are never sent anywhere; credential headers (API keys, authorization)
+					are never stored.
+				</Text>
+				<Cluster gap={3} align="center">
+					<Button
+						variant="filled"
+						intent="primary"
+						icon="save"
+						disabled={!diagnosticsDirty}
+						loading={savingDiagnostics}
+						onclick={saveDiagnostics}
+					>
+						Save diagnostics
+					</Button>
+					<Button
+						variant="outlined"
+						intent="danger"
+						icon="trash"
+						loading={purging}
+						disabled={!payloadStats?.count}
+						disabledReason="Nothing captured"
+						onclick={purgePayloads}
+					>
+						Purge captured payloads
+					</Button>
+					{#if diagnosticsDirty}
+						<Text size="sm" tone="muted">Unsaved changes</Text>
+					{/if}
+				</Cluster>
+
+				<div class="selftest">
+					<Text><strong>Capture self-test</strong></Text>
+					<Text size="sm" tone="muted">
+						Sends one tiny request to the provider (its first exposed model) through the same path
+						as grading, with capture forced on for that request only, and reports what the capture
+						layer saw. The saved mode is not changed.
+					</Text>
+					<div class="selftest-row">
+						<Select
+							label="Provider"
+							placeholder={providers.length ? 'Choose a provider' : 'No providers yet'}
+							options={selfTestProviderOptions}
+							bind:value={stProviderId}
+							disabled={providers.length === 0}
+						/>
+						<Button
+							variant="outlined"
+							intent="primary"
+							icon="play"
+							loading={stRunning}
+							disabled={!stProviderId}
+							disabledReason="Choose a provider"
+							onclick={runSelfTest}
+						>
+							Run self-test
+						</Button>
+					</div>
+					{#if stReport}
+						<Callout
+							intent={stReport.ok ? 'success' : 'warning'}
+							title={stReport.ok
+								? 'Capture works: payloads were stored'
+								: 'Capture did not store payloads'}
+						>
+							<ol class="steps">
+								{#each stReport.steps as st, i (i)}
+									<li class:bad={!st.ok}>
+										<span class="mark" aria-label={st.ok ? 'passed' : 'failed'}>
+											{st.ok ? '✓' : '✗'}
+										</span>
+										<span><strong>{st.name}</strong> — {st.detail}</span>
+									</li>
+								{/each}
+							</ol>
+							{#if stReport.requestId}
+								<!-- eslint-disable svelte/no-navigation-without-resolve -- resolved path + query -->
+								<a
+									href={`${resolve('/activity')}?request=${encodeURIComponent(stReport.requestId)}`}
+								>
+									Open the request in Activity
+								</a>
+								<!-- eslint-enable svelte/no-navigation-without-resolve -->
+							{/if}
+						</Callout>
+					{/if}
+				</div>
+
+				<FoldSection fold={decisionsFold} divided>
+					{#snippet summary()}
+						<Text><strong>Recent capture decisions</strong></Text>
+						{#if decisionsError}
+							<Tag size="sm" intent="danger">Could not load</Tag>
+						{:else if decisions.length === 0}
+							<Text size="sm" tone="muted">none yet</Text>
+						{:else}
+							{@const latest = DECISION_TAG[decisions[0].decision]}
+							<Text size="sm" tone="muted">
+								{decisions.length} shown · latest {timeOf(decisions[0].at)}
+							</Text>
+							<Tag size="sm" intent={latest.intent}>{latest.label}</Tag>
+						{/if}
+					{/snippet}
+					<Cluster gap={2} align="center">
+						<Text size="sm" tone="muted">
+							Why each recent request's payloads were or were not stored (kept in memory, last 200;
+							cleared on restart).
+						</Text>
+						<Button variant="minimal" size="sm" icon="refresh" onclick={loadDecisions}>
+							Refresh
+						</Button>
+					</Cluster>
+					{#if decisionsError}
+						<Text size="sm" tone="danger">{decisionsError}</Text>
+					{:else if decisions.length === 0}
+						<Text size="sm" tone="muted">No LLM requests since the server started.</Text>
+					{:else}
+						<Table
+							dense
+							columns={[
+								'Time',
+								'Purpose',
+								'Provider · model',
+								'Mode',
+								{ header: 'Exch.', align: 'end', width: '3.5rem' },
+								'Decision',
+								'Reason',
+								{ header: '', width: '4rem' }
+							]}
+						>
+							{#each decisions as d (d.requestId)}
+								{@const tag = DECISION_TAG[d.decision]}
+								<tr>
+									<td class="nowrap">{timeOf(d.at)}</td>
+									<td class="nowrap">{purposeLabel(d.purpose)}</td>
+									<td>{d.providerLabel}{d.model ? ` · ${d.model}` : ''}</td>
+									<td class="nowrap">
+										{d.forced
+											? 'forced'
+											: d.modeAtStart === d.modeAtFinish
+												? d.modeAtStart
+												: `${d.modeAtStart} → ${d.modeAtFinish}`}
+									</td>
+									<td class="num">{d.exchangesObserved}</td>
+									<td><Tag size="sm" intent={tag.intent}>{tag.label}</Tag></td>
+									<td class="reason">
+										<Tooltip text={d.reason}>
+											<span class="truncate">{d.reason}</span>
+										</Tooltip>
+									</td>
+									<td>
+										<!-- eslint-disable svelte/no-navigation-without-resolve -- resolved path + query -->
+										<a href={`${resolve('/activity')}?request=${encodeURIComponent(d.requestId)}`}>
+											Open
+										</a>
+										<!-- eslint-enable svelte/no-navigation-without-resolve -->
+									</td>
+								</tr>
+							{/each}
+						</Table>
+					{/if}
+				</FoldSection>
+			</div>
+		</Panel>
+	</div>
+{/snippet}
 
 <ProviderDialog
 	bind:open={providerDialogOpen}
@@ -1264,27 +1334,13 @@
 <JudgeDialog bind:open={judgeDialogOpen} judge={editingJudge} {providers} onsaved={onJudgeSaved} />
 
 <style>
-	/* The query container: the page body's content box, capped so rows stay readable on very wide
-	   screens (left-aligned under the page title). */
+	/* Capped so rows stay readable on very wide screens (left-aligned under the page title); at most
+	   two masonry columns fit in it. */
 	.settings-page {
-		container: settings / inline-size;
-		max-width: 2400px;
-	}
-	.layout {
-		display: grid;
-		grid-template-columns: minmax(0, 1fr);
+		display: flex;
+		flex-direction: column;
 		gap: var(--tr-space-4);
-		align-items: start;
-	}
-	/* Wide breakpoint — "settings-wide": a 1800px viewport less the page padding (and a scrollbar).
-	   Tables (providers, judges) take the larger column; assistant & grading sit beside them. */
-	@container settings (min-width: 1740px) {
-		.layout {
-			grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
-		}
-		.span {
-			grid-column: 1 / -1;
-		}
+		max-width: 2400px;
 	}
 	.center {
 		display: flex;
@@ -1362,8 +1418,7 @@
 		justify-content: flex-end;
 		gap: var(--tr-space-1);
 	}
-	.selftest,
-	.decisions {
+	.selftest {
 		display: flex;
 		flex-direction: column;
 		gap: var(--tr-space-2);

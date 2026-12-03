@@ -4,7 +4,7 @@ import { assessInstruction, displaySafe, scanText, smuggledTagChars } from './te
 import type { HiddenSegment, ScanFinding, ScannedPage, ScanResult } from './types.ts';
 
 /** Scanner version: bump when detectors change so stored results can be re-scanned. */
-export const SCANNER_VERSION = 'integrity-1.2.0';
+export const SCANNER_VERSION = 'integrity-1.3.0';
 
 /** Max findings for hidden segments of one kind in one file; the rest are summarized in one finding. */
 export const MAX_SEGMENT_FINDINGS_PER_KIND = 100;

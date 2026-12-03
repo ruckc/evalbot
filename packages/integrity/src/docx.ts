@@ -10,6 +10,7 @@ import type { FindingKind } from './types.ts';
 import { DocxError, extractDocx } from './docx-extract.ts';
 import { unzipParts, WORD_MAIN, WORD_TEMPLATE_MAIN, ZipError } from './zip.ts';
 import { docxActiveContent, fieldActiveContent } from './active.ts';
+import { sha256Hex, withFingerprints } from './fingerprint.ts';
 import {
 	contrastRatio,
 	HIGHLIGHT,
@@ -1061,5 +1062,6 @@ export function scanDocxSync(bytes: Uint8Array): ScanResult {
 		...sweepParts(sweep),
 		...docxActiveContent(bytes)
 	]);
+	result.findings = withFingerprints(result.findings, sha256Hex(bytes));
 	return result;
 }

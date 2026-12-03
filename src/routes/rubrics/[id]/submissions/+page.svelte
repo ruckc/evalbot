@@ -61,6 +61,7 @@
 		Criterion,
 		DocumentFile,
 		EvalDocument,
+		IntegritySummary,
 		PublicJudgeConfig
 	} from '#lib/types';
 
@@ -203,6 +204,11 @@
 	function putDoc(d: EvalDocument) {
 		live.documents = [...live.documents.filter((x) => x.id !== d.id), d];
 		live.scheduleResults(300);
+	}
+
+	/** Updates a submission's integrity summary (after a finding review; counts cover open findings). */
+	function putIntegrity(id: string, integrity: IntegritySummary) {
+		live.documents = live.documents.map((x) => (x.id === id ? { ...x, integrity } : x));
 	}
 
 	async function withRow<T>(d: EvalDocument, kind: RowBusy, fn: () => Promise<T>) {
@@ -972,6 +978,11 @@
 													screening={rb === 'screen'}
 													onrescan={() => rescan(d)}
 													onscreen={() => screen(d)}
+													onreviewed={(integrity: IntegritySummary) =>
+														putIntegrity(d.id, integrity)}
+													onregrade={() => void gradeDoc(d, true)}
+													regradeBlock={gradeBlock}
+													regrading={rb === 'grade'}
 												/>
 											{:else if tab === 'judges'}
 												<SubmissionJudges
@@ -993,7 +1004,7 @@
 													onviewtext={(fileId?: string) => viewText(d, fileId)}
 													onadd={() => (addTarget = d)}
 													onreprocess={() => reprocess(d)}
-													onregrade={() => gradeDoc(d, true)}
+													onregrade={() => void gradeDoc(d, true)}
 													onchanged={(doc: EvalDocument) => {
 														putDoc(doc);
 														expanded.add(doc.id);

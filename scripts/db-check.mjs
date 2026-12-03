@@ -5,7 +5,8 @@ import { join } from 'node:path';
 
 const path = process.argv[2] ?? join(process.env.EVALBOT_DATA_DIR ?? 'data', 'evalbot.db');
 const db = new DatabaseSync(path, { readOnly: true });
-const one = (sql) => Object.values(db.prepare(sql).get())[0];
+/** First column of the first row, as text. @param {string} sql */
+const one = (sql) => String(Object.values(db.prepare(sql).get() ?? {})[0] ?? '');
 
 console.log(`database:     ${path}`);
 console.log(`user_version: ${one('PRAGMA user_version')}`);
@@ -16,5 +17,5 @@ const tables = db
 		"SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
 	)
 	.all()
-	.map((r) => r.name);
+	.map((r) => String(r.name));
 for (const t of tables) console.log(`  ${t.padEnd(18)} ${one(`SELECT count(*) FROM "${t}"`)} rows`);

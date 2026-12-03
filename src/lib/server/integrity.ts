@@ -4,18 +4,24 @@
 import { randomUUID } from 'node:crypto';
 import type { SQLInputValue, SQLOutputValue } from 'node:sqlite';
 import {
+	displaySafe,
+	findingFingerprint,
 	judgeText,
+	type AcceptedFindings,
 	type FlaggedSpan,
 	type ScanFinding,
 	type ScannedPage,
 	type ScanResult
 } from '@evalbot/integrity';
 import type {
+	ActiveContentDetail,
 	DocumentFinding,
 	DocumentPage,
 	EvalDocument,
+	FindingReview,
 	HiddenTextPolicy,
-	IntegritySummary
+	IntegritySummary,
+	ReviewedFinding
 } from '#lib/types';
 import { db, tx } from './db';
 import { sha256 } from './hash';
@@ -44,6 +50,12 @@ export interface StoredFindingInput extends ScanFinding {
 	span?: { start: number; end: number } | null;
 }
 
+/** sha256 of a stored file's bytes ('' when unknown): the file hash in finding fingerprints. */
+export function fileHash(fileId: string | null): string {
+	if (!fileId) return '';
+	return str(one('SELECT sha256 FROM document_files WHERE id = ?', fileId)?.sha256) ?? '';
+}
+
 function insertFindings(
 	documentId: string,
 	fileId: string | null,
@@ -52,9 +64,11 @@ function insertFindings(
 ): void {
 	const ins = db().prepare(
 		`INSERT INTO document_findings (id, document_id, file_id, source, ord, page, kind, severity, excerpt, detail,
-		 hidden, bbox, confidence, category, span_start, span_end, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+		 hidden, bbox, confidence, category, span_start, span_end, created_at, fingerprint, active_content)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
 	);
 	const t = now();
+	const hash = findings.some((f) => !f.fingerprint) ? fileHash(fileId) : '';
 	findings.forEach((f, i) =>
 		ins.run(
 			randomUUID(),
@@ -73,7 +87,9 @@ function insertFindings(
 			f.category ?? null,
 			f.span?.start ?? null,
 			f.span?.end ?? null,
-			t
+			t,
+			f.fingerprint || findingFingerprint(hash, f),
+			f.activeContent ? JSON.stringify(f.activeContent) : null
 		)
 	);
 }
@@ -263,7 +279,7 @@ export function flaggedSpans(
 ): Map<string, FlaggedSpan[]> {
 	const out = new Map<string, FlaggedSpan[]>();
 	for (const r of all(
-		`SELECT file_id, page, span_start, span_end, category FROM document_findings
+		`SELECT file_id, page, span_start, span_end, category, fingerprint FROM document_findings
 		 WHERE document_id = ? AND source = 'screen' AND span_start IS NOT NULL AND page IS NOT NULL
 		   AND COALESCE(confidence, 0) >= ? ORDER BY file_id, page, span_start`,
 		documentId,
@@ -275,7 +291,8 @@ export function flaggedSpans(
 			page: Number(r.page),
 			start: Number(r.span_start),
 			end: Number(r.span_end),
-			label: str(r.category) ?? undefined
+			label: str(r.category) ?? undefined,
+			fingerprint: str(r.fingerprint) || undefined
 		});
 		out.set(fileId, list);
 	}
@@ -284,14 +301,33 @@ export function flaggedSpans(
 
 // ---------------------------------------------------------------- reading findings
 
-function rowToFinding(r: Row): DocumentFinding {
+function rowToFinding(r: Row): ReviewedFinding {
 	let bbox: DocumentFinding['bbox'];
 	try {
 		bbox = r.bbox ? (JSON.parse(String(r.bbox)) as DocumentFinding['bbox']) : null;
 	} catch {
 		bbox = null;
 	}
+	let activeContent: ActiveContentDetail | null;
+	try {
+		activeContent = r.active_content
+			? (JSON.parse(String(r.active_content)) as ActiveContentDetail)
+			: null;
+	} catch {
+		activeContent = null;
+	}
+	const status = str(r.review_status);
 	return {
+		fingerprint: str(r.fingerprint) ?? '',
+		activeContent,
+		review:
+			status === 'dismissed' || status === 'accepted'
+				? {
+						status,
+						note: str(r.review_note) ?? '',
+						reviewedAt: str(r.reviewed_at) ?? ''
+					}
+				: null,
 		id: String(r.id),
 		documentId: String(r.document_id),
 		fileId: str(r.file_id) ?? '',
@@ -307,13 +343,18 @@ function rowToFinding(r: Row): DocumentFinding {
 	};
 }
 
-/** A submission's findings (screening findings below `minConfidence` omitted), by file order, source, ord. */
+/**
+ * A submission's findings with their reviews (screening findings below `minConfidence` omitted), by
+ * file order, source, severity, ord.
+ */
 export function listFindings(
 	documentId: string,
 	opts: { fileId?: string; minConfidence: number }
-): DocumentFinding[] {
+): ReviewedFinding[] {
 	return all(
-		`SELECT x.* FROM document_findings x LEFT JOIN document_files f ON f.id = x.file_id
+		`SELECT x.*, r.status AS review_status, r.note AS review_note, r.reviewed_at
+		 FROM document_findings x LEFT JOIN document_files f ON f.id = x.file_id
+		 LEFT JOIN finding_reviews r ON r.document_id = x.document_id AND r.fingerprint = x.fingerprint
 		 WHERE x.document_id = ? AND (? IS NULL OR x.file_id = ?)
 		   AND (x.source = 'scan' OR COALESCE(x.confidence, 0) >= ?)
 		 ORDER BY COALESCE(f.ord, -1), f.id, x.source, CASE x.severity WHEN 'high' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END, x.ord`,
@@ -349,22 +390,103 @@ export function integritySummaries(
 			scannerVersion: str(r.v)
 		});
 	}
+	const withReviews = new Set<string>();
 	for (const r of all(
-		`SELECT document_id, severity, COUNT(*) AS n FROM document_findings
-		 WHERE document_id IN (${marks}) AND (source = 'scan' OR COALESCE(confidence, 0) >= ?)
-		 GROUP BY document_id, severity`,
+		`SELECT x.document_id, x.severity, rv.status, COUNT(*) AS n FROM document_findings x
+		 LEFT JOIN finding_reviews rv ON rv.document_id = x.document_id AND rv.fingerprint = x.fingerprint
+		 WHERE x.document_id IN (${marks}) AND (x.source = 'scan' OR COALESCE(x.confidence, 0) >= ?)
+		 GROUP BY x.document_id, x.severity, rv.status`,
 		...documentIds,
 		minConfidence
 	)) {
 		const s = out.get(String(r.document_id));
 		if (!s) continue; // name findings before any file scan: summary still null
 		const n = Number(r.n);
+		s.reviewed ??= { accepted: 0, dismissed: 0 };
+		if (r.status === 'accepted' || r.status === 'dismissed') {
+			s.reviewed[r.status] += n;
+			withReviews.add(s.documentId);
+			continue;
+		}
 		s.findings += n;
 		if (r.severity === 'high') s.high += n;
 		else if (r.severity === 'warning') s.warning += n;
 		else s.info += n;
 	}
+	for (const s of out.values()) {
+		s.reviewed ??= { accepted: 0, dismissed: 0 };
+		if (withReviews.has(s.documentId))
+			s.hiddenChars = Math.max(0, s.hiddenChars - reviewedHiddenChars(s.documentId));
+	}
 	return out;
+}
+
+/**
+ * Characters of hidden text whose findings were reviewed (dismissed or accepted): hidden segments of
+ * the stored scans whose segment finding (kind, page, display-safe text) has a reviewed fingerprint.
+ * Smuggled Unicode tag characters are not attributed to findings and always stay counted.
+ */
+function reviewedHiddenChars(documentId: string): number {
+	const reviewed = new Set(
+		all('SELECT fingerprint FROM finding_reviews WHERE document_id = ?', documentId).map((r) =>
+			String(r.fingerprint)
+		)
+	);
+	if (!reviewed.size) return 0;
+	let n = 0;
+	for (const [fileId, pages] of loadScanPages(documentId)) {
+		const hash = fileHash(fileId);
+		for (const p of pages)
+			for (const seg of p.hiddenSegments) {
+				const fp = findingFingerprint(hash, {
+					kind: seg.kind,
+					page: p.page,
+					excerpt: displaySafe(seg.text)
+				});
+				if (reviewed.has(fp)) n += seg.text.trim().length;
+			}
+	}
+	return n;
+}
+
+// ---------------------------------------------------------------- reviews
+
+/** Distinct fingerprints of a submission's findings (any source). */
+export function documentFingerprints(documentId: string): Set<string> {
+	return new Set(
+		all(
+			`SELECT DISTINCT fingerprint FROM document_findings WHERE document_id = ? AND fingerprint <> ''`,
+			documentId
+		).map((r) => String(r.fingerprint))
+	);
+}
+
+/**
+ * Record a review decision for fingerprints of a submission ('open' removes the reviews). Reviews are
+ * keyed by fingerprint, so they survive rescans and apply to identical findings found again.
+ */
+export function setFindingReviews(
+	documentId: string,
+	fingerprints: string[],
+	status: FindingReview['status'] | 'open',
+	note = ''
+): void {
+	tx(() => {
+		if (status === 'open') {
+			const del = db().prepare(
+				'DELETE FROM finding_reviews WHERE document_id = ? AND fingerprint = ?'
+			);
+			for (const fp of fingerprints) del.run(documentId, fp);
+			return;
+		}
+		const up = db().prepare(
+			`INSERT INTO finding_reviews (document_id, fingerprint, status, note, reviewed_at) VALUES (?,?,?,?,?)
+			 ON CONFLICT(document_id, fingerprint) DO UPDATE SET status = excluded.status, note = excluded.note,
+			   reviewed_at = excluded.reviewed_at`
+		);
+		const t = now();
+		for (const fp of fingerprints) up.run(documentId, fp, status, note, t);
+	});
 }
 
 /** documents.screening_* columns → EvalDocument.screening. */
@@ -384,15 +506,29 @@ export interface JudgeView {
 	pages: DocumentPage[];
 	/** Scanned pages per file (files with a successful scan). */
 	scans: Map<string, ScannedPage[]>;
-	/** Screening spans at or above minConfidence per file. */
+	/** Screening spans at or above minConfidence per file (incl. accepted ones; see `accepted`). */
 	flagged: Map<string, FlaggedSpan[]>;
+	/** Reviewer-accepted findings per scanned file (their text is given to judges as ordinary text). */
+	accepted: Map<string, AcceptedFindings>;
 	/** Whether any page differs from the raw extracted text. */
 	differs: boolean;
 }
 
+/** Fingerprints of a submission's findings that a reviewer accepted. */
+export function acceptedFingerprints(documentId: string): Set<string> {
+	return new Set(
+		all(
+			`SELECT fingerprint FROM finding_reviews WHERE document_id = ? AND status = 'accepted'`,
+			documentId
+		).map((r) => String(r.fingerprint))
+	);
+}
+
 /**
- * Judge-facing pages of a submission: per scanned file, `judgeText(scan pages, policy, flagged)`;
- * unscanned (or failed-scan) files, and pages missing from a scan, keep the raw extracted text.
+ * Judge-facing pages of a submission: per scanned file, `judgeText(scan pages, policy, flagged,
+ * accepted)`; unscanned (or failed-scan) files, and pages missing from a scan, keep the raw extracted
+ * text. Accepted findings (reviews with status 'accepted') put their hidden text back as ordinary text
+ * and lift their screening flag; dismissed findings change nothing here.
  */
 export function judgeView(
 	documentId: string,
@@ -402,9 +538,13 @@ export function judgeView(
 ): JudgeView {
 	const scans = loadScanPages(documentId);
 	const flagged = flaggedSpans(documentId, minConfidence);
+	const fingerprints = acceptedFingerprints(documentId);
+	const accepted = new Map<string, AcceptedFindings>();
 	const byFile = new Map<string, Map<number, string>>();
 	for (const [fileId, pages] of scans) {
-		const texts = judgeText(pages, policy, flagged.get(fileId) ?? []);
+		const acc = fingerprints.size ? { fileHash: fileHash(fileId), fingerprints } : null;
+		if (acc) accepted.set(fileId, acc);
+		const texts = judgeText(pages, policy, flagged.get(fileId) ?? [], acc);
 		byFile.set(fileId, new Map(pages.map((p, i) => [p.page, texts[i]])));
 	}
 	let differs = false;
@@ -414,7 +554,7 @@ export function judgeView(
 		differs = true;
 		return { ...p, text: t };
 	});
-	return { pages, scans, flagged, differs };
+	return { pages, scans, flagged, accepted, differs };
 }
 
 /** Digest of the judge-facing text when it differs from the raw text, else null. */

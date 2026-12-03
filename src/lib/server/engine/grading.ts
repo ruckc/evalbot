@@ -81,7 +81,7 @@ export async function runCellPersisted(
 	const t0 = Date.now();
 	try {
 		// Judge-facing text: hidden-text policy + screening flags applied (part of document.contentHash).
-		const { pages, scans, flagged } = repo.getJudgeView(document.id);
+		const { pages, scans, flagged, accepted } = repo.getJudgeView(document.id);
 		if (!pages.some((p) => p.text?.trim()))
 			throw new Error('Document has no extractable text (scanned PDF?)');
 		const client = withRequestLog(
@@ -98,7 +98,7 @@ export async function runCellPersisted(
 			criterion,
 			document,
 			pages,
-			integrity: { scans, flagged },
+			integrity: { scans, flagged, accepted },
 			judge,
 			signal,
 			client

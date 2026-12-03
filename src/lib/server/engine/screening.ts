@@ -11,6 +11,7 @@
 import {
 	chunkForScreening,
 	displaySafe,
+	findingFingerprint,
 	locateSpan,
 	type ScannedPage,
 	type ScreeningChunk
@@ -210,12 +211,15 @@ export async function screenDocument(
 					: 0;
 				const span = locateSpan(pages, chunk, quote);
 				const hidden = span?.hidden ?? false;
+				const page = span?.page ?? chunk.page;
+				const excerpt = displaySafe(quote);
 				found.push({
 					fileId: file.id,
-					page: span?.page ?? chunk.page,
+					page,
 					kind: 'llm-injection',
 					severity: hidden || confidence >= HIGH_CONFIDENCE ? 'high' : 'warning',
-					excerpt: displaySafe(quote),
+					excerpt,
+					fingerprint: findingFingerprint(file.sha256, { kind: 'llm-injection', page, excerpt }),
 					detail:
 						`${CATEGORY_LABELS[f.category] ?? 'Manipulation attempt'} (screening model, confidence ${confidence.toFixed(2)}${hidden ? ', in hidden text' : ''}): ${displaySafe(f.reason, 300)}` +
 						(span ? '' : ' — passage not found in the text, so it is not flagged for judges'),

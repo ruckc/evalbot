@@ -2,7 +2,7 @@
 // ingest, or on their own for rescans), file-name checks, the startup/background rescan of files never
 // scanned or scanned by an older SCANNER_VERSION, and invalidating screening when content changes.
 import { readFile } from 'node:fs/promises';
-import { SCANNER_VERSION, scanName, type ScanResult } from '@evalbot/integrity';
+import { SCANNER_VERSION, scanName, withFingerprints, type ScanResult } from '@evalbot/integrity';
 import type { DocumentFile, EvalDocument } from '#lib/types';
 import { publish } from './events';
 import * as integrity from './integrity';
@@ -34,12 +34,15 @@ export function refreshNameFindings(documentId: string): void {
 	const doc = repo.getDocument(documentId);
 	if (!doc) return;
 	const entries: { fileId: string; findings: ReturnType<typeof scanName> }[] = [];
+	// Fingerprinted with the file's content hash, like the file's scan findings.
+	const named = (f: DocumentFile, name: string, label: string) =>
+		withFingerprints(scanName(name, label), f.sha256);
 	const first = doc.files[0];
 	if (first && doc.filename !== first.filename)
-		entries.push({ fileId: first.id, findings: scanName(doc.filename, 'Submission name') });
+		entries.push({ fileId: first.id, findings: named(first, doc.filename, 'Submission name') });
 	for (const f of doc.files) {
 		const label = f.archivePath ? 'Archive path' : 'File name';
-		entries.push({ fileId: f.id, findings: scanName(f.archivePath ?? f.filename, label) });
+		entries.push({ fileId: f.id, findings: named(f, f.archivePath ?? f.filename, label) });
 	}
 	integrity.replaceNameFindings(documentId, entries);
 }

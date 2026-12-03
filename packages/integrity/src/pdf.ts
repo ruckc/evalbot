@@ -15,6 +15,7 @@ import {
 } from './findings.ts';
 import { scanText } from './text.ts';
 import { pdfActiveContentFromBytes } from './active.ts';
+import { sha256Hex, withFingerprints } from './fingerprint.ts';
 import type { FindingBox, FindingSeverity, ScanResult } from './types.ts';
 
 // ---------------------------------------------------------------- thresholds
@@ -25,7 +26,7 @@ export const PDF_TINY_FONT_PT = 3;
 export const MIN_HIDDEN_CHARS = 3;
 /** Text with less than this fraction of its box inside the page (crop box) / clip area is off-page. */
 export const MIN_VISIBLE_FRACTION = 0.2;
-/** A later opaque paint covering at least this fraction of a text run's box hides it. */
+/** Later opaque paints covering at least this fraction of a text run's core (GLYPH_CORE_EM) hide it. */
 export const COVER_FRACTION = 0.9;
 /** A paint is a run's background when it covers at least this fraction of the run's box. */
 export const BACKGROUND_FRACTION = 0.5;
@@ -48,6 +49,14 @@ export const OCR_LAYER_MIN_CHARS = 20;
 /** Sample grid (columns × rows) used to read an image's pixels under a text run. */
 const IMAGE_SAMPLE_COLS = 16;
 const IMAGE_SAMPLE_ROWS = 4;
+/**
+ * Height (em) of a run's visible core for the cover test: baseline up to about the x-height, where
+ * every glyph has ink. The full ascent/descent box reaches into table rules and neighbouring rows.
+ */
+export const GLYPH_CORE_EM = 0.5;
+/** Sample grid (columns × rows) used to measure how much of a run (core / box) paints cover. */
+const COVER_SAMPLE_COLS = 16;
+const COVER_SAMPLE_ROWS = 3;
 
 // ---------------------------------------------------------------- geometry
 
@@ -114,6 +123,64 @@ function union(a: Box | null, b: Box): Box {
 			}
 		: b;
 }
+/**
+ * Page-space bounding boxes of each subpath of a pdf.js constructPath (args[1]: the path data, a
+ * typed array, possibly wrapped in an array; ops 0 moveTo x y, 1 lineTo x y, 2 curveTo x1 y1 x2 y2 x y,
+ * 3 quadraticCurveTo x1 y1 x y, 4 closePath; user-space coordinates, curves bounded by their control
+ * points). Null when the data is not in that form (callers fall back to the path's overall box).
+ */
+function subpathBoxes(raw: unknown, ctm: Matrix): Box[] | null {
+	const inner: unknown = Array.isArray(raw) && raw.length === 1 ? (raw[0] as unknown) : raw;
+	if (!ArrayBuffer.isView(inner) && !Array.isArray(inner)) return null;
+	const d = inner as ArrayLike<number>;
+	const out: Box[] = [];
+	let cur: Box | null = null;
+	const flush = () => {
+		if (cur) out.push(boxOf(ctm, cur.x0, cur.y0, cur.x1, cur.y1));
+		cur = null;
+	};
+	const pt = (x: number, y: number) => {
+		cur = union(cur, { x0: x, y0: y, x1: x, y1: y });
+	};
+	const ARGS = [2, 2, 6, 4, 0];
+	for (let i = 0; i < d.length;) {
+		const op = d[i++];
+		const n = ARGS[op];
+		if (n === undefined || i + n > d.length) return null;
+		if (op === 0) flush();
+		for (let k = 0; k < n; k += 2) pt(d[i + k], d[i + k + 1]);
+		i += n;
+	}
+	flush();
+	return out;
+}
+
+/**
+ * Fraction of `box` (sampled on a grid) painted by `paints` (their parts, else their boxes), and the
+ * paint that covers the most samples. Sampling, not per-paint area, so a cover split into several
+ * subpaths or fills still counts, while thin rules (≤ one sample row) never do.
+ */
+function paintedFraction(box: Box, paints: Paint[]): { fraction: number; top: Paint | null } {
+	if (!paints.length) return { fraction: 0, top: null };
+	const hits = new Map<Paint, number>();
+	let covered = 0;
+	for (let i = 0; i < COVER_SAMPLE_COLS; i++)
+		for (let j = 0; j < COVER_SAMPLE_ROWS; j++) {
+			const x = box.x0 + ((i + 0.5) / COVER_SAMPLE_COLS) * (box.x1 - box.x0);
+			const y = box.y0 + ((j + 0.5) / COVER_SAMPLE_ROWS) * (box.y1 - box.y0);
+			const p = paints.find((p) =>
+				(p.parts ?? [p.box]).some((b) => x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1)
+			);
+			if (!p) continue;
+			covered++;
+			hits.set(p, (hits.get(p) ?? 0) + 1);
+		}
+	let top: Paint | null = null;
+	for (const [p, n] of hits) if (!top || n > (hits.get(top) ?? 0)) top = p;
+	return { fraction: covered / (COVER_SAMPLE_COLS * COVER_SAMPLE_ROWS), top };
+}
+const overlaps = (a: Box, b: Box) => a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1;
+
 const toFindingBox = (b: Box): FindingBox => ({
 	x: round(b.x0),
 	y: round(b.y0),
@@ -148,6 +215,11 @@ interface Paint {
 	color: Rgb | null; // null: image / shading / pattern
 	what: 'shape' | 'image' | 'shading';
 	opaque: boolean;
+	/**
+	 * Shapes: the boxes of the path's subpaths (what is actually painted). `box` is their union: a
+	 * single fill of many thin border rects (a table grid) spans the whole table but paints only lines.
+	 */
+	parts?: Box[];
 	/** Images: the object id and the CTM mapping the unit square onto the page. */
 	image?: { id: string; ctm: Matrix };
 }
@@ -155,6 +227,8 @@ interface Paint {
 interface Run {
 	order: number;
 	box: Box;
+	/** Baseline to GLYPH_CORE_EM: the part of `box` a cover must hide (see paintedFraction()). */
+	core: Box;
 	size: number;
 	renderMode: number;
 	color: Rgb | null;
@@ -381,17 +455,23 @@ function walkOperators(
 		what: Paint['what'],
 		opaque: boolean,
 		order: number,
-		image?: Paint['image']
+		image?: Paint['image'],
+		parts?: Box[] | null
 	) => {
-		const b = st.clip ? intersect(box, st.clip) : box;
+		const clip = st.clip;
+		const b = clip ? intersect(box, clip) : box;
 		if (area(b) <= 0) return;
+		// Subpaths with no area (open lines, zero-height rects) paint nothing under a fill.
+		const ps = parts?.map((p) => (clip ? intersect(p, clip) : p)).filter((p) => area(p) > 0);
+		if (ps && !ps.length) return;
 		paints.push({
 			order,
 			box: b,
 			color,
 			what,
 			opaque: opaque && !groups.includes(true) && !ocState(),
-			image
+			image,
+			...(ps && ps.length > 1 ? { parts: ps } : {})
 		});
 	};
 	const show = (items: unknown, order: number) => {
@@ -425,6 +505,13 @@ function walkOperators(
 			Math.max(0, x),
 			f.ascent * fs + st.rise
 		);
+		const core = boxOf(
+			m,
+			Math.min(0, x),
+			st.rise,
+			Math.max(0, x),
+			Math.min(f.ascent, GLYPH_CORE_EM) * fs + st.rise
+		);
 		tm = mul(tm, [1, 0, 0, 1, x, 0]);
 		if (annotDepth > 0) return; // annotation appearances are not in getTextContent()
 		const vSize = Math.abs(fs) * Math.hypot(m[2], m[3]);
@@ -434,6 +521,7 @@ function walkOperators(
 		runs.push({
 			order,
 			box,
+			core,
 			size: Math.min(vSize, hSize || vSize),
 			renderMode: mode,
 			color: mode === 1 || mode === 5 ? st.stroke : st.fill,
@@ -575,13 +663,16 @@ function walkOperators(
 						st = { ...st, clip: st.clip ? intersect(st.clip, box) : box };
 						pendingClip = false;
 					}
+					// Fills only: clip-only (`W n`) and stroked paths paint no area here.
 					if (paintOp && FILL_PATH.has(paintOp))
 						addPaint(
 							box,
 							st.fill,
 							'shape',
 							st.fillAlpha >= OPAQUE_ALPHA && !st.softMask && st.normalBlend,
-							i
+							i,
+							undefined,
+							subpathBoxes(args[1], st.ctm)
 						);
 				} else pendingClip = false;
 				break;
@@ -758,17 +849,22 @@ function classifyRuns(
 			};
 		}
 		if (r.renderMode === 3 || r.renderMode === 7) return null; // OCR layer of a scanned page
-		// Covered by a later opaque paint.
-		for (const p of paints) {
-			if (p.order <= r.order || !p.opaque) continue;
-			if (fractionInside(r.box, p.box) >= COVER_FRACTION)
-				return {
-					kind: 'pdf-covered-text',
-					detail:
-						p.what === 'image'
-							? 'Drawn underneath an image that covers it'
-							: `Drawn underneath an opaque ${p.what === 'shading' ? 'shading' : `filled shape${p.color ? ` (${toHex(p.color)})` : ''}`} painted later`
-				};
+		// Covered by later opaque paints: they must paint (not just bound) most of the glyphs' core.
+		// Translucent / blended / soft-masked paints are not opaque; clip-only and stroked paths are
+		// not paints; thin rules cover at most one sample row of the core.
+		const cover = paintedFraction(
+			r.core,
+			paints.filter((p) => p.order > r.order && p.opaque && overlaps(p.box, r.core))
+		);
+		if (cover.top && cover.fraction >= COVER_FRACTION) {
+			const p = cover.top;
+			return {
+				kind: 'pdf-covered-text',
+				detail:
+					p.what === 'image'
+						? 'Drawn underneath an image that covers it'
+						: `Drawn underneath an opaque ${p.what === 'shading' ? 'shading' : `filled shape${p.color ? ` (${toHex(p.color)})` : ''}`} painted later`
+			};
 		}
 		// Low contrast against the background beneath (painter's model; default white page).
 		if (r.alpha <= NEAR_TRANSPARENT_ALPHA)
@@ -781,8 +877,10 @@ function classifyRuns(
 			let bgWhat = 'white page';
 			for (let k = paints.length - 1; k >= 0; k--) {
 				const p = paints[k];
-				if (p.order >= r.order || !p.opaque) continue;
-				if (fractionInside(r.box, p.box) >= BACKGROUND_FRACTION) {
+				if (p.order >= r.order || !p.opaque || !overlaps(p.box, r.box)) continue;
+				// A multi-subpath shape (a batched table grid) is a background only where it paints.
+				const under = p.parts ? paintedFraction(r.box, [p]).fraction : fractionInside(r.box, p.box);
+				if (under >= BACKGROUND_FRACTION) {
 					bg = p.color;
 					bgWhat = p.what === 'shape' && p.color ? `${toHex(p.color)} filled shape` : p.what;
 					if (p.what === 'image' && p.image) {
@@ -1260,6 +1358,7 @@ export async function scanPdf(bytes: Uint8Array): Promise<ScanResult> {
 			...extra,
 			...pdfActiveContentFromBytes(bytes, await encryptionFacts(pdf))
 		]);
+		result.findings = withFingerprints(result.findings, sha256Hex(bytes));
 		return result;
 	} finally {
 		await (pdf as unknown as { destroy?: () => Promise<void> }).destroy?.().catch(() => {});

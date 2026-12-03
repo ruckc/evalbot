@@ -1,8 +1,9 @@
 <script lang="ts">
 	// A submission's integrity at a glance: a shield coloured by the worst finding (high red, warning
-	// amber, info muted; hidden when clean) with counts in the tooltip. Unscanned → "not scanned".
+	// amber, info muted; hidden when clean) with counts in the tooltip. Counts are of open findings;
+	// when every finding was reviewed, a quiet "✓ n" hint remains. Unscanned → "not scanned".
 	import { Icon, Spinner, Tooltip } from '@ruckc/truss-ui';
-	import { integrityTooltip, worstSeverity } from '#lib/client/integrity';
+	import { integrityTooltip, reviewedCount, worstSeverity } from '#lib/client/integrity';
 	import type { EvalDocument } from '#lib/types';
 
 	let {
@@ -19,7 +20,9 @@
 	const screening = $derived(
 		doc.screening?.status === 'queued' || doc.screening?.status === 'running'
 	);
+	// Counts cover open findings only (accepted/dismissed ones no longer need attention).
 	const flagged = $derived((doc.integrity?.high ?? 0) + (doc.integrity?.warning ?? 0));
+	const reviewed = $derived(reviewedCount(doc.integrity));
 </script>
 
 {#if !doc.integrity}
@@ -39,6 +42,20 @@
 		>
 			{#if screening}<Spinner size={10} />{:else}<Icon name="shield" size={12} />{/if}
 			{#if worst === 'high' || worst === 'warning'}<span class="n">{flagged}</span>{/if}
+		</button>
+	</Tooltip>
+{:else if reviewed}
+	<!-- Everything reviewed: a quiet hint, no colour. -->
+	<Tooltip text={tip}>
+		<button
+			type="button"
+			class="badge"
+			data-sev="reviewed"
+			aria-label={`Integrity: ${tip}`}
+			onclick={onopen}
+		>
+			<Icon name="tick" size={12} />
+			<span class="n">{reviewed}</span>
 		</button>
 	</Tooltip>
 {/if}
@@ -76,6 +93,11 @@
 	.badge[data-sev='none'] {
 		color: var(--tr-on-surface-variant);
 		border-color: var(--tr-outline-variant);
+	}
+	.badge[data-sev='reviewed'] {
+		color: var(--tr-on-surface-variant);
+		opacity: 0.7;
+		font-weight: 400;
 	}
 	.unscanned {
 		font-size: var(--tr-text-xs);

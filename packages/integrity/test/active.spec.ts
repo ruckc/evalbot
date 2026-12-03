@@ -71,7 +71,8 @@ describe('PDF active content', () => {
 		});
 		expect(a.find((f) => /SubmitForm/.test(f.detail))?.severity).toBe('warning');
 		expect(a.find((f) => /ImportData/.test(f.detail))?.severity).toBe('warning');
-		expect(a.find((f) => /Additional actions/.test(f.detail))?.severity).toBe('warning');
+		// a GoTo additional action (navigation) is not active content
+		expect(a).toHaveLength(3);
 	});
 
 	it('reports URI actions to non-web schemes but not http(s)/mailto links or GoTo destinations', async () => {
@@ -130,7 +131,13 @@ describe('PDF active content', () => {
 		]);
 		const a = pdfActiveContentFromBytes(bytes);
 		expect(a.find((f) => /JavaScript/.test(f.detail))).toMatchObject({ severity: 'high' });
-		expect(a.some((f) => /OpenAction: the PDF runs a JavaScript action/.test(f.detail))).toBe(true);
+		expect(a).toHaveLength(1);
+		expect(a[0].detail).toMatch(/on document open \(OpenAction\)/);
+		expect(a[0].activeContent).toMatchObject({
+			trigger: 'document open',
+			behaviours: ['opens URL (app.launchURL)'],
+			targets: ['hxxps://x[.]example']
+		});
 	});
 
 	it('reports encryption / permission restrictions (warning)', () => {

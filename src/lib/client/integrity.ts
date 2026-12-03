@@ -11,7 +11,8 @@ import type {
 	Grade,
 	HiddenTextPolicy,
 	IntegritySettings,
-	IntegritySummary
+	IntegritySummary,
+	ReviewedFinding
 } from '#lib/types';
 
 const FINDING_LABELS: Record<FindingKind, string> = {
@@ -82,38 +83,56 @@ export function screeningMark(d: Pick<EvalDocument, 'screening'>): string {
 	}
 }
 
-/** "3 findings (1 high, 2 warnings) · 412 chars of hidden text · screened ✓" */
+/**
+ * Summary as the server sends it once reviews exist: the counts cover open findings only, and
+ * `reviewed` (optional) counts the accepted and dismissed ones.
+ */
+export type ReviewedSummary = IntegritySummary & {
+	reviewed?: { accepted: number; dismissed: number } | null;
+};
+
+/** Number of reviewed (accepted + dismissed) findings in a summary; 0 when unknown. */
+export function reviewedCount(s: ReviewedSummary | null | undefined): number {
+	const r = s?.reviewed;
+	return r ? (r.accepted ?? 0) + (r.dismissed ?? 0) : 0;
+}
+
+/** "3 open findings (1 high, 2 warnings) · 2 reviewed · 412 chars of hidden text · screened ✓" */
 export function integrityTooltip(d: Pick<EvalDocument, 'integrity' | 'screening'>): string {
 	const s = d.integrity;
 	if (!s) return `Not scanned yet · ${screeningMark(d)}`;
 	const parts: string[] = [];
-	if (s.findings === 0) parts.push('No findings');
+	const reviewed = reviewedCount(s);
+	if (s.findings === 0) parts.push(reviewed ? 'No open findings' : 'No findings');
 	else {
 		const sub = [
 			s.high ? `${s.high} high` : null,
 			s.warning ? plural(s.warning, 'warning') : null,
 			s.info ? `${s.info} info` : null
 		].filter(Boolean);
-		parts.push(`${plural(s.findings, 'finding')}${sub.length ? ` (${sub.join(', ')})` : ''}`);
+		parts.push(
+			`${plural(s.findings, reviewed ? 'open finding' : 'finding')}${sub.length ? ` (${sub.join(', ')})` : ''}`
+		);
 	}
+	if (reviewed) parts.push(`${reviewed} reviewed`);
 	parts.push(`${s.hiddenChars.toLocaleString('en')} chars of hidden text`);
 	parts.push(screeningMark(d));
 	return parts.join(' · ');
 }
 
-export interface FindingGroup {
+export interface FindingGroup<F extends DocumentFinding = DocumentFinding> {
 	severity: FindingSeverity;
-	findings: DocumentFinding[];
+	findings: F[];
 }
 
 /**
  * Findings grouped by severity (high first), each group ordered by file (submission order), then page
  * (document-level findings first), then kind.
  */
-export function groupFindings(
-	findings: DocumentFinding[],
+export function groupFindings<F extends DocumentFinding>(
+	findings: F[],
 	fileOrder: string[] = []
-): FindingGroup[] {
+): FindingGroup<F>[] {
 	const ord = new Map(fileOrder.map((id, i) => [id, i]));
 	const fileRank = (id: string) => ord.get(id) ?? Number.MAX_SAFE_INTEGER;
 	const sorted = findings.toSorted(
@@ -127,6 +146,62 @@ export function groupFindings(
 		findings: sorted.filter((f) => f.severity === severity)
 	})).filter((g) => g.findings.length > 0);
 }
+
+// ---------- Finding reviews ----------
+
+export type ReviewState = 'open' | 'accepted' | 'dismissed';
+export type ReviewFilter = ReviewState | 'all';
+
+/** A finding's review state ('open' when it has no review). */
+export function reviewState(f: Pick<ReviewedFinding, 'review'>): ReviewState {
+	return f.review?.status ?? 'open';
+}
+
+/** Findings shown under a filter tab. */
+export function filterFindings<F extends ReviewedFinding>(
+	findings: F[],
+	filter: ReviewFilter
+): F[] {
+	return filter === 'all' ? findings : findings.filter((f) => reviewState(f) === filter);
+}
+
+/** Counts per filter tab. */
+export function reviewCounts(findings: ReviewedFinding[]): Record<ReviewFilter, number> {
+	const c: Record<ReviewFilter, number> = { open: 0, accepted: 0, dismissed: 0, all: 0 };
+	for (const f of findings) {
+		c[reviewState(f)]++;
+		c.all++;
+	}
+	return c;
+}
+
+/**
+ * Optimistic copy of `findings` with a review applied to the given fingerprints ('open' clears it).
+ * The server's response replaces this as soon as it arrives.
+ */
+export function applyReview<F extends ReviewedFinding>(
+	findings: F[],
+	fingerprints: string[],
+	status: ReviewState,
+	note = '',
+	at = new Date().toISOString()
+): F[] {
+	const set = new Set(fingerprints);
+	return findings.map((f) =>
+		f.fingerprint && set.has(f.fingerprint)
+			? {
+					...f,
+					review: status === 'open' ? null : { status, note, reviewedAt: at }
+				}
+			: f
+	);
+}
+
+export const REVIEW_LABEL: Record<ReviewState, string> = {
+	open: 'Open',
+	accepted: 'Accepted',
+	dismissed: 'Dismissed'
+};
 
 export const DEFAULT_INTEGRITY: IntegritySettings = {
 	hiddenTextPolicy: 'exclude',

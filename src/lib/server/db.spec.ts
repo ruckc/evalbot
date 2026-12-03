@@ -194,8 +194,9 @@ describe('migration v2 → v3 (judge personas, per-provider concurrency)', () =>
 					updatedAt: t
 				});
 			const d = db();
-			// rewind to the v2 schema (undo v12, v11, v10, v9, v8, v7, v6, v5, then v3)
+			// rewind to the v2 schema (undo v13, v12, v11, v10, v9, v8, v7, v6, v5, then v3)
 			d.exec(`
+			DROP TABLE finding_reviews;
 			DROP TABLE document_findings;
 			DROP TABLE file_scans;
 			ALTER TABLE documents DROP COLUMN screening_status;

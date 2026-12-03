@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
-import type { ProviderKind } from '#lib/types';
+import { findingFingerprint } from '@evalbot/integrity';
+import type { FindingKind, ProviderKind } from '#lib/types';
 import { DEFAULT_PERSONA } from '#lib/personas';
 import { DEFAULT_ASSISTANT } from '#lib/assistant';
 import { judgeConfigHash } from './hash';
@@ -518,8 +519,53 @@ export const MIGRATIONS: Migration[] = [
 	// v11: durable work queue (queue_items) + pause flag (queue_state)
 	migrateV11,
 	// v12: document integrity (findings, per-file scans, screening state) + queue kind 'screen'
-	migrateV12
+	migrateV12,
+	// v13: finding fingerprints + active-content details + reviews (dismissed / accepted)
+	migrateV13
 ];
+
+/**
+ * v13 (finding reviews):
+ * - `document_findings.fingerprint` (stable identity across rescans): backfilled for every existing row
+ *   with `findingFingerprint(file sha256, {kind, page, excerpt})` from `@evalbot/integrity` (the same
+ *   function the app uses at runtime; '' as the file hash for rows without a file). Existing rows have
+ *   no active-content details, so their fingerprints are computed without them; the scanner-version
+ *   bump that ships with v13 rescans those files anyway.
+ * - `document_findings.active_content` (JSON ActiveContentDetail, NULL until a rescan fills it).
+ * - `finding_reviews`: one decision per (document, fingerprint), status 'dismissed' | 'accepted', note,
+ *   reviewed_at; goes with its document (ON DELETE CASCADE). Rescans never delete reviews, so they
+ *   apply again to identical findings. Reviews change no content hash (judges never see them).
+ */
+function migrateV13(d: DatabaseSync): void {
+	d.exec(`
+	ALTER TABLE document_findings ADD COLUMN fingerprint TEXT NOT NULL DEFAULT '';
+	ALTER TABLE document_findings ADD COLUMN active_content TEXT;
+	CREATE INDEX document_findings_fingerprint ON document_findings(document_id, fingerprint);
+	CREATE TABLE finding_reviews (
+		document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+		fingerprint TEXT NOT NULL,
+		status TEXT NOT NULL CHECK (status IN ('dismissed', 'accepted')),
+		note TEXT NOT NULL DEFAULT '',
+		reviewed_at TEXT,
+		PRIMARY KEY (document_id, fingerprint)
+	);
+	`);
+	const set = d.prepare('UPDATE document_findings SET fingerprint = ? WHERE id = ?');
+	for (const r of d
+		.prepare(
+			`SELECT x.id, x.kind, x.page, x.excerpt, f.sha256 FROM document_findings x
+			 LEFT JOIN document_files f ON f.id = x.file_id`
+		)
+		.all())
+		set.run(
+			findingFingerprint(String(r.sha256 ?? ''), {
+				kind: String(r.kind) as FindingKind,
+				page: r.page == null ? null : Number(r.page),
+				excerpt: String(r.excerpt ?? '')
+			}),
+			String(r.id)
+		);
+}
 
 /**
  * v12 (document integrity):

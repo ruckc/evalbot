@@ -14,6 +14,8 @@
 		Text,
 		toasts
 	} from '@ruckc/truss-ui';
+	import FoldSection from '#lib/components/settings/FoldSection.svelte';
+	import { Fold } from '#lib/components/settings/fold.svelte';
 	import { api, errorMessage } from '#lib/client/api';
 	import { POLICY_OPTIONS, integrityOf } from '#lib/client/integrity';
 	import { formatContext, kindLabel } from '#lib/client/providers';
@@ -100,6 +102,8 @@
 
 	const missingModel = $derived(enabled && (!providerId || !model));
 	const pct = (n: number) => `${Math.round(n * 100)}%`;
+	// The confidence threshold is rarely changed: folded by default, its value in the summary.
+	const advancedFold = new Fold('integrityAdvanced');
 
 	async function save() {
 		saving = true;
@@ -190,21 +194,29 @@
 					label="Screen new submissions automatically"
 					description="Queues screening for every new or changed submission. Otherwise use “Screen with AI” on the Submissions tab."
 				/>
-				<div class="conf">
-					<Slider
-						label="Minimum confidence"
-						bind:value={minConfidence}
-						min={0.3}
-						max={0.95}
-						step={0.05}
-						format={pct}
-					/>
-					<Text size="xs" tone="muted">
-						Passages the model flags with less confidence than this are ignored. Lower catches more
-						but adds false alarms on proposals that legitimately discuss AI; higher only keeps clear
-						cases. Default 60%.
-					</Text>
-				</div>
+				<FoldSection fold={advancedFold}>
+					{#snippet summary()}
+						<Text size="sm"><strong>Advanced</strong></Text>
+						<Text size="sm" tone="muted">
+							Minimum confidence {pct(minConfidence ?? 0.6)}
+						</Text>
+					{/snippet}
+					<div class="conf">
+						<Slider
+							label="Minimum confidence"
+							bind:value={minConfidence}
+							min={0.3}
+							max={0.95}
+							step={0.05}
+							format={pct}
+						/>
+						<Text size="xs" tone="muted">
+							Passages the model flags with less confidence than this are ignored. Lower catches
+							more but adds false alarms on proposals that legitimately discuss AI; higher only
+							keeps clear cases. Default 60%.
+						</Text>
+					</div>
+				</FoldSection>
 			{/if}
 		</div>
 

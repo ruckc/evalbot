@@ -112,6 +112,11 @@ to the signature and note it.
   ('none'|'queued'|'running'|'done'|'error'), `screening_at`, `screening_error`, `screening_hash`; `queue_items`
   rebuilt (rows copied): kind also 'screen' (document_id required), criterion_id nullable (required for grade/
   compile). Existing files have no scan row (= unscanned → background rescan); content hashes and grades untouched.
+- **v13 (finding reviews)**: `document_findings.fingerprint` (backfilled with `findingFingerprint(file sha256, {kind,
+page, excerpt})` from `@evalbot/integrity`; '' file hash for rows without a file), `document_findings.active_content`
+  (JSON ActiveContentDetail, NULL until a rescan), index (document_id, fingerprint); `finding_reviews` (document_id FK
+  cascade, fingerprint, status 'dismissed'|'accepted', note, reviewed_at; PK (document_id, fingerprint)). Content hashes
+  untouched (no review exists yet). Ships with scanner 1.3.0, so every file is rescanned at startup.
 
 ### `#lib/server/repo.ts` (server agent) — all synchronous, returns domain types from `#lib/types`
 
@@ -386,6 +391,34 @@ settings.integrity.hiddenTextPolicy, flagged)`, flagged = screening spans with c
   else warning. Findings below minConfidence are stored but hidden from reads/summaries/flags. Results are
   discarded if the submission changed meanwhile (`screeningInputHash`). Persisted, paused, cancellable (state
   restored from `options.prevScreening`), recovered at startup like compile jobs; content changes reset it.
+- **Fingerprints** (scanner 1.3.0): every finding has `fingerprint` = first 32 hex of sha256 over kind, the file's
+  sha256, page and the normalized (whitespace-collapsed, lowercased) excerpt — plus mechanism/trigger/targets/code/
+  payload for active content. Not ids, not `detail`, not order. The scanners set it; the app sets it for name and
+  screening findings (and `insertFindings` fills any missing one) with `findingFingerprint`.
+- **Active content details**: every 'pdf-active-content' / 'docx-active-content' finding carries `activeContent`
+  (trigger, mechanism, one-sentence summary, defanged targets, behaviours recognized by regex, display-safe code ≤ 4 KB,
+  payload name/type/size/sha256). Static only: PDFs are parsed into plain dictionaries (structural walk: OpenAction,
+  catalog /AA, Names/JavaScript, pages' /AA and annotations' /A and /AA, AcroForm fields, /Next chains, then a sweep for
+  unlinked actions); streams decoded only with Flate/ASCIIHex/ASCII85 inside the 64 MB per-file budget (JS ≤ 4 MB,
+  payload hashing ≤ 16 MB). Identical items in several places are grouped; ≤ 50 findings per file.
+- **Reviews** (`finding_reviews`, `#lib/server/reviews.ts`, POST /api/documents/[id]/findings/review): keyed by
+  (document, fingerprint), never deleted by rescans (they apply again to identical findings). Summary counts
+  (`findings`/`high`/`warning`/`info`/`hiddenChars`) cover OPEN findings only; `reviewed {accepted, dismissed}`.
+  `hiddenChars` subtracts reviewed hidden segments (smuggled tag characters always stay counted).
+  - **dismissed**: hides the alert only. Judge text, content hash, evidence sources unchanged.
+  - **accepted**: the content is legitimate and goes to judges as ordinary text (`judgeText(…, accepted)`):
+    - hidden-text findings (pdf-invisible-render / low-contrast / tiny / off-page / covered / annotation, docx-hidden /
+      low-contrast / tiny / offpage-textbox / comment / alt-text…; matched to their hidden segment by
+      `segmentFingerprint`): the segment is put back as plain text in every policy (inline at its offset, side content
+      at the end like 'include'), not wrapped in HIDDEN markers, not counted in the "removed" line;
+    - llm-injection (screening): its span is no longer wrapped in the FLAGGED_PASSAGE marker;
+    - unicode-tags / unicode-bidi / unicode-invisible: no effect — `sanitizeForJudge` keeps neutralizing smuggling
+      characters in all text, accepted or not; injection-phrase / unicode-homoglyph / encoded-blob / metadata /
+      active-content / filename findings: no effect (judge text never treated them specially).
+    - Evidence quoting accepted text gets source 'visible' (`withoutAcceptedSegments` / `activeFlags`).
+  - Accept / un-accept changes the judge text → `refreshContentHash` → the submission's grades go stale like after a
+    rescan (no regrade is queued). The response carries `judgeTextChanged`.
+  - **open**: deletes the review (policy treatment again).
 
 ### `extractDocx` (in `@evalbot/integrity`) — Word text extraction
 
@@ -620,6 +653,10 @@ GET/POST        /api/rubrics/[id]/documents POST multipart: "files" (PDFs, .docx
                                             body over BODY_SIZE_LIMIT → 413.
 GET/DELETE      /api/documents/[id]         EvalDocument incl. files + skipped; DELETE removes uploads/<id>/ + legacy file
 GET             /api/documents/[id]/pages   DocumentPage[] (fileId, fileName, page, text) by file order, page
+GET             /api/documents/[id]/findings  ReviewedFinding[] (?fileId=; review null when open)
+POST            /api/documents/[id]/findings/review  {fingerprints: string[] 1..500, status: 'dismissed'|'accepted'|'open',
+                                            note? ≤ 2000} → {findings: ReviewedFinding[], summary: IntegritySummary,
+                                            judgeTextChanged}; unknown fingerprints → 400; publishes `document`
 GET             /api/documents/[id]/files/[fileId]  serves that file: PDF inline, .docx as attachment
                                             (application/vnd.openxmlformats-officedocument.wordprocessingml.document);
                                             RFC 5987 filename

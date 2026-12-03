@@ -127,7 +127,9 @@ export interface DocxSpec {
 	headers?: string[];
 	footers?: string[];
 	/** Other package parts (path → full XML), e.g. customXml/item1.xml; content type application/xml. */
-	extraParts?: Record<string, string>;
+	extraParts?: Record<string, string | Uint8Array>;
+	/** Extra <Default …/> / <Override …/> elements of [Content_Types].xml. */
+	contentTypes?: string[];
 	/** Extra <Relationship …/> elements of word/_rels/document.xml.rels. */
 	rels?: string[];
 }
@@ -194,7 +196,9 @@ export function buildDocx(spec: DocxSpec): Uint8Array {
 				`<Relationship Id="rId${what}${i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/${what}" Target="${name}"/>`
 			);
 		});
-	for (const [path, xml] of Object.entries(spec.extraParts ?? {})) files[path] = strToU8(xml);
+	for (const [path, xml] of Object.entries(spec.extraParts ?? {}))
+		files[path] = typeof xml === 'string' ? strToU8(xml) : xml;
+	overrides.push(...(spec.contentTypes ?? []));
 	if (spec.styles != null) {
 		files['word/styles.xml'] = strToU8(`<w:styles ${ns}>${spec.styles}</w:styles>`);
 		overrides.push(`<Override PartName="/word/styles.xml" ContentType="${ct('styles')}"/>`);

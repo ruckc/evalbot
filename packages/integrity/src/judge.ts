@@ -1,6 +1,7 @@
 // Judge-facing text under a HiddenTextPolicy, and matching evidence quotes against hidden text.
 import type { HiddenTextPolicy } from './types.ts';
-import { normalizeForMatching, sanitizeForJudge } from './text.ts';
+import { displaySafe, normalizeForMatching, sanitizeForJudge } from './text.ts';
+import { findingFingerprint } from './fingerprint.ts';
 import { candidateText } from './candidate.ts';
 import type { HiddenSegment, ScannedPage } from './types.ts';
 
@@ -31,6 +32,58 @@ export interface FlaggedSpan {
 	start: number;
 	end: number;
 	label?: string;
+	/** Fingerprint of the finding that flagged it (an accepted finding's span is not flagged). */
+	fingerprint?: string;
+}
+
+/**
+ * Findings a reviewer ACCEPTED as legitimate content, for one file: their fingerprints and the file's
+ * content hash (sha256 of its bytes, as used in the fingerprints).
+ */
+export interface AcceptedFindings {
+	fileHash: string;
+	fingerprints: ReadonlySet<string>;
+}
+
+/**
+ * Fingerprint of the finding that reports a hidden segment (its hiding technique: kind, page,
+ * display-safe text), as produced by the scanners' segment findings.
+ */
+export function segmentFingerprint(fileHash: string, page: number, seg: HiddenSegment): string {
+	return findingFingerprint(fileHash, { kind: seg.kind, page, excerpt: displaySafe(seg.text) });
+}
+
+/** Whether the finding reporting this hidden segment was accepted. */
+export function isSegmentAccepted(
+	accepted: AcceptedFindings | null | undefined,
+	page: number,
+	seg: HiddenSegment
+): boolean {
+	return (
+		!!accepted?.fingerprints.size &&
+		accepted.fingerprints.has(segmentFingerprint(accepted.fileHash, page, seg))
+	);
+}
+
+/** Pages without their accepted hidden segments (for attributing quotes: accepted text counts as visible). */
+export function withoutAcceptedSegments(
+	pages: ScannedPage[],
+	accepted: AcceptedFindings | null | undefined
+): ScannedPage[] {
+	if (!accepted?.fingerprints.size) return pages;
+	return pages.map((p) => ({
+		...p,
+		hiddenSegments: p.hiddenSegments.filter((s) => !isSegmentAccepted(accepted, p.page, s))
+	}));
+}
+
+/** Flagged spans minus those whose finding was accepted. */
+export function activeFlags(
+	flagged: FlaggedSpan[],
+	accepted: AcceptedFindings | null | undefined
+): FlaggedSpan[] {
+	if (!accepted?.fingerprints.size) return flagged;
+	return flagged.filter((f) => !(f.fingerprint && accepted.fingerprints.has(f.fingerprint)));
 }
 
 function mergeSpans(spans: FlaggedSpan[]): [number, number][] {
@@ -79,25 +132,39 @@ function renderVisible(text: string, start: number, flags: [number, number][]): 
  * hidden parts just follow the policy.
  * In every policy, Unicode TAG characters and bidi controls are replaced with visible placeholders and
  * invisible zero-width characters are removed (see sanitizeForJudge).
+ * `accepted` (reviewer-accepted findings of this file): an accepted hidden segment is given as
+ * ordinary text in every policy (inline at its place, side content at the end, like 'include'; not
+ * wrapped, not counted as removed), and an accepted flag (by fingerprint) is not wrapped. The Unicode
+ * sanitizing above still applies to accepted text.
  */
 export function judgeText(
 	pages: ScannedPage[],
 	policy: HiddenTextPolicy,
-	flagged: FlaggedSpan[] = []
+	flagged: FlaggedSpan[] = [],
+	accepted: AcceptedFindings | null = null
 ): string[] {
+	const live = activeFlags(flagged, accepted);
 	return pages.map((p) => {
 		const c = candidateText(p);
-		const flags = mergeSpans(flagged.filter((f) => f.page === p.page));
+		const flags = mergeSpans(live.filter((f) => f.page === p.page));
+		const ok = c.parts.map(
+			(part) =>
+				part.type === 'hidden' &&
+				isSegmentAccepted(accepted, p.page, p.hiddenSegments[part.segment!])
+		);
 		let text = '';
-		for (const part of c.parts) {
+		c.parts.forEach((part, i) => {
 			const s = c.text.slice(part.start, part.end);
-			if (part.type === 'visible') text += renderVisible(s, part.start, flags);
-			else if (policy === 'exclude') continue;
-			else if (part.type === 'sep') text += s;
+			if (part.type === 'visible' || ok[i]) text += renderVisible(s, part.start, flags);
+			else if (part.type === 'sep') {
+				if (policy !== 'exclude' || ok[i - 1] || ok[i + 1]) text += s;
+			} else if (policy === 'exclude') return;
 			else text += policy === 'annotate' ? annotateHidden(s) : s;
-		}
+		});
 		if (policy === 'exclude') {
-			const n = p.hiddenSegments.filter((s) => s.inline).length;
+			const n = p.hiddenSegments.filter(
+				(s) => s.inline && !isSegmentAccepted(accepted, p.page, s)
+			).length;
 			if (n) text = text.replace(/\s+$/, '') + (text.trim() ? '\n' : '') + removedMarker(n);
 		}
 		return sanitizeForJudge(text);

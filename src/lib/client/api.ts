@@ -11,8 +11,8 @@ import type {
 	Criterion,
 	DiagnosticsSettings,
 	DocumentFile,
-	DocumentFinding,
 	IntegritySettings,
+	IntegritySummary,
 	DocumentPage,
 	EditProposal,
 	EvalDocument,
@@ -31,8 +31,12 @@ import type {
 	Rubric,
 	RubricChange,
 	RubricEdit,
+	ReviewedFinding,
 	UsageTotals
 } from '#lib/types';
+
+/** Review status sent to `POST /api/documents/[id]/findings/review` ('open' reopens). */
+export type FindingReviewStatus = 'dismissed' | 'accepted' | 'open';
 
 export class ApiError extends Error {
 	status: number;
@@ -537,13 +541,40 @@ export const api = {
 	},
 
 	// document integrity
-	/** GET /api/documents/[id]/findings (optionally one file's). */
-	async documentFindings(id: string, fileId?: string, f?: Fetch) {
+	/** GET /api/documents/[id]/findings (optionally one file's); each finding carries its review (null = open). */
+	async documentFindings(id: string, fileId?: string, f?: Fetch): Promise<ReviewedFinding[]> {
 		const qs = fileId ? `?fileId=${encodeURIComponent(fileId)}` : '';
-		return list<DocumentFinding>(
+		return list<ReviewedFinding>(
 			await request('GET', `/api/documents/${encodeURIComponent(id)}/findings${qs}`, undefined, f),
 			'findings'
+		).map((x) => ({ ...x, review: x.review ?? null }));
+	},
+	/**
+	 * POST /api/documents/[id]/findings/review — accepts, dismisses or reopens ('open') findings by
+	 * fingerprint. Accepting sends the finding's text to the judges as ordinary text; dismissing only
+	 * hides the alert. Resolves to all of the submission's findings and its summary (counts open findings only).
+	 */
+	async reviewFindings(
+		id: string,
+		body: { fingerprints: string[]; status: FindingReviewStatus; note?: string }
+	): Promise<{
+		findings: ReviewedFinding[] | null;
+		summary: IntegritySummary | null;
+		/** True when the judge-facing text changed (accepting includes the text; grades become stale). */
+		judgeTextChanged: boolean;
+	}> {
+		const json = await request<unknown>(
+			'POST',
+			`/api/documents/${encodeURIComponent(id)}/findings/review`,
+			body
 		);
+		const o = json && typeof json === 'object' ? (json as Record<string, unknown>) : {};
+		const findings = Array.isArray(o.findings)
+			? (o.findings as ReviewedFinding[]).map((x) => ({ ...x, review: x.review ?? null }))
+			: null;
+		const summary =
+			o.summary && typeof o.summary === 'object' ? (o.summary as IntegritySummary) : null;
+		return { findings, summary, judgeTextChanged: o.judgeTextChanged === true };
 	},
 	/** POST /api/documents/[id]/rescan — re-runs the integrity scan; resolves to the updated submission when returned. */
 	async rescanDocument(id: string): Promise<EvalDocument | null> {

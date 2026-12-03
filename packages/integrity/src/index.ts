@@ -22,13 +22,24 @@ export {
 	type ParseLimits
 } from './parse.ts';
 export {
+	ACTIVE_CODE_MAX_CHARS,
 	altChunkText,
+	defang,
 	docxActiveContent,
 	EXECUTABLE_EXTENSIONS,
 	fieldActiveContent,
+	jsBehaviours,
 	pdfActiveContentFromBytes,
 	uriScheme
 } from './active.ts';
+export {
+	FINGERPRINT_LENGTH,
+	findingFingerprint,
+	normalizeFingerprintText,
+	sha256Hex,
+	withFingerprints,
+	type FingerprintInput
+} from './fingerprint.ts';
 export { scanName } from './names.ts';
 export type { ParseMessage, ParseRequest } from './worker.ts';
 export {
@@ -61,8 +72,13 @@ export {
 	type ScreeningChunk
 } from './screening.ts';
 export {
+	activeFlags,
+	type AcceptedFindings,
 	FLAGGED_PASSAGE_WRAPPER,
 	flaggedPassage,
+	isSegmentAccepted,
+	segmentFingerprint,
+	withoutAcceptedSegments,
 	annotateHidden,
 	type FlaggedSpan,
 	judgeText,
@@ -72,6 +88,7 @@ export {
 	type QuoteLocation
 } from './judge.ts';
 export type {
+	ActiveContentDetail,
 	DocumentFinding,
 	FindingKind,
 	FindingSeverity,

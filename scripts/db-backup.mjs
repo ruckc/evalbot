@@ -6,7 +6,7 @@ import { join } from 'node:path';
 
 const dataDir = process.env.EVALBOT_DATA_DIR ?? 'data';
 const db = new DatabaseSync(join(dataDir, 'evalbot.db'));
-const version = Object.values(db.prepare('PRAGMA user_version').get())[0];
+const version = String(Object.values(db.prepare('PRAGMA user_version').get() ?? {})[0] ?? '0');
 const label = (process.argv[2] ?? new Date().toISOString().replace(/[:.]/g, '-')).replace(
 	/[^A-Za-z0-9_-]/g,
 	'-'
