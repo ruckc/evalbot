@@ -2,7 +2,16 @@
 	In-app document viewer: one page at a time, scaled to fit, turned by whole pages (buttons, keys,
 	wheel/trackpad, swipe). PDFs are rendered with pdf.js (canvas + selectable text layer); Word files
 	show their extracted text per page. A cited quote is highlighted on the page.
+
+	Review mode: a panel beside the page lists the file's integrity findings (FindingsPanel); findings
+	with a location are outlined on the page, colour-coded by severity, and can be stepped through and
+	accepted / dismissed / reopened with the same semantics as the Integrity tab (FindingReviews).
 -->
+<script module lang="ts">
+	/** Whether the reader keeps the findings panel open (remembered while the page is loaded). */
+	let panelPref = true;
+</script>
+
 <script lang="ts">
 	import {
 		Button,
@@ -12,11 +21,12 @@
 		Select,
 		Spinner,
 		Tag,
-		Text
+		Text,
+		Toaster
 	} from '@ruckc/truss-ui';
 	import { tick, untrack } from 'svelte';
 	import type { TextLayer } from 'pdfjs-dist';
-	import { api, errorMessage } from '#lib/client/api';
+	import { api, errorMessage, type FindingReviewStatus } from '#lib/client/api';
 	import {
 		approxPages,
 		filesOf,
@@ -24,11 +34,31 @@
 		pageHeading,
 		textViewerHref
 	} from '#lib/client/documents';
+	import { FindingReviews } from '#lib/client/finding-review.svelte';
+	import {
+		SEVERITY,
+		filterFindings,
+		findingKey,
+		findingLabel,
+		findingsInPageOrder,
+		reviewCounts,
+		reviewState,
+		successorAfterRemoval,
+		type ReviewFilter
+	} from '#lib/client/integrity';
 	import { loadPdfJs, openPdf } from '#lib/client/pdfjs';
 	import { findQuote, rangesBySegment, splitHighlighted } from '#lib/client/quote-match';
-	import type { DocumentPage, EvalDocument } from '#lib/types';
-	import type { PdfBox } from '#lib/client/viewer.svelte';
+	import type { DocumentPage, EvalDocument, IntegritySummary, ReviewedFinding } from '#lib/types';
 	import { isolate } from '#lib/client/bidi';
+	import FindingAcceptDialog from '../submissions/FindingAcceptDialog.svelte';
+	import FindingsPanel from './FindingsPanel.svelte';
+	import {
+		boxToPageRect,
+		rectOffPage,
+		scrollToShow,
+		validBox,
+		type PageRect
+	} from './finding-boxes';
 	import { PdfPages, type PageSize } from './pdf-pages';
 	import { SwipePager, WheelPager, type Step } from './paging';
 
@@ -38,16 +68,16 @@
 		fileId = undefined,
 		page = null,
 		quote = null,
-		bbox = null,
-		bboxLabel = null,
-		seq = 0
+		review = false,
+		finding = null,
+		seq = 0,
+		onreviewed = undefined,
+		onregrade = undefined,
+		regradeBlock = undefined,
+		regrading = false
 	}: {
-		/** Area to outline on the opening page (PDF user space). */
-		bbox?: PdfBox | null;
-		/** Label shown with the outlined area. */
-		bboxLabel?: string | null;
 		open?: boolean;
-		/** The submission to show. */
+		/** The submission to show (pass the live copy, so review counts stay current). */
 		doc: EvalDocument | null | undefined;
 		/** File to open (defaults to the first file). */
 		fileId?: string;
@@ -55,8 +85,19 @@
 		page?: number | null;
 		/** Quote to highlight (on the opening file). */
 		quote?: string | null;
-		/** Change to re-apply fileId/page/quote while the viewer is already open. */
+		/** Open the integrity findings panel (review mode). */
+		review?: boolean;
+		/** Finding to open on (fingerprint or id, see `findingKey`); implies `review`. */
+		finding?: string | null;
+		/** Change to re-apply fileId/page/quote/finding while the viewer is already open. */
 		seq?: number;
+		/** Called with the submission's new integrity summary after a finding review. */
+		onreviewed?: (docId: string, summary: IntegritySummary) => void;
+		/** Grades the submission's stale cells (offered once accepting changed the judge text). */
+		onregrade?: (docId: string) => void;
+		/** Why grading the submission is unavailable. */
+		regradeBlock?: string;
+		regrading?: boolean;
 	} = $props();
 
 	type Mode = 'page' | 'width';
@@ -74,35 +115,33 @@
 	let quoteFileId = $state<string | null>(null);
 	let quotePage = $state<number | null>(null);
 	let activeQuote = $state<string | null>(null);
-	/** Outlined area: on this file + page only. */
-	let boxTarget = $state<{
-		fileId: string;
-		page: number;
-		box: PdfBox;
-		label: string | null;
-	} | null>(null);
 
 	const file = $derived(files.find((f) => f.id === curFileId) ?? files[0]);
 	const isPdf = $derived(file?.kind !== 'docx');
+	/** Only the submission's identity re-initializes the viewer (live updates of `doc` don't). */
+	const docId = $derived(doc?.id);
 
 	// ---- (re)initialize when opened or re-targeted ----
 	$effect(() => {
 		void seq;
-		if (!open || !doc) return;
+		void docId;
+		if (!open) return;
 		const fid = fileId;
 		const pg = page;
 		const q = quote?.trim() || null;
-		const bx = bbox;
-		const bl = bboxLabel;
+		const fk = finding;
+		const rv = review || !!fk;
 		untrack(() => {
+			if (!doc) return;
 			const fs = filesOf(doc);
 			curFileId = fid && fs.some((f) => f.id === fid) ? fid : fs[0]?.id;
 			curPage = Math.max(1, pg ?? 1);
-			boxTarget =
-				bx && curFileId && pg && [bx.x, bx.y, bx.width, bx.height].every(Number.isFinite)
-					? { fileId: curFileId, page: pg, box: bx, label: bl ?? null }
-					: null;
-			boxRect = null;
+			reviewMode = rv;
+			panelOpen = rv || panelPref;
+			pendingFinding = rv ? (fk ? { key: fk } : { first: true }) : null;
+			selKey = null;
+			findingRects = null;
+			filter = 'open';
 			activeQuote = q;
 			quoteFileId = q ? (curFileId ?? null) : null;
 			quotePage = q ? (pg ?? null) : null;
@@ -122,10 +161,14 @@
 	let pdfError = $state<string | null>(null);
 	let retry = $state(0);
 
+	// Keyed by ids (not the objects), so live updates of the submission don't restart a load.
+	const fileKey = $derived(file?.id);
+	const fileKind = $derived(file?.kind);
+
 	$effect(() => {
-		if (!open || !doc || !file || file.kind === 'docx') return;
-		const fid = file.id;
-		const url = api.documentFilePageUrl(doc.id, fid);
+		if (!open || !docId || !fileKey || fileKind === 'docx') return;
+		const fid = fileKey;
+		const url = api.documentFilePageUrl(docId, fid);
 		void retry;
 		const cached = pdfCache.get(fid);
 		if (cached) {
@@ -179,9 +222,9 @@
 	let textError = $state<string | null>(null);
 
 	$effect(() => {
-		if (!open || !doc || file?.kind !== 'docx') return;
+		if (!open || !docId || fileKind !== 'docx') return;
 		void retry;
-		const id = doc.id;
+		const id = docId;
 		if (untrack(() => textFor === id && textPages)) return;
 		let cancelled = false;
 		textStatus = 'loading';
@@ -257,8 +300,7 @@
 	function selectFile(id: string) {
 		if (id === curFileId) return;
 		curFileId = id;
-		curPage =
-			id === quoteFileId && quotePage ? quotePage : id === boxTarget?.fileId ? boxTarget.page : 1;
+		curPage = id === quoteFileId && quotePage ? quotePage : 1;
 		pager.reset();
 	}
 
@@ -291,8 +333,56 @@
 		);
 	}
 
+	/** Typing into a field or a list/menu with type-ahead: letter shortcuts stay off. */
+	function typingTarget(t: EventTarget | null) {
+		if (!(t instanceof HTMLElement)) return false;
+		if (t.isContentEditable || t.closest('input, textarea, select')) return true;
+		return !!t.closest(
+			'[role="listbox"], [role="combobox"], [role="option"], [role="menu"], [role="menuitem"]'
+		);
+	}
+
+	/** Finding shortcuts (review panel shown): j/n/] next, k/p/[ previous, a/d/o/e review. */
+	function findingKeyAction(e: KeyboardEvent): (() => void) | null {
+		if (!showPanel || reviews.acceptAsk || typingTarget(e.target)) return null;
+		const f = selected;
+		switch (e.key) {
+			case 'j':
+			case 'n':
+			case ']':
+				return () => stepFinding(1);
+			case 'k':
+			case 'p':
+			case '[':
+				return () => stepFinding(-1);
+			case 'a':
+				return f ? () => void reviewFinding(f, 'accepted') : null;
+			case 'd':
+				return f ? () => void reviewFinding(f, 'dismissed') : null;
+			case 'o':
+				return f ? () => void reviewFinding(f, 'open') : null;
+			case 'e':
+				return f && reviewState(f) !== 'open'
+					? () => noteFinding(f, reviewState(f) as 'accepted' | 'dismissed')
+					: null;
+			case 'A':
+				return f ? () => noteFinding(f, 'accepted') : null;
+			case 'D':
+				return f ? () => noteFinding(f, 'dismissed') : null;
+			default:
+				return null;
+		}
+	}
+
 	function onKey(e: KeyboardEvent) {
 		if (!open || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
+		if (reviews.acceptAsk) return; // the confirmation dialog has the keyboard
+		const act = findingKeyAction(e);
+		if (act) {
+			e.preventDefault();
+			act();
+			return;
+		}
 		if (editableTarget(e.target)) return;
 		const scrolls = !!stageEl && stageEl.scrollHeight > stageEl.clientHeight + 1;
 		switch (e.key) {
@@ -498,60 +588,266 @@
 		};
 	});
 
-	// Outlined area (e.g. an integrity finding): PDF user space → fractions of the page box, so the
-	// overlay scales with the page. convertToViewportPoint applies the view box origin and rotation.
-	let boxRect = $state<{ key: string; l: number; t: number; w: number; h: number } | null>(null);
+	// ---- integrity findings (review mode) ----
+	// Same review state and actions as the Integrity tab; the summary goes back through `onreviewed`.
+	const reviews = new FindingReviews({
+		doc: () => doc,
+		onreviewed: (id, summary) => onreviewed?.(id, summary)
+	});
+	$effect(() => {
+		if (!open) return;
+		return reviews.watch();
+	});
+
+	/** Opened for review: the panel shows even when there is nothing to review. */
+	let reviewMode = $state(false);
+	let panelOpen = $state(false);
+	let filter = $state<ReviewFilter>('open');
+	/** The selected finding (`findingKey`). */
+	let selKey = $state<string | null>(null);
+	/** Finding to select once the findings are loaded (a given one, or the first). */
+	let pendingFinding = $state<{ key: string } | { first: true } | null>(null);
+
+	const allFindings = $derived(reviews.findings ?? []);
+	const showPanel = $derived(panelOpen && (reviewMode || allFindings.length > 0));
+	const fileFindings = $derived(allFindings.filter((f) => f.fileId === file?.id));
+	const fileCounts = $derived(reviewCounts(fileFindings));
+	/** This file's findings under the filter, in page order: the Previous / Next order. */
+	const navList = $derived(findingsInPageOrder(filterFindings(fileFindings, filter)));
+	const selIndex = $derived(selKey ? navList.findIndex((f) => findingKey(f) === selKey) : -1);
+	const selected = $derived(selIndex >= 0 ? navList[selIndex] : null);
+	const openTotal = $derived(reviewCounts(allFindings).open);
+	const otherFiles = $derived(
+		files
+			.filter((f) => f.id !== file?.id && f.status === 'ready')
+			.map((f) => ({
+				id: f.id,
+				name: f.filename,
+				count: filterFindings(
+					allFindings.filter((x) => x.fileId === f.id),
+					filter
+				).length
+			}))
+			.filter((o) => o.count > 0)
+	);
+
+	const navListFor = (fid: string) =>
+		findingsInPageOrder(
+			filterFindings(
+				allFindings.filter((x) => x.fileId === fid),
+				filter
+			)
+		);
+
+	function togglePanel() {
+		panelOpen = !showPanel;
+		panelPref = panelOpen;
+	}
+
+	function setFilter(v: ReviewFilter) {
+		filter = v;
+	}
+
+	// Select the requested finding (or the first one under the filter) once the findings are loaded.
+	$effect(() => {
+		const want = pendingFinding;
+		const list = reviews.findings;
+		if (!want || !open || !list) return;
+		untrack(() => {
+			pendingFinding = null;
+			let f: ReviewedFinding | undefined;
+			if ('key' in want) {
+				f = list.find((x) => findingKey(x) === want.key || x.id === want.key);
+				if (f && reviewState(f) !== filter) filter = 'all';
+			} else {
+				const rank = new Map(files.map((x, i) => [x.id, i]));
+				const ordered = findingsInPageOrder(filterFindings(list, filter)).toSorted(
+					(a, b) => (rank.get(a.fileId) ?? 1e9) - (rank.get(b.fileId) ?? 1e9)
+				);
+				f = ordered.find((x) => x.fileId === curFileId) ?? ordered[0];
+			}
+			if (f) goToFinding(f);
+		});
+	});
+
+	/** Bumped by each navigation to a finding: its outline is scrolled into view once drawn. */
+	let revealReq = $state(0);
+	let revealed = 0;
+
+	/** Selects a finding: its file and page, outlined (or its excerpt highlighted when it has no location). */
+	function goToFinding(f: ReviewedFinding) {
+		if (f.fileId !== curFileId && files.some((x) => x.id === f.fileId)) {
+			curFileId = f.fileId;
+			curPage = 1;
+			pager.reset();
+		}
+		selKey = findingKey(f);
+		if (f.page !== null) go(f.page);
+		// Without a location, highlight the text itself when the excerpt is plain (no escapes).
+		const plain =
+			!validBox(f.bbox) && f.page !== null && f.excerpt && !f.excerpt.includes('⟨')
+				? f.excerpt.slice(0, 300)
+				: null;
+		activeQuote = plain;
+		quoteFileId = plain ? f.fileId : null;
+		quotePage = plain ? f.page : null;
+		elsewhere = null;
+		searchedKey = '';
+		revealReq++;
+	}
+
+	function stepFinding(dir: 1 | -1) {
+		const list = navList;
+		if (!list.length) return;
+		let i: number;
+		if (selIndex >= 0) i = Math.min(Math.max(selIndex + dir, 0), list.length - 1);
+		else {
+			// Nothing selected: start from the page on screen.
+			const pg = (f: ReviewedFinding) => f.page ?? 0;
+			i =
+				dir > 0
+					? list.findIndex((f) => pg(f) >= curPage)
+					: list.findLastIndex((f) => pg(f) <= curPage);
+			if (i < 0) i = dir > 0 ? list.length - 1 : 0;
+		}
+		goToFinding(list[i]);
+	}
+
+	/**
+	 * A reviewed finding leaves the list unless All (or its new state) is shown: then move on to the
+	 * one that takes its place (fast triage), as soon as the review is confirmed.
+	 */
+	function advanceHooks(f: ReviewedFinding, status: FindingReviewStatus) {
+		return {
+			onconfirmed: () => {
+				if (filter === 'all' || filter === status) return;
+				const list = navList;
+				const cur = list.find((x) => findingKey(x) === findingKey(f));
+				if (!cur) return;
+				const next = successorAfterRemoval(list, cur);
+				if (next) goToFinding(next);
+			}
+		};
+	}
+
+	async function reviewFinding(f: ReviewedFinding, status: FindingReviewStatus) {
+		if (!f.fingerprint || reviewState(f) === status) return;
+		selKey = findingKey(f);
+		await reviews.review([f], status, undefined, advanceHooks(f, status));
+	}
+
+	function noteFinding(f: ReviewedFinding, status: 'accepted' | 'dismissed') {
+		if (!f.fingerprint) return;
+		selKey = findingKey(f);
+		reviews.startNote(f, status);
+	}
+
+	// Outlines: PDF user space → fractions of the page box, so they scale with the page (see
+	// finding-boxes.ts: the viewport transform applies the crop box origin and /Rotate).
+	type FindingRect = { f: ReviewedFinding; key: string; r: PageRect; off: boolean };
+	let findingRects = $state.raw<{ page: string; rects: FindingRect[] } | null>(null);
+	const pageFindings = $derived(
+		showPanel && isPdf ? navList.filter((f) => f.page === curPage && validBox(f.bbox)) : []
+	);
 	$effect(() => {
 		const p = pdfPages;
 		const n = curPage;
-		const bt = boxTarget;
-		if (!p || !bt || p.fileId !== bt.fileId || n !== bt.page || !pageReady) return;
+		const list = pageFindings;
+		if (!p || !pageReady || !list.length || p.fileId !== curFileId) {
+			findingRects = null;
+			return;
+		}
 		let stale = false;
 		p.page(n)
 			.then((pg) => {
 				if (stale) return;
 				const vp = pg.getViewport({ scale: 1 });
-				const { x, y, width, height } = bt.box;
-				const [x1, y1] = vp.convertToViewportPoint(x, y) as [number, number];
-				const [x2, y2] = vp.convertToViewportPoint(x + width, y + height) as [number, number];
-				const pad = 2; // keep a thin box visible
-				const l = Math.min(x1, x2) - pad;
-				const t = Math.min(y1, y2) - pad;
-				boxRect = {
-					key: `${p.fileId}:${n}`,
-					l: l / vp.width,
-					t: t / vp.height,
-					w: (Math.abs(x2 - x1) + 2 * pad) / vp.width,
-					h: (Math.abs(y2 - y1) + 2 * pad) / vp.height
+				findingRects = {
+					page: `${p.fileId}:${n}`,
+					rects: list.map((f) => {
+						const r = boxToPageRect(vp, f.bbox!);
+						return { f, key: findingKey(f), r, off: rectOffPage(r) };
+					})
 				};
-				revealBox();
 			})
 			.catch(() => {});
 		return () => {
 			stale = true;
 		};
 	});
-	const shownBox = $derived(
-		boxRect && boxTarget && boxRect.key === `${curFileId}:${curPage}` ? boxRect : null
+	const shownRects = $derived(
+		findingRects && findingRects.page === `${curFileId}:${curPage}` ? findingRects.rects : []
 	);
-	/** Whether the box is (at least partly) on the page; off-page text gets a note instead. */
-	const boxOffPage = $derived(
-		!!shownBox &&
-			(shownBox.l + shownBox.w <= 0 ||
-				shownBox.t + shownBox.h <= 0 ||
-				shownBox.l >= 1 ||
-				shownBox.t >= 1)
+	const selRect = $derived(shownRects.find((x) => x.key === selKey) ?? null);
+	/** On-page outlines, the selected one last (drawn on top). */
+	const drawRects = $derived(
+		shownRects
+			.filter((x) => !x.off)
+			.toSorted((a, b) => Number(a.key === selKey) - Number(b.key === selKey))
 	);
 
-	function revealBox() {
-		void tick().then(() => {
-			const el = stageEl;
-			const box = el?.querySelector('.ev-box');
-			if (!el || !box || el.scrollHeight <= el.clientHeight + 1) return;
-			const top = box.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop;
-			el.scrollTop = Math.max(0, top - el.clientHeight / 3);
-		});
+	$effect(() => {
+		const n = revealReq;
+		const r = selRect;
+		if (!n || n === revealed || !r) return;
+		revealed = n;
+		if (!r.off) revealSelected();
+	});
+
+	/** In a scrollable page (zoomed to width), centre the selected outline. */
+	function revealSelected() {
+		void tick().then(() =>
+			requestAnimationFrame(() => {
+				const el = stageEl;
+				const box = el?.querySelector<HTMLElement>('.ev-fbox.sel');
+				if (!el || !box || el.scrollHeight <= el.clientHeight + 1) return;
+				const b = box.getBoundingClientRect();
+				const top = b.top - el.getBoundingClientRect().top + el.scrollTop;
+				el.scrollTop = scrollToShow({ top, height: b.height }, el.clientHeight, el.scrollHeight);
+			})
+		);
 	}
+
+	/** Where the selected finding is shown (or why it can't be outlined). */
+	function locNote(f: ReviewedFinding): { text: string; tone?: 'muted' | 'warning' } | null {
+		if (f.page === null) return { text: 'Applies to the whole file, not to a place on a page.' };
+		if (f.fileId !== curFileId || f.page !== curPage)
+			return { text: `On ${approx ? 'page ~' : 'page '}${f.page}.` };
+		const hl = currentHl && currentHl.status !== 'missing';
+		if (!isPdf)
+			return {
+				text: hl
+					? 'Location on page unknown; the excerpt is highlighted in the page text.'
+					: 'Location on page unknown.'
+			};
+		if (validBox(f.bbox)) {
+			if (!selRect || selRect.key !== findingKey(f)) return null;
+			return selRect.off
+				? {
+						text: 'This text is placed outside the visible page area, so it cannot be outlined.',
+						tone: 'warning'
+					}
+				: { text: 'Outlined on the page.' };
+		}
+		return {
+			text: hl
+				? 'Location on page unknown; the excerpt is highlighted in the page text.'
+				: 'Location on page unknown.'
+		};
+	}
+
+	function whereFinding(f: ReviewedFinding): string {
+		const fl = files.find((x) => x.id === f.fileId);
+		const p =
+			f.page === null
+				? 'Document-level'
+				: `${fl?.pageBasis === 'estimated' ? 'p. ~' : 'p. '}${f.page}`;
+		return files.length > 1 ? `${fl?.filename ?? 'Unknown file'} · ${p}` : p;
+	}
+
+	const pageLabel = (n: number) => `${file?.pageBasis === 'estimated' ? 'Page ~' : 'Page '}${n}`;
+	const boxLabel = (f: ReviewedFinding) =>
+		`${findingLabel(f.kind)} (${SEVERITY[f.severity].label.toLowerCase()})`;
 
 	function markRanges(div: HTMLElement, ranges: [number, number][]) {
 		const text = div.textContent ?? '';
@@ -759,26 +1055,16 @@
 				/>
 			{/if}
 
-			{#if boxTarget && boxTarget.fileId === curFileId}
-				<div class="grp quote" aria-live="polite">
-					{#if curPage !== boxTarget.page}
-						<Button
-							size="sm"
-							variant="minimal"
-							icon="arrow-left"
-							onclick={() => go(boxTarget?.page ?? 1)}
-						>
-							Flagged area on p. {boxTarget.page}
-						</Button>
-					{:else if boxOffPage}
-						<Tag size="sm" intent="danger" icon="warning">
-							Flagged text lies outside the visible page
-						</Tag>
-					{:else if shownBox}
-						<Tag size="sm" intent="danger" icon="warning" title={boxTarget.label ?? undefined}>
-							Flagged area outlined
-						</Tag>
-					{/if}
+			{#if showPanel && selected && selected.page !== null && selected.page !== curPage}
+				<div class="grp quote">
+					<Button
+						size="sm"
+						variant="minimal"
+						icon="arrow-left"
+						onclick={() => selected && goToFinding(selected)}
+					>
+						Selected finding on p. {approx ? '~' : ''}{selected.page}
+					</Button>
 				</div>
 			{/if}
 			{#if currentHl}
@@ -821,6 +1107,22 @@
 			{/if}
 
 			<div class="grp end">
+				{#if allFindings.length || reviewMode}
+					<Button
+						size="sm"
+						variant={showPanel ? 'tonal' : 'minimal'}
+						icon="shield"
+						pressed={showPanel}
+						count={openTotal || undefined}
+						collapseLabelBelow={900}
+						tooltip={showPanel
+							? 'Hide the integrity findings'
+							: 'Show the integrity findings: hidden text and other flagged content'}
+						onclick={togglePanel}
+					>
+						Findings
+					</Button>
+				{/if}
 				{#if newTabHref}
 					<Button
 						size="sm"
@@ -854,98 +1156,141 @@
 
 		<div class="sr" aria-live="polite" aria-atomic="true">{announce}</div>
 
-		<!-- Focusable when the page area scrolls (fit width, Word text), so keyboard users can scroll it. -->
-		<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-		<div
-			class="stage"
-			class:scroll={mode === 'width' || !isPdf}
-			bind:this={stageEl}
-			tabindex={mode === 'width' || !isPdf ? 0 : -1}
-			role="region"
-			aria-label={announce ? `${title}, ${announce.toLowerCase()}` : title}
-			ontouchstart={(e) => swiper.start(e)}
-			ontouchend={(e) =>
-				swiper.end(e, !(stageEl && stageEl.scrollHeight > stageEl.clientHeight + 1))}
-		>
-			{#if failed}
-				<div class="center">
-					<EmptyState
-						intent="danger"
-						icon="error"
-						title={isPdf ? "Couldn't load this PDF" : "Couldn't load this file's text"}
-						description={failMessage}
-					>
-						{#snippet actions()}
-							<Button icon="refresh" onclick={retryLoad}>Retry</Button>
-							{#if newTabHref}
-								<Button
-									variant="minimal"
-									icon="external-link"
-									href={newTabHref}
-									target="_blank"
-									rel="noopener"
-								>
-									Open in new tab
-								</Button>
+		<div class="main" class:with-panel={showPanel}>
+			<!-- Focusable when the page area scrolls (fit width, Word text), so keyboard users can scroll it. -->
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+			<div
+				class="stage"
+				class:scroll={mode === 'width' || !isPdf}
+				bind:this={stageEl}
+				tabindex={mode === 'width' || !isPdf ? 0 : -1}
+				role="region"
+				aria-label={announce ? `${title}, ${announce.toLowerCase()}` : title}
+				ontouchstart={(e) => swiper.start(e)}
+				ontouchend={(e) =>
+					swiper.end(e, !(stageEl && stageEl.scrollHeight > stageEl.clientHeight + 1))}
+			>
+				{#if failed}
+					<div class="center">
+						<EmptyState
+							intent="danger"
+							icon="error"
+							title={isPdf ? "Couldn't load this PDF" : "Couldn't load this file's text"}
+							description={failMessage}
+						>
+							{#snippet actions()}
+								<Button icon="refresh" onclick={retryLoad}>Retry</Button>
+								{#if newTabHref}
+									<Button
+										variant="minimal"
+										icon="external-link"
+										href={newTabHref}
+										target="_blank"
+										rel="noopener"
+									>
+										Open in new tab
+									</Button>
+								{/if}
+							{/snippet}
+						</EmptyState>
+					</div>
+				{:else if isPdf}
+					{#if pdfPages && dims && pageBox.w && dimsKey.startsWith(`${pdfPages.fileId}:`)}
+						<div
+							class="ev-page"
+							style:width="{pageBox.w}px"
+							style:height="{pageBox.h}px"
+							style:--total-scale-factor={cssScale}
+						>
+							<div class="canvas" bind:this={canvasHost}></div>
+							<div class="textLayer" bind:this={textLayerEl}></div>
+							{#each drawRects as x (x.key)}
+								<!-- Mouse shortcut to select a finding; keyboard users step with the panel or j/k. -->
+								<button
+									type="button"
+									tabindex={-1}
+									class="ev-fbox"
+									class:sel={x.key === selKey}
+									data-sev={x.f.severity}
+									data-review={reviewState(x.f)}
+									style:left="{x.r.l * 100}%"
+									style:top="{x.r.t * 100}%"
+									style:width="{x.r.w * 100}%"
+									style:height="{x.r.h * 100}%"
+									title={boxLabel(x.f)}
+									aria-label={`Select finding: ${boxLabel(x.f)}`}
+									onclick={() => goToFinding(x.f)}
+								></button>
+							{/each}
+							{#if rendering}
+								<div class="pagespin"><Spinner size={28} label="Rendering page" /></div>
 							{/if}
-						{/snippet}
-					</EmptyState>
-				</div>
-			{:else if isPdf}
-				{#if pdfPages && dims && pageBox.w && dimsKey.startsWith(`${pdfPages.fileId}:`)}
-					<div
-						class="ev-page"
-						style:width="{pageBox.w}px"
-						style:height="{pageBox.h}px"
-						style:--total-scale-factor={cssScale}
-					>
-						<div class="canvas" bind:this={canvasHost}></div>
-						<div class="textLayer" bind:this={textLayerEl}></div>
-						{#if shownBox && !boxOffPage}
-							<div
-								class="ev-box"
-								style:left="{shownBox.l * 100}%"
-								style:top="{shownBox.t * 100}%"
-								style:width="{shownBox.w * 100}%"
-								style:height="{shownBox.h * 100}%"
-								title={boxTarget?.label ?? 'Flagged area'}
-								aria-hidden="true"
-							></div>
-						{/if}
-						{#if rendering}
-							<div class="pagespin"><Spinner size={28} label="Rendering page" /></div>
-						{/if}
-					</div>
-				{/if}
-				{#if renderError}
-					<div class="overlay">
-						<Text size="sm" tone="danger">Couldn't render this page: {renderError}</Text>
-					</div>
-				{/if}
-			{:else if textPage || textStatus === 'ready'}
-				<article class="textpage" aria-label={pageHeading(curPage, file)}>
-					<header class="textpage-h">
-						<span>{pageHeading(curPage, file)}</span>
-						{#if file?.pageBasis === 'estimated'}
-							<Text as="span" size="xs" tone="muted">
-								This Word file has no recorded page layout; pages are roughly page-sized chunks.
-							</Text>
-						{/if}
-					</header>
-					{#if textPage?.text}
-						<pre>{#each docxParts as part, i (i)}{#if part.hl}<mark class="ev-hl">{part.text}</mark
-									>{:else}{part.text}{/if}{/each}</pre>
-					{:else}
-						<Text size="sm" tone="muted">(no text on this page)</Text>
+						</div>
 					{/if}
-				</article>
-			{/if}
-			{#if loading && !failed}
-				<div class="overlay"><Spinner label={isPdf ? 'Loading PDF' : 'Loading text'} /></div>
+					{#if renderError}
+						<div class="overlay">
+							<Text size="sm" tone="danger">Couldn't render this page: {renderError}</Text>
+						</div>
+					{/if}
+				{:else if textPage || textStatus === 'ready'}
+					<article class="textpage" aria-label={pageHeading(curPage, file)}>
+						<header class="textpage-h">
+							<span>{pageHeading(curPage, file)}</span>
+							{#if file?.pageBasis === 'estimated'}
+								<Text as="span" size="xs" tone="muted">
+									This Word file has no recorded page layout; pages are roughly page-sized chunks.
+								</Text>
+							{/if}
+						</header>
+						{#if textPage?.text}
+							<pre>{#each docxParts as part, i (i)}{#if part.hl}<mark class="ev-hl"
+											>{part.text}</mark
+										>{:else}{part.text}{/if}{/each}</pre>
+						{:else}
+							<Text size="sm" tone="muted">(no text on this page)</Text>
+						{/if}
+					</article>
+				{/if}
+				{#if loading && !failed}
+					<div class="overlay"><Spinner label={isPdf ? 'Loading PDF' : 'Loading text'} /></div>
+				{/if}
+			</div>
+			{#if showPanel}
+				<FindingsPanel
+					{reviews}
+					list={navList}
+					counts={fileCounts}
+					{filter}
+					selectedKey={selected ? selKey : null}
+					textOnly={!isPdf}
+					{otherFiles}
+					{pageLabel}
+					{locNote}
+					noteHooks={(f: ReviewedFinding) =>
+						advanceHooks(f, reviews.noteFor?.status ?? 'dismissed')}
+					onfilter={setFilter}
+					onselect={goToFinding}
+					onstep={stepFinding}
+					onreview={(f: ReviewedFinding, s: FindingReviewStatus) => void reviewFinding(f, s)}
+					onnote={noteFinding}
+					onfile={(id: string) => {
+						const first = navListFor(id)[0];
+						if (first) goToFinding(first);
+						else selectFile(id);
+					}}
+					onclose={togglePanel}
+					onregrade={onregrade && docId ? () => onregrade(docId) : undefined}
+					{regradeBlock}
+					{regrading}
+				/>
 			{/if}
 		</div>
+		<!-- Toasts (e.g. Undo after a review) above this modal dialog; the page's own toaster is behind it. -->
+		{#if open}<Toaster />{/if}
 	</div>
 </Dialog>
+
+<FindingAcceptDialog {reviews} where={whereFinding} />
 
 <style>
 	/* The dialog: as large as the window allows; edge to edge on phones. */
@@ -1044,9 +1389,31 @@
 		clip-path: inset(50%);
 		white-space: nowrap;
 	}
+	/* Page area, with the findings panel beside it (below it on narrow screens). */
+	.main {
+		flex: 1;
+		min-height: 0;
+		display: flex;
+	}
+	.main.with-panel > :global(.panel) {
+		flex: none;
+		width: min(26rem, 40%);
+	}
+	@media (max-width: 900px) {
+		.main.with-panel {
+			flex-direction: column;
+		}
+		.main.with-panel > :global(.panel) {
+			width: auto;
+			max-height: 45%;
+			border-left: 0;
+			border-top: 1px solid var(--tr-outline-variant);
+		}
+	}
 	.stage {
 		position: relative;
 		flex: 1;
+		min-width: 0;
 		min-height: 0;
 		overflow: hidden;
 		display: flex;
@@ -1116,6 +1483,16 @@
 		--text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
 		--min-font-size-inv: calc(1 / var(--min-font-size));
 	}
+	/* pdf.js sizes the layer to the unrotated page and marks the page's /Rotate; turn it into place. */
+	.ev-page :global(.textLayer[data-main-rotation='90']) {
+		transform: rotate(90deg) translateY(-100%);
+	}
+	.ev-page :global(.textLayer[data-main-rotation='180']) {
+		transform: rotate(180deg) translate(-100%, -100%);
+	}
+	.ev-page :global(.textLayer[data-main-rotation='270']) {
+		transform: rotate(270deg) translateX(-100%);
+	}
 	.ev-page :global(.textLayer :is(span, br)) {
 		color: transparent;
 		position: absolute;
@@ -1155,29 +1532,59 @@
 		cursor: default;
 		user-select: none;
 	}
-	.ev-box {
+	/* Finding outlines, colour-coded by severity (fixed colours: they sit on the white page). */
+	.ev-fbox {
+		--c: 37 99 235; /* info: blue */
 		position: absolute;
 		z-index: 2;
 		box-sizing: border-box;
 		min-width: 6px;
 		min-height: 6px;
-		border: 2px solid rgb(220 38 38 / 0.95);
-		background: rgb(220 38 38 / 0.12);
+		margin: 0;
+		padding: 0;
+		border: 1.5px solid rgb(var(--c) / 0.85);
+		background: rgb(var(--c) / 0.1);
 		border-radius: 2px;
-		box-shadow: 0 0 0 3px rgb(220 38 38 / 0.25);
-		pointer-events: none;
+		cursor: pointer;
+	}
+	.ev-fbox[data-sev='high'] {
+		--c: 220 38 38;
+	}
+	.ev-fbox[data-sev='warning'] {
+		--c: 217 119 6;
+	}
+	.ev-fbox[data-review='accepted'],
+	.ev-fbox[data-review='dismissed'] {
+		--c: 100 116 139;
+		border-style: dashed;
+		background: transparent;
+	}
+	.ev-fbox:hover {
+		background: rgb(var(--c) / 0.2);
+	}
+	.ev-fbox.sel {
+		z-index: 3;
+		border-width: 3px;
+		background: rgb(var(--c) / 0.16);
+		box-shadow:
+			0 0 0 2px #fff,
+			0 0 0 5px rgb(var(--c) / 0.55);
 		animation: ev-box-pulse 1.2s ease-out 2;
 	}
 	@keyframes ev-box-pulse {
 		0% {
-			box-shadow: 0 0 0 0 rgb(220 38 38 / 0.6);
+			box-shadow:
+				0 0 0 2px #fff,
+				0 0 0 2px rgb(var(--c) / 0.7);
 		}
 		100% {
-			box-shadow: 0 0 0 12px rgb(220 38 38 / 0);
+			box-shadow:
+				0 0 0 2px #fff,
+				0 0 0 14px rgb(var(--c) / 0);
 		}
 	}
 	@media (prefers-reduced-motion: reduce) {
-		.ev-box {
+		.ev-fbox.sel {
 			animation: none;
 		}
 	}

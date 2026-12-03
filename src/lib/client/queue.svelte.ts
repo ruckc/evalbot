@@ -6,6 +6,7 @@
 import { toasts } from '@ruckc/truss-ui';
 import { api, errorMessage } from './api';
 import { ActivityStream } from './activity.svelte';
+import { isolate } from './bidi';
 import type { QueueCounts, QueueItem } from '#lib/types';
 
 const DEBOUNCE_MS = 300;
@@ -93,6 +94,20 @@ class QueueStore {
 	toastQueued(text: string) {
 		if (this.paused) toasts.warning(`${text} (paused — will start when resumed)`);
 		else toasts.success(text);
+	}
+
+	/**
+	 * Queues grading of one submission (only missing/outdated cells with `onlyStale`) and toasts the
+	 * outcome. Throws on failure (callers toast the error).
+	 */
+	async gradeSubmission(rubricId: string, d: { id: string; filename: string }, onlyStale: boolean) {
+		const r = await api.grade(rubricId, { documentIds: [d.id], onlyStale });
+		if (r.queued)
+			this.toastQueued(
+				`Queued ${r.queued} ${r.queued === 1 ? 'cell' : 'cells'} for ${isolate(d.filename)}`
+			);
+		else toasts.success('Nothing to grade — all cells are up to date');
+		return r.queued;
 	}
 
 	/** Drop items locally right away (after a cancel), before the refetch lands. */

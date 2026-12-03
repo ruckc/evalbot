@@ -3,31 +3,33 @@
 	// rescan and AI-screening actions, and review (accept / dismiss / reopen, one by one or in bulk).
 	// Excerpts and active-content code are shown verbatim as monospace text (the server already made
 	// invisible/control characters visible); nothing here is rendered as HTML or Markdown.
+	// The review state and actions live in FindingReviews (shared with the document viewer's panel).
 	import {
 		Button,
 		Callout,
 		Checkbox,
-		Dialog,
 		Icon,
-		Input,
 		MenuButton,
-		RelativeTime,
 		SegmentedControl,
 		Spinner,
 		Tag,
 		Text,
-		Tooltip,
-		toasts,
-		type MenuEntry
+		Tooltip
 	} from '@ruckc/truss-ui';
 	import { SvelteSet } from 'svelte/reactivity';
-	import { api, errorMessage, type FindingReviewStatus } from '#lib/client/api';
 	import { isolate } from '#lib/client/bidi';
 	import { filesOf, plural } from '#lib/client/documents';
 	import {
+		ACCEPT_HELP,
+		DISMISS_HELP,
+		FindingReviews,
+		NO_FP,
+		REOPEN_HELP
+	} from '#lib/client/finding-review.svelte';
+	import type { FindingReviewStatus } from '#lib/client/api';
+	import {
 		REVIEW_LABEL,
 		SEVERITY,
-		applyReview,
 		filterFindings,
 		findingLabel,
 		groupFindings,
@@ -36,13 +38,13 @@
 		reviewState,
 		reviewedCount,
 		worstSeverity,
-		type ReviewFilter,
-		type ReviewState,
-		type ReviewedSummary
+		type ReviewFilter
 	} from '#lib/client/integrity';
-	import { viewer } from '#lib/client/viewer.svelte';
+	import { showFindings } from '#lib/client/viewer.svelte';
 	import type { EvalDocument, IntegritySummary, ReviewedFinding } from '#lib/types';
-	import ActiveContentPanel from './ActiveContentPanel.svelte';
+	import FindingAcceptDialog from './FindingAcceptDialog.svelte';
+	import FindingDetails from './FindingDetails.svelte';
+	import StaleGradesNotice from './StaleGradesNotice.svelte';
 
 	let {
 		doc: d,
@@ -75,47 +77,14 @@
 	const files = $derived(filesOf(d));
 	const fileById = $derived(new Map(files.map((f) => [f.id, f])));
 
-	let findings = $state<ReviewedFinding[] | null>(null);
-	let loadError = $state<string | null>(null);
-	let loading = $state(false);
-	/** Bumped by every review request: a findings load that started earlier must not overwrite it. */
-	let mutation = 0;
-	let reviewing = $state(0);
-
-	const summary: ReviewedSummary | null = $derived(d.integrity);
-	const reviewed = $derived(summary?.reviewed);
-
-	// Reload whenever the scan, screening result or reviews change (server events update `d`).
-	const version = $derived(
-		`${d.id}|${d.integrity?.scannedAt ?? ''}|${d.integrity?.findings ?? ''}|${reviewed?.accepted ?? ''}|${reviewed?.dismissed ?? ''}|${d.screening?.status}|${d.screening?.at ?? ''}|${d.contentHash}`
-	);
-	$effect(() => {
-		void version;
-		const id = d.id;
-		if (!d.integrity) {
-			findings = [];
-			return;
-		}
-		let cancelled = false;
-		const started = mutation;
-		loading = true;
-		api
-			.documentFindings(id)
-			.then((f) => {
-				if (cancelled || started !== mutation) return;
-				findings = f;
-				loadError = null;
-			})
-			.catch((e: unknown) => {
-				if (!cancelled) loadError = errorMessage(e);
-			})
-			.finally(() => {
-				if (!cancelled) loading = false;
-			});
-		return () => {
-			cancelled = true;
-		};
+	const reviews = new FindingReviews({
+		doc: () => d,
+		onreviewed: (_id, summary) => onreviewed?.(summary)
 	});
+	// Reload whenever the scan, screening result or reviews change (server events update `d`).
+	$effect(() => reviews.watch());
+
+	const findings = $derived(reviews.findings);
 
 	// ---------- filter & selection ----------
 
@@ -159,189 +128,10 @@
 		)
 	);
 
-	// ---------- reviews ----------
-
-	const fps = (list: ReviewedFinding[]) =>
-		list.flatMap((f) => (f.fingerprint ? [f.fingerprint] : []));
-
-	const ACCEPT_HELP = 'Judges will read this text as ordinary text; grades need re-running';
-	const DISMISS_HELP = "Hides the alert only; judges still won't see hidden text";
-	const REOPEN_HELP = 'Back to the hidden-text policy and the open list';
-
-	const VERB: Record<FindingReviewStatus, string> = {
-		accepted: 'Accepted',
-		dismissed: 'Dismissed',
-		open: 'Reopened'
-	};
-
-	/**
-	 * Sends one review request: applies it optimistically, then takes the server's findings and summary.
-	 * Rolls back on failure. Resolves to null on failure, else whether the judge-facing text changed.
-	 */
-	async function send(
-		fingerprints: string[],
-		status: FindingReviewStatus,
-		note?: string
-	): Promise<{ judgeTextChanged: boolean } | null> {
-		if (!fingerprints.length || !findings) return null;
-		const before = findings;
-		const id = d.id;
-		mutation++;
-		reviewing++;
-		findings = applyReview(findings, fingerprints, status, note ?? '');
-		try {
-			const r = await api.reviewFindings(id, {
-				fingerprints,
-				status,
-				...(note !== undefined ? { note } : {})
-			});
-			if (id === d.id && r.findings) findings = r.findings;
-			if (r.summary) onreviewed?.(r.summary);
-			if (r.judgeTextChanged && id === d.id) staleNotice = true;
-			return { judgeTextChanged: r.judgeTextChanged };
-		} catch (e) {
-			if (id === d.id) findings = before;
-			toasts.danger(`Couldn't update the review: ${errorMessage(e)}`);
-			return null;
-		} finally {
-			reviewing--;
-		}
-	}
-
-	/** Accepting these needs a confirmation: their text reaches the judges and grades go stale. */
-	const needsConfirm = (f: ReviewedFinding) =>
-		reviewState(f) !== 'accepted' && (f.hidden || f.severity === 'high');
-
-	/** Pending "send to judges?" confirmation (one at a time). */
-	let acceptAsk = $state<{ list: ReviewedFinding[]; resolve: (ok: boolean) => void } | null>(null);
-
-	function askAccept(list: ReviewedFinding[]): Promise<boolean> {
-		acceptAsk?.resolve(false);
-		return new Promise((resolve) => (acceptAsk = { list, resolve }));
-	}
-
-	function answerAccept(ok: boolean) {
-		const a = acceptAsk;
-		acceptAsk = null;
-		a?.resolve(ok);
-	}
-
-	/** Reviews findings and offers Undo, which restores each one's previous state and note. */
-	async function review(list: ReviewedFinding[], status: FindingReviewStatus, note?: string) {
-		const targets = list.filter((f) => !!f.fingerprint);
-		if (!targets.length) return;
-		if (status === 'accepted') {
-			const risky = targets.filter(needsConfirm);
-			if (risky.length && !(await askAccept(risky))) return;
-		}
-		const prior = targets.map((f) => ({ fp: f.fingerprint!, review: f.review }));
-		const r = await send(fps(targets), status, note);
-		if (!r) return;
-		for (const f of targets) selected.delete(f.fingerprint!);
-		const what =
-			targets.length === 1 ? findingLabel(targets[0].kind) : plural(targets.length, 'finding');
-		toasts.push(
-			r.judgeTextChanged
-				? `${VERB[status]}: ${what} · Judge text updated: grades for this submission are now stale`
-				: `${VERB[status]}: ${what}`,
-			{
-				intent: r.judgeTextChanged ? 'warning' : 'success',
-				timeout: 8000,
-				action: { label: 'Undo', run: () => restore(prior) }
-			}
-		);
-	}
-
-	/** Shown after a review changed the judge-facing text, until closed. */
-	let staleNotice = $state(false);
-	$effect(() => {
-		void d.id;
-		staleNotice = false;
-	});
-
-	async function restore(prior: { fp: string; review: ReviewedFinding['review'] }[]) {
-		// One request per distinct previous (status, note).
-		const batches: { status: FindingReviewStatus; note?: string; fps: string[] }[] = [];
-		for (const p of prior) {
-			const status: FindingReviewStatus = p.review?.status ?? 'open';
-			const note = p.review ? p.review.note : undefined;
-			const g = batches.find((b) => b.status === status && b.note === note);
-			if (g) g.fps.push(p.fp);
-			else batches.push({ status, note, fps: [p.fp] });
-		}
-		for (const g of batches) await send(g.fps, g.status, g.note);
-	}
-
-	// Inline note editor (one at a time).
-	let noteFor = $state<{ fp: string; status: Exclude<ReviewState, 'open'> } | null>(null);
-	let noteText = $state('');
-
-	function startNote(f: ReviewedFinding, status: Exclude<ReviewState, 'open'>) {
-		if (!f.fingerprint) return;
-		noteFor = { fp: f.fingerprint, status };
-		noteText = f.review?.note ?? '';
-	}
-
-	async function saveNote(f: ReviewedFinding) {
-		if (!noteFor) return;
-		const { status } = noteFor;
-		const note = noteText.trim();
-		noteFor = null;
-		await review([f], status, note);
-	}
-
-	function menu(f: ReviewedFinding): MenuEntry[] {
-		const s = reviewState(f);
-		const items: MenuEntry[] = [];
-		if (s !== 'accepted') {
-			items.push(
-				{
-					label: 'Accept',
-					icon: 'tick',
-					description: ACCEPT_HELP,
-					onselect: () => void review([f], 'accepted')
-				},
-				{
-					label: 'Accept with note…',
-					icon: 'edit',
-					tooltip: ACCEPT_HELP,
-					onselect: () => startNote(f, 'accepted')
-				}
-			);
-		}
-		if (s !== 'dismissed') {
-			items.push(
-				{
-					label: 'Dismiss',
-					icon: 'ban',
-					description: DISMISS_HELP,
-					onselect: () => void review([f], 'dismissed')
-				},
-				{
-					label: 'Dismiss with note…',
-					icon: 'edit',
-					tooltip: DISMISS_HELP,
-					onselect: () => startNote(f, 'dismissed')
-				}
-			);
-		}
-		if (s !== 'open') {
-			items.push(
-				{ divider: true },
-				{
-					label: f.review?.note ? 'Edit note…' : 'Add note…',
-					icon: 'edit',
-					onselect: () => startNote(f, s)
-				},
-				{
-					label: 'Reopen',
-					icon: 'undo',
-					description: REOPEN_HELP,
-					onselect: () => void review([f], 'open')
-				}
-			);
-		}
-		return items;
+	/** Reviews findings; reviewed ones leave the selection. */
+	async function review(list: ReviewedFinding[], status: FindingReviewStatus) {
+		const done = await reviews.review(list, status);
+		for (const f of done ?? []) selected.delete(f.fingerprint!);
 	}
 
 	// ---------- locations ----------
@@ -354,22 +144,21 @@
 		return files.length > 1 ? `${name} · ${p}` : p;
 	}
 
+	/** Whether the finding's file can be shown in the viewer. */
 	function canOpen(f: ReviewedFinding): boolean {
-		const file = fileById.get(f.fileId);
-		return !!file && file.status === 'ready' && f.page !== null;
+		return fileById.get(f.fileId)?.status === 'ready';
 	}
 
+	/** Opens the viewer in review mode on this finding. */
 	function open(f: ReviewedFinding) {
-		if (!canOpen(f)) return;
-		viewer.show({
-			doc: d,
-			fileId: f.fileId,
-			page: f.page,
-			bbox: f.bbox,
-			// Without a location, highlight the text itself when the excerpt is plain (no escapes).
-			quote: !f.bbox && f.excerpt && !f.excerpt.includes('⟨') ? f.excerpt.slice(0, 300) : null,
-			bboxLabel: findingLabel(f.kind)
-		});
+		if (canOpen(f)) showFindings(d, f);
+	}
+
+	const canReview = $derived(files.some((f) => f.status === 'ready'));
+
+	function menu(f: ReviewedFinding) {
+		const show = { label: 'Show in document', icon: 'eye', onselect: () => open(f) };
+		return f.fingerprint ? reviews.menu(f, canOpen(f) ? [show] : []) : [show];
 	}
 
 	const screenStatus = $derived.by(() => {
@@ -402,7 +191,6 @@
 		dismissed: 'No dismissed findings.',
 		all: 'No findings.'
 	};
-	const NO_FP = "Can't be reviewed: rescan the submission to enable reviews";
 </script>
 
 <div class="integ">
@@ -444,6 +232,19 @@
 			</span>
 		</div>
 		<div class="acts">
+			{#if findings?.length}
+				<Button
+					size="sm"
+					variant="outlined"
+					icon="eye"
+					disabled={!canReview}
+					disabledReason="No file of this submission can be shown yet"
+					tooltip="Step through the findings in the document viewer, with hidden text outlined on the page"
+					onclick={() => showFindings(d)}
+				>
+					Review in document
+				</Button>
+			{/if}
 			<Button
 				size="sm"
 				variant="outlined"
@@ -473,34 +274,11 @@
 		</div>
 	</div>
 
-	{#if staleNotice}
-		<Callout intent="warning" title="Judge text updated: grades for this submission are now stale">
-			<div class="stale">
-				<span>
-					Accepted findings are now part of the text judges read (reopening one takes it out again).
-				</span>
-				{#if onregrade}
-					<Button
-						size="sm"
-						variant="tonal"
-						intent="primary"
-						icon="play"
-						loading={regrading}
-						disabled={!!regradeBlock}
-						disabledReason={regradeBlock}
-						onclick={onregrade}
-					>
-						Grade stale cells
-					</Button>
-				{/if}
-				<Button size="sm" variant="minimal" onclick={() => (staleNotice = false)}>Close</Button>
-			</div>
-		</Callout>
-	{/if}
+	<StaleGradesNotice {reviews} {onregrade} {regradeBlock} {regrading} />
 
-	{#if loadError}
-		<Callout intent="danger" title="Couldn't load the findings">{loadError}</Callout>
-	{:else if loading && findings === null}
+	{#if reviews.loadError}
+		<Callout intent="danger" title="Couldn't load the findings">{reviews.loadError}</Callout>
+	{:else if reviews.loading && findings === null}
 		<Spinner size={16} label="Loading findings" />
 	{:else if findings?.length}
 		<div class="toolbar">
@@ -516,7 +294,7 @@
 					{ value: 'all', label: `All (${counts.all})` }
 				]}
 			/>
-			{#if reviewing}<Spinner size={12} label="Saving review" />{/if}
+			{#if reviews.reviewing}<Spinner size={12} label="Saving review" />{/if}
 			{#if openInfo.length && (filter === 'open' || filter === 'all')}
 				<Button
 					size="sm"
@@ -606,7 +384,7 @@
 									<button
 										type="button"
 										class="kind link"
-										title="Show this place in the document viewer"
+										title="Show this finding in the document viewer"
 										onclick={() => open(f)}
 									>
 										{label}
@@ -644,7 +422,7 @@
 													{
 														icon: 'undo',
 														label: 'Reopen',
-														disabled: reviewing > 0,
+														disabled: reviews.reviewing > 0,
 														onselect: () => void review([f], 'open')
 													}
 												]
@@ -666,61 +444,11 @@
 									variant="minimal"
 									align="end"
 									tooltip={f.fingerprint ? 'Review' : NO_FP}
-									disabled={!f.fingerprint}
+									disabled={!f.fingerprint && !clickable}
 									items={menu(f)}
 								/>
 							</div>
-							{#if f.review}
-								<div class="rev">
-									<span>
-										{REVIEW_LABEL[rs]}
-										<RelativeTime value={f.review.reviewedAt} />
-									</span>
-									{#if f.review.note}
-										<span class="rnote">— <bdi>{f.review.note}</bdi></span>
-									{/if}
-								</div>
-							{/if}
-							{#if noteFor && noteFor.fp === f.fingerprint}
-								<form
-									class="noteform"
-									onsubmit={(e) => {
-										e.preventDefault();
-										void saveNote(f);
-									}}
-								>
-									<Input
-										size="sm"
-										bind:value={noteText}
-										placeholder="Note (optional)"
-										aria-label={`Note for ${noteFor.status === 'accepted' ? 'accepting' : 'dismissing'} ${label}`}
-										maxlength={500}
-										onkeydown={(e: KeyboardEvent) => {
-											if (e.key === 'Escape') noteFor = null;
-										}}
-									/>
-									<Button size="sm" variant="tonal" intent="primary" type="submit">
-										{f.review?.status === noteFor.status
-											? 'Save note'
-											: noteFor.status === 'accepted'
-												? 'Accept'
-												: 'Dismiss'}
-									</Button>
-									<Button size="sm" variant="minimal" onclick={() => (noteFor = null)}>
-										Cancel
-									</Button>
-									<Text as="span" size="xs" tone="muted" class="notehelp">
-										{noteFor.status === 'accepted' ? ACCEPT_HELP : DISMISS_HELP}
-									</Text>
-								</form>
-							{/if}
-							{#if f.detail}<Text as="p" size="xs" class="detail">{f.detail}</Text>{/if}
-							{#if f.excerpt}
-								<pre class="excerpt" dir="ltr">{f.excerpt}</pre>
-							{/if}
-							{#if f.activeContent}
-								<ActiveContentPanel detail={f.activeContent} />
-							{/if}
+							<FindingDetails {reviews} finding={f} />
 						</li>
 					{/each}
 				</ul>
@@ -729,48 +457,7 @@
 	{/if}
 </div>
 
-<Dialog
-	open={!!acceptAsk}
-	title="Send this text to the judges?"
-	size="md"
-	onclose={() => answerAccept(false)}
->
-	{#if acceptAsk}
-		{@const n = acceptAsk.list.length}
-		<div class="askbody">
-			<Text size="sm">
-				Accepting {n === 1 ? 'this finding' : `these ${n} findings`} sends {n === 1
-					? 'its'
-					: 'their'} text to the judges as ordinary text: no exclusion and no hidden-text markers. The
-				submission's text changes, so its grades become stale and need re-running.
-			</Text>
-			<ul class="asklist">
-				{#each acceptAsk.list.slice(0, 5) as f (f.id)}
-					<li>
-						<div class="askhead">
-							<span class="kind">{findingLabel(f.kind)}</span>
-							<Tag size="sm" intent={SEVERITY[f.severity].intent}>{SEVERITY[f.severity].label}</Tag>
-							{#if f.hidden}
-								<Tag size="sm" variant="outlined" intent="danger" icon="eye-off">Hidden</Tag>
-							{/if}
-							<span class="where"><bdi>{where(f)}</bdi></span>
-						</div>
-						{#if f.excerpt}<pre class="excerpt" dir="ltr">{f.excerpt}</pre>{/if}
-					</li>
-				{/each}
-			</ul>
-			{#if n > 5}
-				<Text size="xs" tone="muted">…and {n - 5} more.</Text>
-			{/if}
-		</div>
-	{/if}
-	{#snippet footer()}
-		<Button variant="minimal" onclick={() => answerAccept(false)}>Cancel</Button>
-		<Button variant="filled" intent="warning" icon="send" onclick={() => answerAccept(true)}>
-			Accept and send to judges
-		</Button>
-	{/snippet}
-</Dialog>
+<FindingAcceptDialog {reviews} {where} />
 
 <style>
 	.integ {
@@ -865,13 +552,11 @@
 	.finding[data-sev='warning'] {
 		border-left-color: var(--tr-warning);
 	}
-	/* Reviewed findings no longer need attention: muted, neutral edge. */
+	/* Reviewed findings no longer need attention: muted, neutral edge (FindingDetails mutes the body). */
 	.finding[data-review='accepted'],
 	.finding[data-review='dismissed'] {
 		border-left-color: var(--tr-outline-variant);
 	}
-	.finding[data-review='accepted'] > :not(.fhead, .noteform),
-	.finding[data-review='dismissed'] > :not(.fhead, .noteform),
 	.finding[data-review='accepted'] .kind,
 	.finding[data-review='dismissed'] .kind {
 		opacity: 0.7;
@@ -920,76 +605,5 @@
 	.link:focus-visible {
 		box-shadow: var(--tr-focus-ring);
 		border-radius: 2px;
-	}
-	.rev {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 0 4px;
-		font-size: var(--tr-text-xs);
-		color: var(--tr-on-surface-variant);
-		min-width: 0;
-	}
-	.rnote {
-		font-style: italic;
-		overflow-wrap: anywhere;
-		min-width: 0;
-	}
-	.noteform {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: var(--tr-space-1);
-		max-width: 36rem;
-	}
-	.noteform :global(.tr-field) {
-		flex: 1 1 14rem;
-		min-width: 0;
-	}
-	.stale {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: var(--tr-space-1) var(--tr-space-2);
-	}
-	.noteform :global(.notehelp) {
-		flex-basis: 100%;
-	}
-	.askbody {
-		display: flex;
-		flex-direction: column;
-		gap: var(--tr-space-2);
-		min-width: 0;
-	}
-	.asklist {
-		list-style: none;
-		margin: 0;
-		padding: 0;
-		display: flex;
-		flex-direction: column;
-		gap: var(--tr-space-2);
-		min-width: 0;
-	}
-	.askhead {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: 2px var(--tr-space-1);
-	}
-	.integ :global(.detail) {
-		margin: 0;
-		overflow-wrap: anywhere;
-	}
-	.excerpt {
-		margin: 2px 0 0;
-		padding: var(--tr-space-1) var(--tr-space-2);
-		max-height: 8rem;
-		overflow: auto;
-		background: var(--tr-surface-container);
-		border-radius: var(--tr-radius-sm);
-		font-family: var(--tr-font-mono, ui-monospace, monospace);
-		font-size: var(--tr-text-xs);
-		white-space: pre-wrap;
-		overflow-wrap: anywhere;
-		unicode-bidi: isolate;
 	}
 </style>

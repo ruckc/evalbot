@@ -8,18 +8,37 @@ export function makeHiddenTextPdf(visible: string, hidden: string): Uint8Array {
 	return makePdf([`${visible}) Tj ET 1 1 1 rg BT /F1 12 Tf 72 700 Td (${hidden}`]);
 }
 
+/** Page geometry for `makePdf` / `makeContentPdf`. */
+export interface PageGeometry {
+	/** Default US Letter at the origin. */
+	mediaBox?: [number, number, number, number];
+	cropBox?: [number, number, number, number];
+	/** /Rotate: 0, 90, 180 or 270. */
+	rotate?: number;
+}
+
 /** Build a minimal valid PDF with one text line per page. */
-export function makePdf(pages: string[]): Uint8Array {
+export function makePdf(pages: string[], geometry: PageGeometry = {}): Uint8Array {
+	return makeContentPdf(
+		pages.map((text) => `BT /F1 12 Tf 72 720 Td (${text}) Tj ET`),
+		geometry
+	);
+}
+
+/** Build a minimal valid PDF from raw content streams (font /F1 = Helvetica), one per page. */
+export function makeContentPdf(contents: string[], geometry: PageGeometry = {}): Uint8Array {
 	const objs: string[] = [];
-	const n = pages.length;
-	const pageIds = pages.map((_, i) => 3 + i * 2);
+	const n = contents.length;
+	const pageIds = contents.map((_, i) => 3 + i * 2);
 	objs.push('<< /Type /Catalog /Pages 2 0 R >>');
 	objs.push(`<< /Type /Pages /Kids [${pageIds.map((id) => `${id} 0 R`).join(' ')}] /Count ${n} >>`);
 	const fontId = 3 + n * 2;
-	pages.forEach((text, i) => {
-		const content = `BT /F1 12 Tf 72 720 Td (${text}) Tj ET`;
+	const media = (geometry.mediaBox ?? [0, 0, 612, 792]).join(' ');
+	const crop = geometry.cropBox ? ` /CropBox [${geometry.cropBox.join(' ')}]` : '';
+	const rotate = geometry.rotate ? ` /Rotate ${geometry.rotate}` : '';
+	contents.forEach((content, i) => {
 		objs.push(
-			`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 ${fontId} 0 R >> >> /Contents ${4 + i * 2} 0 R >>`
+			`<< /Type /Page /Parent 2 0 R /MediaBox [${media}]${crop}${rotate} /Resources << /Font << /F1 ${fontId} 0 R >> >> /Contents ${4 + i * 2} 0 R >>`
 		);
 		objs.push(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
 	});

@@ -197,6 +197,51 @@ export function applyReview<F extends ReviewedFinding>(
 	);
 }
 
+/** Stable key of a finding in review lists: its fingerprint (survives rescans), else its id. */
+export const findingKey = (f: Pick<DocumentFinding, 'id' | 'fingerprint'>) => f.fingerprint ?? f.id;
+
+/**
+ * Findings in reading order for the document viewer: document-level findings (page null) first, then by
+ * page, then top to bottom and left to right on the page (findings without a location after those with
+ * one), then by severity (high first) and kind.
+ */
+export function findingsInPageOrder<F extends DocumentFinding>(findings: F[]): F[] {
+	const top = (f: F) => (f.bbox ? -(f.bbox.y + f.bbox.height) : Number.POSITIVE_INFINITY);
+	const left = (f: F) => f.bbox?.x ?? 0;
+	return findings.toSorted(
+		(a, b) =>
+			(a.page ?? 0) - (b.page ?? 0) ||
+			top(a) - top(b) ||
+			left(a) - left(b) ||
+			SEVERITY_ORDER.indexOf(a.severity) - SEVERITY_ORDER.indexOf(b.severity) ||
+			a.kind.localeCompare(b.kind)
+	);
+}
+
+/** Consecutive findings (in page order) grouped by page; page null is the document-level group. */
+export function pageGroups<F extends DocumentFinding>(
+	ordered: F[]
+): { page: number | null; findings: F[] }[] {
+	const out: { page: number | null; findings: F[] }[] = [];
+	for (const f of ordered) {
+		const last = out.at(-1);
+		if (last && last.page === f.page) last.findings.push(f);
+		else out.push({ page: f.page, findings: [f] });
+	}
+	return out;
+}
+
+/**
+ * The finding to move to once `item` leaves `list` (e.g. accepted while the Open filter is shown): the
+ * one that took its place, or the new last one; null when nothing is left or `item` isn't in the list.
+ */
+export function successorAfterRemoval<F>(list: F[], item: F): F | null {
+	const i = list.indexOf(item);
+	if (i < 0) return null;
+	const rest = list.filter((_, k) => k !== i);
+	return rest.length ? rest[Math.min(i, rest.length - 1)] : null;
+}
+
 export const REVIEW_LABEL: Record<ReviewState, string> = {
 	open: 'Open',
 	accepted: 'Accepted',

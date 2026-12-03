@@ -16,6 +16,7 @@ import type {
 	EvalDocument,
 	Grade,
 	IntegritySettings,
+	IntegritySummary,
 	LiveEvent,
 	PublicJudgeConfig,
 	ResultsMatrix,
@@ -170,6 +171,14 @@ export class RubricLive {
 		} catch (e) {
 			console.warn('documents refresh failed', e);
 		}
+	}
+
+	/**
+	 * Updates a submission's integrity summary after a finding review (counts cover open findings), from
+	 * the Integrity tab or the document viewer; the `document` event that follows brings the rest.
+	 */
+	putIntegrity(id: string, integrity: IntegritySummary) {
+		this.documents = this.documents.map((x) => (x.id === id ? { ...x, integrity } : x));
 	}
 
 	async refreshResults() {

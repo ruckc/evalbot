@@ -82,6 +82,18 @@ export const NO_SOURCE =
 
 export const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
 
+/** Why grading can't start for this rubric (no enabled judge, no submission, no criterion), or undefined. */
+export function gradingBlock(c: {
+	enabledJudges: number;
+	submissions: number;
+	criteria: number;
+}): string | undefined {
+	if (c.enabledJudges === 0) return 'Enable at least one judge in Settings';
+	if (c.submissions === 0) return 'Upload submissions first';
+	if (c.criteria === 0) return 'Add criteria first';
+	return undefined;
+}
+
 export function isZipFile(f: File | undefined): boolean {
 	if (!f) return false;
 	return /\.zip$/i.test(f.name) || f.type === 'application/zip' || f.type.includes('x-zip');

@@ -419,6 +419,12 @@ settings.integrity.hiddenTextPolicy, flagged)`, flagged = screening spans with c
   - Accept / un-accept changes the judge text → `refreshContentHash` → the submission's grades go stale like after a
     rescan (no regrade is queued). The response carries `judgeTextChanged`.
   - **open**: deletes the review (policy treatment again).
+  - **UI**: the Integrity tab and the document viewer's findings panel (review mode: "Review in document", a
+    finding's "Show in document") share `FindingReviews` (`#lib/client/finding-review.svelte.ts`: load, optimistic
+    review + rollback, "send to judges?" confirmation, Undo, stale-grades notice); both report the new summary
+    through `RubricLive.putIntegrity`. The viewer outlines findings with a bbox on the page (user space → pdf.js
+    viewport, so crop-box origin and /Rotate apply), steps through them in page order (j/k, n/p, ]/[) and reviews
+    the selected one (a/d/o, e note); Word files are text-only (excerpt highlighted, no outlines).
 
 ### `extractDocx` (in `@evalbot/integrity`) — Word text extraction
 

@@ -1,10 +1,23 @@
 <script lang="ts">
-	import { Button, Drawer, EmptyState, PageHeader, Spinner, Tabs, Tag } from '@ruckc/truss-ui';
+	import {
+		Button,
+		Drawer,
+		EmptyState,
+		PageHeader,
+		Spinner,
+		Tabs,
+		Tag,
+		toasts
+	} from '@ruckc/truss-ui';
 	import { MediaQuery } from 'svelte/reactivity';
 	import { goto, replaceState } from '$app/navigation';
 	import { page } from '$app/state';
 	import { resolve } from '$app/paths';
-	import { api } from '#lib/client/api';
+	import { api, errorMessage } from '#lib/client/api';
+	import { leaves } from '#lib/client/criteria';
+	import { gradingBlock } from '#lib/client/documents';
+	import { queue } from '#lib/client/queue.svelte';
+	import type { IntegritySummary } from '#lib/types';
 	import ChatPanel from '#lib/components/ChatPanel.svelte';
 	import InlineName from '#lib/components/InlineName.svelte';
 	import DocumentViewer from '#lib/components/viewer/DocumentViewer.svelte';
@@ -52,6 +65,35 @@
 		// eslint-disable-next-line svelte/no-navigation-without-resolve -- the current (already resolved) URL, minus the viewer params
 		void replaceState(u, {});
 	});
+
+	// The viewer shows the live copy of its submission, so reviews and rescans reach it.
+	const viewerDoc = $derived.by(() => {
+		const t = viewer.target?.doc;
+		return t ? (live.documents.find((x) => x.id === t.id) ?? t) : undefined;
+	});
+	const viewerGradeBlock = $derived(
+		gradingBlock({
+			enabledJudges: (live.matrix?.judges ?? live.judges).filter((j) => j.enabled).length,
+			submissions: live.documents.length,
+			criteria: leaves(live.matrix?.criteria ?? live.criteria).length
+		}) ??
+			(viewerDoc && viewerDoc.status !== 'ready' ? 'This submission is not ready yet' : undefined)
+	);
+	let viewerGrading = $state(false);
+
+	/** "Grade stale cells" after accepting findings in the viewer (same as on the Submissions tab). */
+	async function gradeFromViewer(id: string) {
+		const d = live.documents.find((x) => x.id === id);
+		if (!d || viewerGrading) return;
+		viewerGrading = true;
+		try {
+			await queue.gradeSubmission(live.id, d, true);
+		} catch (e) {
+			toasts.danger(errorMessage(e));
+		} finally {
+			viewerGrading = false;
+		}
+	}
 
 	const narrow = new MediaQuery('max-width: 960px');
 	let chatOpen = $state(true);
@@ -218,13 +260,17 @@
 
 <DocumentViewer
 	bind:open={viewer.open}
-	doc={viewer.target?.doc}
+	doc={viewerDoc}
 	fileId={viewer.target?.fileId}
 	page={viewer.target?.page}
 	quote={viewer.target?.quote}
-	bbox={viewer.target?.bbox}
-	bboxLabel={viewer.target?.bboxLabel}
+	review={viewer.target?.review}
+	finding={viewer.target?.finding}
 	seq={viewer.seq}
+	onreviewed={(id: string, integrity: IntegritySummary) => live.putIntegrity(id, integrity)}
+	onregrade={gradeFromViewer}
+	regradeBlock={viewerGradeBlock}
+	regrading={viewerGrading}
 />
 
 <style>

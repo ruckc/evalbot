@@ -48,6 +48,7 @@
 		approxPages,
 		filesOf,
 		gradeContentOutdated,
+		gradingBlock,
 		plural,
 		type TextViewRequest
 	} from '#lib/client/documents';
@@ -124,13 +125,11 @@
 	const qPct = $derived(qTotal ? ((q.done + q.failed) / qTotal) * 100 : 0);
 
 	const blockReason = $derived(
-		enabledJudges.length === 0
-			? 'Enable at least one judge in Settings'
-			: docs.length === 0
-				? 'Upload submissions first'
-				: cols.length === 0
-					? 'Add criteria first'
-					: undefined
+		gradingBlock({
+			enabledJudges: enabledJudges.length,
+			submissions: docs.length,
+			criteria: cols.length
+		})
 	);
 
 	// ---------- toolbar actions ----------
@@ -208,7 +207,7 @@
 
 	/** Updates a submission's integrity summary (after a finding review; counts cover open findings). */
 	function putIntegrity(id: string, integrity: IntegritySummary) {
-		live.documents = live.documents.map((x) => (x.id === id ? { ...x, integrity } : x));
+		live.putIntegrity(id, integrity);
 	}
 
 	async function withRow<T>(d: EvalDocument, kind: RowBusy, fn: () => Promise<T>) {
@@ -223,12 +222,9 @@
 	}
 
 	function gradeDoc(d: EvalDocument, onlyStale: boolean) {
-		return withRow(d, onlyStale ? 'grade' : 'regrade', async () => {
-			const r = await api.grade(live.id, { documentIds: [d.id], onlyStale });
-			if (r.queued)
-				queue.toastQueued(`Queued ${plural(r.queued, 'cell')} for ${isolate(d.filename)}`);
-			else toasts.success('Nothing to grade — all cells are up to date');
-		});
+		return withRow(d, onlyStale ? 'grade' : 'regrade', () =>
+			queue.gradeSubmission(live.id, d, onlyStale)
+		);
 	}
 
 	async function regradeAll(d: EvalDocument) {

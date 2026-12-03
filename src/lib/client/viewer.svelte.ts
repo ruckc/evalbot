@@ -2,7 +2,8 @@
 
 import { untrack } from 'svelte';
 import { evidenceFile } from '#lib/client/documents';
-import type { EvalDocument, Evidence } from '#lib/types';
+import { findingKey } from '#lib/client/integrity';
+import type { EvalDocument, Evidence, ReviewedFinding } from '#lib/types';
 
 export interface ViewerTarget {
 	doc: EvalDocument;
@@ -12,10 +13,13 @@ export interface ViewerTarget {
 	page?: number | null;
 	/** Text to highlight on the page. */
 	quote?: string | null;
-	/** Area to outline on that page (PDF user-space units, e.g. an integrity finding's location). */
-	bbox?: PdfBox | null;
-	/** Short label shown with the outlined area (e.g. "Invisible text (PDF)"). */
-	bboxLabel?: string | null;
+	/**
+	 * Open the integrity findings panel (review mode). The panel also shows on its own when the
+	 * submission has findings, unless the reader closed it.
+	 */
+	review?: boolean;
+	/** Finding to open on (its fingerprint, else its id; see `findingKey`); implies `review`. */
+	finding?: string | null;
 }
 
 /** A rectangle in PDF user space (origin bottom-left, y up). */
@@ -42,6 +46,17 @@ class ViewerState {
 }
 
 export const viewer = new ViewerState();
+
+/** Opens the viewer in review mode on a submission's findings, optionally at one finding. */
+export function showFindings(doc: EvalDocument, f?: ReviewedFinding | null) {
+	viewer.show({
+		doc,
+		fileId: f?.fileId,
+		page: f?.page ?? null,
+		review: true,
+		finding: f ? findingKey(f) : null
+	});
+}
 
 /** Opens the viewer at a piece of evidence (its file and page, with the quote highlighted). */
 export function showEvidence(doc: EvalDocument, ev: Evidence) {
