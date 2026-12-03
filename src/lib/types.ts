@@ -138,9 +138,27 @@ export interface DiagnosticsSettings {
 	maxPayloadMB: number;
 }
 
+/** Document integrity: how hidden/flagged content reaches judges, and LLM-based injection screening. */
+export interface IntegritySettings {
+	/** What judges receive from hidden content (default 'exclude'). Changing it outdates affected grades. */
+	hiddenTextPolicy: HiddenTextPolicy;
+	screening: {
+		/** Run LLM screening at all. */
+		enabled: boolean;
+		/** Screening model: an exposed model of an existing provider (may be a local model). */
+		providerId: string | null;
+		model: string | null;
+		/** Queue a screening job automatically for every new/changed submission. */
+		autoOnUpload: boolean;
+		/** Minimum model confidence (0..1) for a flagged passage to become a finding. Default 0.6. */
+		minConfidence: number;
+	};
+}
+
 export interface AppSettings {
 	assistant: AssistantConfig;
 	diagnostics: DiagnosticsSettings;
+	integrity: IntegritySettings;
 	/** Max total concurrent grading calls across all judges. */
 	globalConcurrency: number;
 	/** Std-dev (in normalized 0..1 units) above which judges are flagged as disagreeing. */
@@ -290,6 +308,10 @@ export interface EvalDocument {
 	hasSource: boolean;
 	/** Archive entries that were not ingested (non-PDF, nested archive, hidden/system file, too large…). */
 	skipped: { path: string; reason: string }[];
+	/** Integrity scan summary (null until scanned). Findings: GET /api/documents/[id]/findings. */
+	integrity: IntegritySummary | null;
+	/** LLM screening state for the current content. */
+	screening: { status: 'none' | 'queued' | 'running' | 'done' | 'error'; at: string | null; error: string | null };
 	status: 'processing' | 'ready' | 'error';
 	error: string | null;
 	uploadedAt: string;
@@ -302,6 +324,12 @@ export interface Evidence {
 	quote: string;
 	/** Set by the engine: whether the quote was found (fuzzy) in the document text. */
 	verified: boolean;
+	/**
+	 * Where the quote was found: visible text, hidden text (not visible to human readers), or a passage
+	 * flagged as possible instructions to an AI. 'hidden'/'flagged' evidence is a manipulation signal.
+	 * Absent on grades made before integrity scanning.
+	 */
+	source?: 'visible' | 'hidden' | 'flagged';
 }
 
 export interface MeasureResult {
@@ -473,7 +501,7 @@ export type ActivityEvent =
 export interface QueueItem {
 	/** Stable key, e.g. "grade:<docId>:<criterionId>:<judgeId>" or "compile:<criterionId>". */
 	key: string;
-	kind: 'grade' | 'compile';
+	kind: 'grade' | 'compile' | 'screen'; // 'screen' = LLM prompt-injection screening of a submission
 	status: 'queued' | 'running';
 	/** 1-based position among queued items (null while running). */
 	position: number | null;
@@ -658,7 +686,13 @@ export type FindingKind =
 	| 'unicode-bidi' // bidirectional override/isolate controls
 	| 'unicode-homoglyph' // mixed-script lookalike words
 	| 'injection-phrase' // text addressing an AI/evaluator, score demands, fake role/system markers
-	| 'encoded-blob'; // long base64/hex blobs that may hide instructions
+	| 'encoded-blob' // long base64/hex blobs that may hide instructions
+	// Active content (not executed by EvalBot; flagged because evaluators may open the originals)
+	| 'pdf-active-content' // JavaScript, OpenAction/Launch actions, embedded files, encryption/restrictions
+	| 'docx-active-content' // external relationships (remote templates/images), DDE fields, INCLUDETEXT/INCLUDEPICTURE, OLE objects, altChunk
+	// Names and model screening
+	| 'filename-injection' // instruction-like text or Unicode tricks in a file name / archive path
+	| 'llm-injection'; // passage flagged by the LLM screening model
 
 export type FindingSeverity = 'info' | 'warning' | 'high';
 
