@@ -4,13 +4,15 @@ import type { LlmClient, StructuredRequest } from '#lib/server/llm';
 import { toJsonSchema, strictify } from '#lib/server/llm/json';
 import { DEFAULT_PERSONA, presetPersona } from '#lib/personas';
 import {
+	batchGradeSchema,
 	buildDocumentPrefix,
 	buildGradeRequest,
 	clampMeasureValue,
 	criterionPrompt,
 	DOCUMENT_END_REMINDER,
 	GRADE_SYSTEM,
-	gradeCell
+	gradeCell,
+	gradeCells
 } from './grade';
 import { measureGradeSchema } from './schemas';
 
@@ -322,6 +324,102 @@ describe('gradeCell', () => {
 		expect(out.score).toBe(4);
 		expect(out.normalized).toBe(1);
 		expect(out.measureResults[0].measureId).toBe('direct');
+	});
+});
+
+describe('gradeCells (several criteria in one request)', () => {
+	const direct: Criterion = { ...crit, id: 'c2', title: 'Schedule', measures: [] };
+	const measureAnswer = {
+		measures: [{ measureId: 'm1-aaa', evidence: [], rationale: 'Named.', value: 1 }],
+		confidence: 0.8,
+		summary: 'staffing'
+	};
+	const directAnswer = {
+		evidence: [],
+		rationale: 'r',
+		directScore: 2,
+		confidence: 0.5,
+		summary: 'schedule'
+	};
+
+	/** A client answering with `answers` in turn (an Error is thrown), recording each request. */
+	function scripted(answers: unknown[]) {
+		const seen: StructuredRequest<unknown>[] = [];
+		const client: LlmClient = {
+			structured<T>(req: StructuredRequest<T>) {
+				seen.push(req);
+				const a = answers.shift();
+				return a instanceof Error ? Promise.reject(a) : Promise.resolve(a as T);
+			},
+			chat() {
+				return Promise.reject(new Error('unused'));
+			}
+		};
+		return { client, seen };
+	}
+
+	it('sends the document once with every criterion, each under its own key', async () => {
+		const { client, seen } = scripted([{ criterion_1: measureAnswer, criterion_2: directAnswer }]);
+		const out = await gradeCells({
+			rubric,
+			criteria: [crit, direct],
+			document: doc,
+			pages,
+			judge: { ...judge, maxOutputTokens: 40000 },
+			client
+		});
+		expect(seen).toHaveLength(1);
+		expect(seen[0].maxTokens).toBe(40000);
+		expect(seen[0].cacheablePrefix).toContain('=== Page 2 ===');
+		const user = seen[0].messages[0].content;
+		expect(user).toContain('<criterion key="criterion_1">\n# Criterion: Staffing');
+		expect(user).toContain('<criterion key="criterion_2">\n# Criterion: Schedule');
+		expect(user).toContain('Grade each one independently');
+		const js = strictify(toJsonSchema(batchGradeSchema([crit, direct]))) as JS;
+		expect(js.required).toEqual(['criterion_1', 'criterion_2']);
+		expect(js.properties.criterion_1.properties.measures.items.properties.measureId.enum).toEqual([
+			'm1-aaa',
+			'm2-bbb'
+		]);
+		const [a, b] = out;
+		if (a instanceof Error || b instanceof Error) throw new Error('expected grades');
+		expect(a.summary).toBe('staffing');
+		expect(a.measureResults).toHaveLength(2);
+		expect(b.measureResults[0]).toMatchObject({ measureId: 'direct', value: 2 });
+		expect(b.score).toBe(2);
+	});
+
+	it('grades each criterion on its own when the batched answer is unusable', async () => {
+		const { client, seen } = scripted([
+			new Error('The model hit its output token limit before producing any JSON'),
+			measureAnswer,
+			new Error('still broken')
+		]);
+		const out = await gradeCells({
+			rubric,
+			criteria: [crit, direct],
+			document: doc,
+			pages,
+			judge,
+			client
+		});
+		expect(seen.map((r) => r.schemaName)).toEqual([
+			'criteria_grades',
+			'criterion_grade',
+			'criterion_grade'
+		]);
+		expect(out[0]).not.toBeInstanceOf(Error);
+		expect(out[1]).toBeInstanceOf(Error);
+	});
+
+	it('sends a single criterion exactly as gradeCell does', async () => {
+		const { client, seen } = scripted([measureAnswer]);
+		await gradeCells({ rubric, criteria: [crit], document: doc, pages, judge, client });
+		expect(seen).toHaveLength(1);
+		expect(seen[0].schemaName).toBe('criterion_grade');
+		expect(seen[0].messages[0].content).toBe(
+			buildGradeRequest(rubric, crit, doc, pages, judge).userContent
+		);
 	});
 });
 

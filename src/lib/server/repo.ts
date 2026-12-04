@@ -389,6 +389,8 @@ function rowToJudge(r: Row): JudgeConfig {
 		enabled: Number(r.enabled) === 1,
 		temperature: Number(r.temperature),
 		persona: normalizePersona(j<unknown>(r.persona, DEFAULT_PERSONA)),
+		batchCriteria: Number(r.batch_criteria) === 1,
+		maxOutputTokens: r.max_output_tokens == null ? null : Number(r.max_output_tokens),
 		createdAt: txt(r.created_at),
 		provider: r.p_kind as ProviderKind,
 		baseUrl: str(r.p_base_url),
@@ -408,7 +410,9 @@ export function getJudge(id: string): JudgeConfig | undefined {
 }
 
 export type JudgeInput = Pick<JudgeConfig, 'label' | 'providerId' | 'model'> &
-	Partial<Pick<JudgeConfig, 'enabled' | 'temperature' | 'persona'>>;
+	Partial<
+		Pick<JudgeConfig, 'enabled' | 'temperature' | 'persona' | 'batchCriteria' | 'maxOutputTokens'>
+	>;
 export type JudgePatch = Partial<JudgeInput>;
 
 /** 400 unless the provider exists and exposes the model. */
@@ -430,8 +434,9 @@ export function createJudge(input: JudgeInput): JudgeConfig {
 	const p = checkProviderModel(input.providerId, input.model);
 	const id = randomUUID();
 	run(
-		`INSERT INTO judges (id,label,provider_id,model,enabled,temperature,persona,created_at)
-		 VALUES (?,?,?,?,?,?,?,?)`,
+		`INSERT INTO judges (id,label,provider_id,model,enabled,temperature,persona,batch_criteria,
+		 max_output_tokens,created_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?)`,
 		id,
 		input.label.trim(),
 		p.id,
@@ -439,6 +444,8 @@ export function createJudge(input: JudgeInput): JudgeConfig {
 		(input.enabled ?? true) ? 1 : 0,
 		input.temperature ?? 0,
 		JSON.stringify(normalizePersona(input.persona ?? DEFAULT_PERSONA)),
+		input.batchCriteria ? 1 : 0,
+		input.maxOutputTokens ?? null,
 		now()
 	);
 	return getJudge(id)!;
@@ -453,18 +460,25 @@ export function updateJudge(id: string, patch: JudgePatch): JudgeConfig {
 		model: patch.model ?? cur.model,
 		enabled: patch.enabled ?? cur.enabled,
 		temperature: patch.temperature ?? cur.temperature,
-		persona: normalizePersona(patch.persona ?? cur.persona)
+		persona: normalizePersona(patch.persona ?? cur.persona),
+		batchCriteria: patch.batchCriteria ?? cur.batchCriteria ?? false,
+		// null in a patch clears the cap (back to the default); undefined keeps it.
+		maxOutputTokens:
+			patch.maxOutputTokens !== undefined ? patch.maxOutputTokens : (cur.maxOutputTokens ?? null)
 	};
 	if (patch.providerId !== undefined || patch.model !== undefined)
 		checkProviderModel(next.providerId, next.model);
 	run(
-		`UPDATE judges SET label=?,provider_id=?,model=?,enabled=?,temperature=?,persona=? WHERE id=?`,
+		`UPDATE judges SET label=?,provider_id=?,model=?,enabled=?,temperature=?,persona=?,batch_criteria=?,
+		 max_output_tokens=? WHERE id=?`,
 		next.label,
 		next.providerId,
 		next.model,
 		next.enabled ? 1 : 0,
 		next.temperature,
 		JSON.stringify(next.persona),
+		next.batchCriteria ? 1 : 0,
+		next.maxOutputTokens,
 		id
 	);
 	return getJudge(id)!;
@@ -480,6 +494,8 @@ export function duplicateJudge(id: string): JudgeConfig {
 		model: cur.model,
 		temperature: cur.temperature,
 		persona: cur.persona,
+		batchCriteria: cur.batchCriteria,
+		maxOutputTokens: cur.maxOutputTokens,
 		enabled: true
 	});
 }

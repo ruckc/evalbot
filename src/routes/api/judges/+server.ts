@@ -12,7 +12,9 @@ const createSchema = z.object({
 	model: z.string().min(1),
 	enabled: z.boolean().optional(),
 	temperature: z.number().min(0).max(2).optional(),
-	persona: personaSchema.optional()
+	persona: personaSchema.optional(),
+	batchCriteria: z.boolean().optional(),
+	maxOutputTokens: z.number().int().min(256).max(1_000_000).nullable().optional()
 });
 
 export const GET: RequestHandler = () =>

@@ -431,6 +431,15 @@ describe('judge personas', () => {
 		expect(repo.updateJudge(a.id, { model: 'y' }).configHash).not.toBe(h0);
 		repo.updateJudge(a.id, { model: 'x' });
 
+		// batching and the output cap are stored but don't make grades stale; null clears the cap
+		expect(repo.getJudge(a.id)).toMatchObject({ batchCriteria: false, maxOutputTokens: null });
+		const tuned = repo.updateJudge(a.id, { batchCriteria: true, maxOutputTokens: 40000 });
+		expect(tuned).toMatchObject({ batchCriteria: true, maxOutputTokens: 40000, configHash: h0 });
+		expect(repo.updateJudge(a.id, { label: 'A3' }).maxOutputTokens).toBe(40000);
+		expect(repo.updateJudge(a.id, { maxOutputTokens: null }).maxOutputTokens).toBeNull();
+		expect(repo.duplicateJudge(a.id).batchCriteria).toBe(true);
+		repo.updateJudge(a.id, { batchCriteria: false });
+
 		const dup = repo.duplicateJudge(strict.id);
 		expect(dup.id).not.toBe(strict.id);
 		expect(dup.label).toBe('CO (copy)');

@@ -11,7 +11,10 @@ const patchSchema = z.object({
 	model: z.string().min(1).optional(),
 	enabled: z.boolean().optional(),
 	temperature: z.number().min(0).max(2).optional(),
-	persona: personaSchema.optional()
+	persona: personaSchema.optional(),
+	batchCriteria: z.boolean().optional(),
+	/** null clears the cap (the client's default). */
+	maxOutputTokens: z.number().int().min(256).max(1_000_000).nullable().optional()
 });
 
 export const GET: RequestHandler = ({ params }) =>

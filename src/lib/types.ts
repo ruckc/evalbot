@@ -71,8 +71,18 @@ export interface JudgeConfig {
 	/** How this judge approaches evaluation. Several judges may share a model with different personas. */
 	persona: JudgePersona;
 	/**
+	 * Grade all of a submission's queued criteria in one request (the document is sent once instead of
+	 * once per criterion). A criterion queued alone still gets a request of its own. Absent → false.
+	 */
+	batchCriteria?: boolean;
+	/**
+	 * Output-token cap for this judge's grading requests (a batch of criteria needs more than one
+	 * criterion). null/absent → the client's default (16000). Prompt + cap must fit the model's context.
+	 */
+	maxOutputTokens?: number | null;
+	/**
 	 * Hash of everything about the judge that affects its grades: provider kind, model, temperature,
-	 * persona. NOT label/enabled. Computed by the repo on read. A done grade whose
+	 * persona. NOT label/enabled/batchCriteria/maxOutputTokens. Computed by the repo on read. A done grade whose
 	 * judgeHash differs is stale for that judge only.
 	 */
 	configHash: string;

@@ -63,6 +63,21 @@ export interface QueueDeps {
 	 * pending again (it was queued while running) and will run once more.
 	 */
 	onSettled?(cell: Cell, outcome: CellOutcome, requeued: boolean): void;
+	/**
+	 * Pending cells with the same non-null key start together as one batch: one `runBatch` call taking
+	 * one global and one provider slot. null (or no `runBatch`): the cell runs alone through `run`.
+	 */
+	batchKey?(cell: Cell): string | null;
+	/**
+	 * Runs a batch of 2+ cells; resolves with each cell's outcome, in order (a rejection: each cell
+	 * 'failed', or 'cancelled' / 'interrupted' by its own signal). An item's `signal` aborts when that cell
+	 * is cancelled; `signal` aborts when every cell of the batch is, or on shutdown (QueueShutdown).
+	 */
+	runBatch?(
+		items: { cell: Cell; signal: AbortSignal }[],
+		signal: AbortSignal,
+		onRequest: (requestId: string) => void
+	): Promise<CellOutcome[]>;
 }
 
 /** What keeps a pending cell from starting right now (null: it starts on the next pump). */
@@ -107,6 +122,8 @@ export class GradingQueue {
 	private pendingKeys = new Set<string>();
 	private enqueuedAt = new Map<string, string>();
 	private running = new Map<string, Running>();
+	/** Runs in flight: a batch of cells counts once (global concurrency is per run, not per cell). */
+	private activeRuns = 0;
 	private stats = new Map<string, { done: number; failed: number }>();
 	private waiters: (() => void)[] = [];
 	private pumpScheduled = false;
@@ -239,7 +256,7 @@ export class GradingQueue {
 	 */
 	pendingCells(): PendingCell[] {
 		const globalMax = this.globalMax();
-		let globalUsed = this.running.size;
+		let globalUsed = this.activeRuns;
 		const used = new Map<string, number>();
 		const limits = new Map<string, number>();
 		const out: PendingCell[] = [];
@@ -388,7 +405,12 @@ export class GradingQueue {
 			if (!providerMax.has(p)) providerMax.set(p, this.providerMax(p));
 			return providerMax.get(p)!;
 		};
-		for (let i = 0; i < this.pending.length && this.running.size < globalMax;) {
+		const batchKeys = new Map<string, string | null>();
+		const batchKeyOf = (c: Cell, key: string) => {
+			if (!batchKeys.has(key)) batchKeys.set(key, this.batchKeyOf(c));
+			return batchKeys.get(key)!;
+		};
+		for (let i = 0; i < this.pending.length && this.activeRuns < globalMax;) {
 			const c = this.pending[i];
 			const key = cellKey(c);
 			const pid = pidOf(c.judgeId);
@@ -398,63 +420,128 @@ export class GradingQueue {
 			}
 			this.pending.splice(i, 1);
 			this.pendingKeys.delete(key);
-			this.start(c, key, pid);
+			const batch = [{ cell: c, key }];
+			const bk = batchKeyOf(c, key);
+			if (bk !== null) {
+				// Its batch mates ride along (same slot), wherever they are in the pending list.
+				for (let k = 0; k < this.pending.length;) {
+					const o = this.pending[k];
+					const ok = cellKey(o);
+					if (this.running.has(ok) || batchKeyOf(o, ok) !== bk) {
+						k++;
+						continue;
+					}
+					this.pending.splice(k, 1);
+					this.pendingKeys.delete(ok);
+					batch.push({ cell: o, key: ok });
+					if (k < i) i--;
+				}
+			}
+			this.start(batch, pid);
 		}
 		this.checkIdle();
 	}
 
-	private start(cell: Cell, key: string, providerId: string) {
-		const controller = new AbortController();
-		const entry: Running = {
-			cell,
-			controller,
-			providerId,
-			enqueuedAt: this.enqueuedAt.get(key) ?? new Date().toISOString(),
-			startedAt: new Date().toISOString(),
-			requestId: null
-		};
-		this.running.set(key, entry);
+	private batchKeyOf(c: Cell): string | null {
+		if (!this.deps.batchKey || !this.deps.runBatch) return null;
 		try {
-			this.deps.onStarted?.(cell);
+			return this.deps.batchKey(c) ?? null;
 		} catch (err) {
-			console.error('[queue] onStarted failed', err);
+			console.error('[queue] batchKey failed', err);
+			return null;
 		}
-		this.emit(cell.rubricId);
+	}
+
+	/** Starts one run: a single cell through `run`, or a batch of cells through `runBatch`. */
+	private start(batch: { cell: Cell; key: string }[], providerId: string) {
+		const startedAt = new Date().toISOString();
+		const runController = new AbortController();
+		const entries = batch.map(({ cell, key }) => {
+			const entry: Running = {
+				cell,
+				// Alone, the cell's controller is the run's; in a batch each cell is cancelled on its own.
+				controller: batch.length === 1 ? runController : new AbortController(),
+				providerId,
+				enqueuedAt: this.enqueuedAt.get(key) ?? startedAt,
+				startedAt,
+				requestId: null
+			};
+			this.running.set(key, entry);
+			return { key, entry };
+		});
+		this.activeRuns++;
+		if (batch.length > 1) {
+			for (const { entry } of entries) {
+				entry.controller.signal.addEventListener(
+					'abort',
+					() => {
+						const reason: unknown = entry.controller.signal.reason;
+						if (reason instanceof QueueShutdown) runController.abort(reason);
+						else if (entries.every((e) => e.entry.controller.signal.aborted)) runController.abort();
+					},
+					{ once: true }
+				);
+			}
+		}
+		for (const { entry } of entries) {
+			try {
+				this.deps.onStarted?.(entry.cell);
+			} catch (err) {
+				console.error('[queue] onStarted failed', err);
+			}
+		}
+		const rubrics = new Set(batch.map((b) => b.cell.rubricId));
+		for (const r of rubrics) this.emit(r);
 		this.changed();
 		const onRequest = (id: string) => {
-			entry.requestId = id;
+			for (const { entry } of entries) entry.requestId = id;
 			this.changed();
 		};
-		let p: Promise<CellOutcome>;
+		let p: Promise<CellOutcome[]>;
 		try {
-			p = this.deps.run(cell, controller.signal, onRequest);
+			p =
+				batch.length === 1
+					? this.deps.run(batch[0].cell, runController.signal, onRequest).then((o) => [o])
+					: this.deps.runBatch!(
+							entries.map(({ entry }) => ({ cell: entry.cell, signal: entry.controller.signal })),
+							runController.signal,
+							onRequest
+						);
 		} catch (err) {
 			p = Promise.reject(err instanceof Error ? err : new Error(String(err)));
 		}
+		const failedOutcome = (signal: AbortSignal): CellOutcome =>
+			isShutdownAbort(signal) ? 'interrupted' : signal.aborted ? 'cancelled' : 'failed';
 		void p
-			.catch((err): CellOutcome => {
-				if (!controller.signal.aborted) console.error('[queue] cell failed', err);
-				if (isShutdownAbort(controller.signal)) return 'interrupted';
-				return controller.signal.aborted ? 'cancelled' : 'failed';
-			})
-			.then((outcome) => {
-				this.running.delete(key);
-				const requeued = this.pendingKeys.has(key);
-				if (!requeued) this.enqueuedAt.delete(key);
-				try {
-					this.deps.onSettled?.(cell, outcome, requeued);
-				} catch (err) {
-					console.error('[queue] onSettled failed', err);
+			.then(
+				(outcomes) => entries.map((_, i) => outcomes[i] ?? 'failed'),
+				(err: unknown) => {
+					if (!runController.signal.aborted) console.error('[queue] cell failed', err);
+					return entries.map(({ entry }) => failedOutcome(entry.controller.signal));
 				}
+			)
+			.then((outcomes) => {
+				this.activeRuns--;
+				entries.forEach(({ key, entry }, i) => {
+					const outcome = outcomes[i];
+					this.running.delete(key);
+					const requeued = this.pendingKeys.has(key);
+					if (!requeued) this.enqueuedAt.delete(key);
+					try {
+						this.deps.onSettled?.(entry.cell, outcome, requeued);
+					} catch (err) {
+						console.error('[queue] onSettled failed', err);
+					}
+					const s = this.stats.get(entry.cell.rubricId) ?? { done: 0, failed: 0 };
+					if (outcome === 'done') s.done++;
+					else if (outcome === 'failed') s.failed++;
+					this.stats.set(entry.cell.rubricId, s);
+				});
 				const sw = this.settleWaiters;
 				this.settleWaiters = [];
 				for (const r of sw) r();
 				this.slots.release(providerId); // notifies onRelease → schedulePump
-				const s = this.stats.get(cell.rubricId) ?? { done: 0, failed: 0 };
-				if (outcome === 'done') s.done++;
-				else if (outcome === 'failed') s.failed++;
-				this.stats.set(cell.rubricId, s);
-				this.emit(cell.rubricId);
+				for (const r of rubrics) this.emit(r);
 				this.changed();
 				this.pump();
 			});

@@ -12,7 +12,9 @@ import type {
 	ProviderKind,
 	Rubric
 } from '#lib/types';
+import { z } from 'zod';
 import { clientFor, type LlmClient } from '#lib/server/llm';
+import { errorStatus } from '#lib/server/llm/retry';
 import { scoreFromMeasures } from '#lib/server/scoring';
 import { STANCES } from '#lib/personas';
 import { sanitizeUntrusted } from './common';
@@ -265,6 +267,11 @@ export function buildDocumentPrefix(
 }
 
 export function criterionPrompt(c: Criterion): string {
+	return `${criterionBody(c)}\n\nReturn JSON only.`;
+}
+
+/** The criterion's title, description, assumptions and measures (or levels), without the JSON trailer. */
+function criterionBody(c: Criterion): string {
 	const lines: string[] = [`# Criterion: ${c.title}`];
 	if (c.description) lines.push(c.description);
 	if (c.assumptions.length) {
@@ -295,8 +302,52 @@ export function criterionPrompt(c: Criterion): string {
 			`Choose the level whose descriptor best matches the evidence; directScore must be within ${c.scaleMin}..${c.scaleMax}.`
 		);
 	}
-	lines.push(`\nReturn JSON only.`);
 	return lines.join('\n');
+}
+
+/** Key of the i-th criterion (0-based) in a batched grade answer. */
+export const batchKey = (i: number) => `criterion_${i + 1}`;
+
+/** Several criteria graded in one request: each under its own key, graded independently. */
+export function batchCriteriaPrompt(criteria: Criterion[]): string {
+	const keys = criteria.map((_, i) => batchKey(i));
+	const parts = [
+		`You are grading ${criteria.length} criteria in this request. Grade each one independently, exactly as if it were the only criterion: a finding, score or piece of evidence for one criterion must never influence another. Answer every criterion under its key in the JSON object (${keys.join(', ')}).`
+	];
+	criteria.forEach((c, i) =>
+		parts.push(`<criterion key="${keys[i]}">\n${criterionBody(c)}\n</criterion>`)
+	);
+	parts.push('Return JSON only.');
+	return parts.join('\n\n');
+}
+
+/** One grade schema per criterion (measure-based or direct), under batchKey(i). */
+export function batchGradeSchema(criteria: Criterion[], fileNames: string[] = []) {
+	return z.object(
+		Object.fromEntries(
+			criteria.map((c, i) => [
+				batchKey(i),
+				c.measures.length ? measureGradeSchema(c, fileNames) : directGradeSchemaFor(fileNames)
+			])
+		)
+	);
+}
+
+/** Everything sent to the judge for several criteria of one document (exported for tests). */
+export function buildBatchGradeRequest(
+	rubric: Rubric,
+	criteria: Criterion[],
+	document: Pick<EvalDocument, 'filename' | 'pageCount'>,
+	pages: DocumentPage[],
+	judge: Pick<JudgeConfig, 'provider' | 'persona'>
+): { system: string; cacheablePrefix: string; userContent: string; truncatedNote: string | null } {
+	const prefix = buildDocumentPrefix(rubric, document, pages, maxDocChars(judge.provider));
+	return {
+		system: GRADE_SYSTEM,
+		cacheablePrefix: prefix.text,
+		userContent: `${personaPrompt(judge.persona)}\n\n${batchCriteriaPrompt(criteria)}`,
+		truncatedNote: prefix.truncatedNote
+	};
 }
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
@@ -405,34 +456,98 @@ export async function gradeCell(input: GradeCellInput): Promise<GradeCellOutput>
 		messages: [{ role: 'user' as const, content: req.userContent }],
 		cacheablePrefix: req.cacheablePrefix,
 		temperature: judge.temperature,
+		maxTokens: judge.maxOutputTokens ?? undefined,
 		signal
 	};
 	const fileNames = fileNamesOf(pages);
-	let measureResults: MeasureResult[];
-	let confidence: number;
-	let summary: string;
-	if (c.measures.length) {
-		const out = await client.structured({
-			...base,
-			schema: measureGradeSchema(c, fileNames),
-			schemaName: 'criterion_grade'
-		});
-		measureResults = toMeasureResults(c, out, pages, input.integrity);
-		confidence = clamp01(out.confidence);
-		summary = out.summary;
-	} else {
-		const out = await client.structured({
-			...base,
-			schema: directGradeSchemaFor(fileNames),
-			schemaName: 'criterion_grade'
-		});
-		measureResults = [toDirectResult(c, out, pages, input.integrity)];
-		confidence = clamp01(out.confidence);
-		summary = out.summary;
-	}
+	const out: CriterionGradeOutput = c.measures.length
+		? await client.structured({
+				...base,
+				schema: measureGradeSchema(c, fileNames),
+				schemaName: 'criterion_grade'
+			})
+		: await client.structured({
+				...base,
+				schema: directGradeSchemaFor(fileNames),
+				schemaName: 'criterion_grade'
+			});
+	return toCellOutput(c, out, pages, input.integrity, req.truncatedNote);
+}
+
+type CriterionGradeOutput = MeasureGradeOutput | DirectGradeOutput;
+
+/** A judge's answer for one criterion → verified measure results, score, confidence, summary. */
+function toCellOutput(
+	c: Criterion,
+	out: CriterionGradeOutput,
+	pages: DocumentPage[],
+	integrity: EvidenceIntegrity | undefined,
+	truncatedNote: string | null
+): GradeCellOutput {
+	// The schema follows the criterion: measures → MeasureGradeOutput, none → DirectGradeOutput.
+	const measureResults = c.measures.length
+		? toMeasureResults(c, out as MeasureGradeOutput, pages, integrity)
+		: [toDirectResult(c, out as DirectGradeOutput, pages, integrity)];
 	const { score, normalized } = scoreFromMeasures(c, measureResults);
-	if (req.truncatedNote) summary = `[${req.truncatedNote}] ${summary}`;
-	return { measureResults, score, normalized, confidence, summary };
+	const summary = truncatedNote ? `[${truncatedNote}] ${out.summary}` : out.summary;
+	return { measureResults, score, normalized, confidence: clamp01(out.confidence), summary };
+}
+
+export interface GradeCellsInput extends Omit<GradeCellInput, 'criterion'> {
+	criteria: Criterion[];
+}
+
+const asError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
+
+/**
+ * Grades several criteria of one document for one judge in a single request (one criterion: exactly
+ * gradeCell's request). Returns, in criteria order, each criterion's output or the Error that kept it
+ * from being graded. When the batched answer can't be used (invalid or truncated JSON), each criterion
+ * is graded on its own request instead. Throws on abort and on HTTP errors (nothing was graded).
+ */
+export async function gradeCells(input: GradeCellsInput): Promise<(GradeCellOutput | Error)[]> {
+	const { criteria, ...rest } = input;
+	const client = input.client ?? clientFor(input.judge);
+	const one = async (criterion: Criterion): Promise<GradeCellOutput | Error> => {
+		try {
+			return await gradeCell({ ...rest, criterion, client });
+		} catch (err) {
+			if (rest.signal?.aborted) throw err;
+			return asError(err);
+		}
+	};
+	if (criteria.length <= 1) return Promise.all(criteria.map(one));
+
+	const { rubric, document, pages, judge, signal } = input;
+	const req = buildBatchGradeRequest(rubric, criteria, document, pages, judge);
+	const schema = batchGradeSchema(criteria, fileNamesOf(pages)) as unknown as z.ZodType<
+		Record<string, CriterionGradeOutput>
+	>;
+	let out: Record<string, CriterionGradeOutput>;
+	try {
+		out = await client.structured({
+			system: req.system,
+			messages: [{ role: 'user', content: req.userContent }],
+			cacheablePrefix: req.cacheablePrefix,
+			temperature: judge.temperature,
+			maxTokens: judge.maxOutputTokens ?? undefined,
+			signal,
+			schema,
+			schemaName: 'criteria_grades'
+		});
+	} catch (err) {
+		if (signal?.aborted || errorStatus(err) !== undefined) throw err;
+		// The answer didn't fit the schema (or the output limit): grade the criteria one by one.
+		const results: (GradeCellOutput | Error)[] = [];
+		for (const c of criteria) results.push(await one(c));
+		return results;
+	}
+	return criteria.map((c, i) => {
+		const o = out[batchKey(i)];
+		return o
+			? toCellOutput(c, o, pages, input.integrity, req.truncatedNote)
+			: new Error('The judge did not answer this criterion.');
+	});
 }
 
 /** Build a fresh Grade row skeleton. */

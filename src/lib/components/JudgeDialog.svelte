@@ -48,6 +48,9 @@
 	let model = $state<string | undefined>(undefined);
 	let temperature = $state<number | null>(0);
 	let enabled = $state(true);
+	let batchCriteria = $state(false);
+	/** Empty (null) → the client's default cap. */
+	let maxOutputTokens = $state<number | null>(null);
 	let saving = $state(false);
 	let error = $state<string | null>(null);
 
@@ -105,6 +108,8 @@
 		tab = 'model';
 		temperature = j?.temperature ?? 0;
 		enabled = j?.enabled ?? true;
+		batchCriteria = j?.batchCriteria ?? false;
+		maxOutputTokens = j?.maxOutputTokens ?? null;
 		setPersona(j?.persona ?? DEFAULT_PERSONA);
 		if (j) {
 			label = j.label;
@@ -182,6 +187,8 @@
 			model,
 			temperature: temperature ?? 0,
 			enabled,
+			batchCriteria,
+			maxOutputTokens: maxOutputTokens ? Math.round(maxOutputTokens) : null,
 			persona
 		};
 		try {
@@ -257,6 +264,19 @@
 								label="Enabled"
 								description="Enabled judges grade every cell"
 								bind:checked={enabled}
+							/>
+							<Switch
+								label="Grade all criteria in one request"
+								description="Sends each submission once with every queued criterion, instead of once per criterion: far fewer input tokens. A criterion re-graded on its own still gets its own request."
+								bind:checked={batchCriteria}
+							/>
+							<NumberInput
+								label="Max output tokens"
+								bind:value={maxOutputTokens}
+								min={256}
+								step={1000}
+								placeholder="16000"
+								hint="Empty uses the default (16000). Raise it when grading many criteria in one request; the document plus this cap must fit the model's context window."
 							/>
 						</Stack>
 					{:else}

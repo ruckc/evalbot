@@ -1,5 +1,5 @@
 // Wires the generic queue to the repo, grader, live events and the persisted queue (queue_items).
-import type { Grade } from '#lib/types';
+import type { Criterion, Grade } from '#lib/types';
 import * as repo from '#lib/server/repo';
 import { tx } from '#lib/server/db';
 import { publish } from '#lib/server/events';
@@ -7,7 +7,7 @@ import { isGradeStale, leafCriteria } from '#lib/server/scoring';
 import { clientFor } from '#lib/server/llm';
 import { judgeContext, withRequestLog } from '#lib/server/requestLog';
 import { errorMessage } from './common';
-import { gradeCell, newGrade } from './grade';
+import { gradeCells, newGrade } from './grade';
 import { providerSlots } from './slots';
 import {
 	GradingQueue,
@@ -50,35 +50,77 @@ export async function runCellPersisted(
 	signal: AbortSignal,
 	onRequest?: (requestId: string) => void
 ): Promise<CellOutcome> {
-	if (isShutdownAbort(signal)) return 'interrupted';
-	const rubric = repo.getRubric(cell.rubricId);
-	const criterion = repo.getCriterion(cell.criterionId);
-	const document = repo.getDocument(cell.documentId);
-	const judge = repo.getJudge(cell.judgeId);
-	if (!rubric || !criterion || !document || !judge) {
-		const cur = repo.getGrade(cell.documentId, cell.criterionId, cell.judgeId);
-		if (cur)
-			save({
-				...cur,
-				status: 'error',
-				error: 'Judge, document or criterion no longer exists',
-				updatedAt: new Date().toISOString()
-			});
-		return 'cancelled';
-	}
-	if (signal.aborted) {
-		restoreOrCancel(cell);
-		return 'cancelled';
-	}
-	const existing = repo.getGrade(cell.documentId, cell.criterionId, cell.judgeId);
-	save({
-		...(existing ??
-			newGrade(cell, criterion, rubric, 'running', judge.configHash, document.contentHash)),
-		status: 'running',
-		error: null,
-		updatedAt: new Date().toISOString()
+	return (await runCellsPersisted([{ cell, signal }], signal, onRequest))[0];
+}
+
+/** Records "no longer exists" on the grade row of a cell whose judge, document or criterion is gone. */
+function gone(cell: Cell): void {
+	const cur = repo.getGrade(cell.documentId, cell.criterionId, cell.judgeId);
+	if (cur)
+		save({
+			...cur,
+			status: 'error',
+			error: 'Judge, document or criterion no longer exists',
+			updatedAt: new Date().toISOString()
+		});
+}
+
+/**
+ * Grade cells of one rubric, document and judge together (gradeCells: one request for all their
+ * criteria) and record each result on its grade row, like runCellPersisted. An item's `signal` cancels
+ * that cell only (its result is dropped); `signal` aborts the request itself.
+ */
+export async function runCellsPersisted(
+	items: { cell: Cell; signal: AbortSignal }[],
+	signal: AbortSignal,
+	onRequest?: (requestId: string) => void
+): Promise<CellOutcome[]> {
+	const outcomes: CellOutcome[] = items.map(() => 'cancelled');
+	if (!items.length) return outcomes;
+	const { rubricId, documentId, judgeId } = items[0].cell;
+	const rubric = repo.getRubric(rubricId);
+	const document = repo.getDocument(documentId);
+	const judge = repo.getJudge(judgeId);
+	const live: { i: number; cell: Cell; criterion: Criterion; signal: AbortSignal }[] = [];
+	items.forEach(({ cell, signal: s }, i) => {
+		if (isShutdownAbort(s)) {
+			outcomes[i] = 'interrupted';
+			return;
+		}
+		const criterion = repo.getCriterion(cell.criterionId);
+		if (!rubric || !criterion || !document || !judge) return gone(cell);
+		if (s.aborted) return restoreOrCancel(cell);
+		live.push({ i, cell, criterion, signal: s });
 	});
+	if (!live.length || !rubric || !document || !judge) return outcomes;
+
+	for (const { cell, criterion } of live) {
+		const existing = repo.getGrade(cell.documentId, cell.criterionId, cell.judgeId);
+		save({
+			...(existing ??
+				newGrade(cell, criterion, rubric, 'running', judge.configHash, document.contentHash)),
+			status: 'running',
+			error: null,
+			updatedAt: new Date().toISOString()
+		});
+	}
 	const t0 = Date.now();
+	/** A cell whose result can't be recorded: interrupted, cancelled, or failed with `err`. */
+	const notDone = (it: (typeof live)[number], err: unknown) => {
+		if (isShutdownAbort(it.signal) || isShutdownAbort(signal)) {
+			outcomes[it.i] = 'interrupted';
+		} else if (it.signal.aborted) {
+			restoreOrCancel(it.cell);
+			outcomes[it.i] = 'cancelled';
+		} else {
+			save({
+				...newGrade(it.cell, it.criterion, rubric, 'error', judge.configHash, document.contentHash),
+				error: errorMessage(err),
+				durationMs: Date.now() - t0
+			});
+			outcomes[it.i] = 'failed';
+		}
+	};
 	try {
 		// Judge-facing text: hidden-text policy + screening flags applied (part of document.contentHash).
 		const { pages, scans, flagged, accepted } = repo.getJudgeView(document.id);
@@ -89,13 +131,14 @@ export async function runCellPersisted(
 			judgeContext(judge, 'grade', {
 				rubricId: rubric.id,
 				documentId: document.id,
-				criterionId: criterion.id
+				// A batched request grades several criteria: it belongs to none of them alone.
+				criterionId: live.length === 1 ? live[0].criterion.id : null
 			}),
 			{ onStart: onRequest }
 		);
-		const out = await gradeCell({
+		const results = await gradeCells({
 			rubric,
-			criterion,
+			criteria: live.map((it) => it.criterion),
 			document,
 			pages,
 			integrity: { scans, flagged, accepted },
@@ -103,30 +146,32 @@ export async function runCellPersisted(
 			signal,
 			client
 		});
-		save({
-			// The hash of the content as read at the start: a file change meanwhile leaves this stale.
-			...newGrade(cell, criterion, rubric, 'done', judge.configHash, document.contentHash),
-			measureResults: out.measureResults,
-			score: out.score,
-			normalized: out.normalized,
-			confidence: out.confidence,
-			summary: out.summary,
-			durationMs: Date.now() - t0
+		live.forEach((it, k) => {
+			const out = results[k];
+			if (out instanceof Error || it.signal.aborted) return notDone(it, out);
+			save({
+				// The hash of the content as read at the start: a file change meanwhile leaves this stale.
+				...newGrade(it.cell, it.criterion, rubric, 'done', judge.configHash, document.contentHash),
+				measureResults: out.measureResults,
+				score: out.score,
+				normalized: out.normalized,
+				confidence: out.confidence,
+				summary: out.summary,
+				durationMs: Date.now() - t0
+			});
+			outcomes[it.i] = 'done';
 		});
-		return 'done';
 	} catch (err) {
-		if (isShutdownAbort(signal)) return 'interrupted';
-		if (signal.aborted) {
-			restoreOrCancel(cell);
-			return 'cancelled';
-		}
-		save({
-			...newGrade(cell, criterion, rubric, 'error', judge.configHash, document.contentHash),
-			error: errorMessage(err),
-			durationMs: Date.now() - t0
-		});
-		return 'failed';
+		for (const it of live) notDone(it, err);
 	}
+	return outcomes;
+}
+
+/** Cells of one judge (with batchCriteria on) for one document and rubric are graded together. */
+function batchKeyOf(cell: Cell): string | null {
+	return repo.getJudge(cell.judgeId)?.batchCriteria
+		? `${cell.rubricId}|${cell.documentId}|${cell.judgeId}`
+		: null;
 }
 
 /** Queue callback: a run settled → drop its item, or (queued again meanwhile) put it back to 'queued'. */
@@ -155,6 +200,8 @@ export function gradingQueue(): GradingQueue {
 	if (!g[KEY]) {
 		const q: GradingQueue = new GradingQueue({
 			run: runCellPersisted,
+			runBatch: runCellsPersisted,
+			batchKey: batchKeyOf,
 			globalConcurrency: () => repo.getSettings().globalConcurrency,
 			providerOf: (id) => repo.getJudge(id)?.providerId,
 			providerConcurrency: (id) => repo.getProvider(id)?.maxConcurrency ?? 1,

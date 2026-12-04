@@ -330,4 +330,106 @@ describe('GradingQueue pause / persistence hooks / shutdown', () => {
 		expect(outcomes).toEqual(['interrupted']);
 		expect(q.counts()).toEqual({ queued: 1, running: 0 });
 	});
+
+	describe('batches', () => {
+		const crit = (judgeId: string, doc: number, criterionId: string): Cell => ({
+			rubricId: 'r1',
+			documentId: `d${doc}`,
+			criterionId,
+			judgeId
+		});
+		/** Judge 'b' batches per document; other judges never do. */
+		const batchKey = (c: Cell) => (c.judgeId === 'b' ? `${c.documentId}|${c.judgeId}` : null);
+
+		it('runs a judge’s cells of one document together in one slot; others alone', async () => {
+			const runs: string[] = [];
+			const q = new GradingQueue({
+				globalConcurrency: () => 1,
+				providerOf: () => 'p',
+				providerConcurrency: () => 1,
+				batchKey,
+				run: (c) => {
+					runs.push(`run ${c.documentId}/${c.criterionId}/${c.judgeId}`);
+					return Promise.resolve('done');
+				},
+				runBatch: (items) => {
+					runs.push(
+						`batch ${items.map((i) => `${i.cell.documentId}/${i.cell.criterionId}`).join(' ')}`
+					);
+					return Promise.resolve(items.map((): CellOutcome => 'done'));
+				}
+			});
+			q.enqueue([
+				crit('b', 0, 'c1'),
+				crit('a', 0, 'c1'),
+				crit('b', 1, 'c1'),
+				crit('b', 0, 'c2'),
+				crit('b', 1, 'c2'),
+				crit('b', 2, 'c1')
+			]);
+			await q.idle();
+			expect(runs).toEqual([
+				'batch d0/c1 d0/c2',
+				'run d0/c1/a',
+				'batch d1/c1 d1/c2',
+				'run d2/c1/b' // alone in its batch: an ordinary single-cell run
+			]);
+			expect(q.status('r1')).toMatchObject({ done: 6, failed: 0 });
+		});
+
+		it('cancels one cell of a running batch without aborting the request', async () => {
+			let batchSignal: AbortSignal | undefined;
+			let itemSignals: AbortSignal[] = [];
+			const outcomes: string[] = [];
+			let finish!: () => void;
+			const q = new GradingQueue({
+				globalConcurrency: () => 1,
+				providerOf: () => 'p',
+				providerConcurrency: () => 1,
+				batchKey,
+				onSettled: (c, o) => outcomes.push(`${c.criterionId} ${o}`),
+				run: () => Promise.resolve('done'),
+				runBatch: (items, signal) => {
+					batchSignal = signal;
+					itemSignals = items.map((i) => i.signal);
+					return new Promise((resolve) => {
+						finish = () =>
+							resolve(items.map((i): CellOutcome => (i.signal.aborted ? 'cancelled' : 'done')));
+					});
+				}
+			});
+			q.enqueue([crit('b', 0, 'c1'), crit('b', 0, 'c2')]);
+			await new Promise((r) => setTimeout(r, 0));
+			expect(q.counts()).toEqual({ queued: 0, running: 2 });
+			q.cancelWhere((c) => c.criterionId === 'c1');
+			expect(itemSignals.map((s) => s.aborted)).toEqual([true, false]);
+			expect(batchSignal?.aborted).toBe(false);
+			finish();
+			await q.idle();
+			expect(outcomes).toEqual(['c1 cancelled', 'c2 done']);
+		});
+
+		it('aborts the request once every cell of the batch is cancelled', async () => {
+			let batchSignal: AbortSignal | undefined;
+			const q = new GradingQueue({
+				globalConcurrency: () => 1,
+				providerOf: () => 'p',
+				providerConcurrency: () => 1,
+				batchKey,
+				run: () => Promise.resolve('done'),
+				runBatch: (_items, signal) => {
+					batchSignal = signal;
+					return new Promise((_r, reject) =>
+						signal.addEventListener('abort', () => reject(new Error('aborted')))
+					);
+				}
+			});
+			q.enqueue([crit('b', 0, 'c1'), crit('b', 0, 'c2')]);
+			await new Promise((r) => setTimeout(r, 0));
+			q.cancel('r1');
+			expect(batchSignal?.aborted).toBe(true);
+			await q.idle();
+			expect(q.counts()).toEqual({ queued: 0, running: 0 });
+		});
+	});
 });
