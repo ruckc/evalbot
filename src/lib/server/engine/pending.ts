@@ -54,6 +54,8 @@ export function describeBlocker(
 	if (b.kind === 'paused') return 'paused';
 	if (b.kind === 'global') return `waiting for the global limit (${b.used} of ${b.limit} in use)`;
 	if (b.kind === 'same-cell') return 'waiting for the current run of this cell to finish';
+	if (b.kind === 'chain')
+		return 'waiting for this judge’s previous criterion on this submission (run one after another)';
 	const label = providerLabel(b.providerId);
 	if (b.used < b.limit && b.waiting > 0)
 		return `waiting for a slot on ${label} (${plural(b.waiting, 'interactive request')} first)`;

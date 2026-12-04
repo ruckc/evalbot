@@ -12,7 +12,8 @@ import {
 	DOCUMENT_END_REMINDER,
 	GRADE_SYSTEM,
 	gradeCell,
-	gradeCells
+	gradeCells,
+	GradingTimeoutError
 } from './grade';
 import { measureGradeSchema } from './schemas';
 
@@ -365,11 +366,14 @@ describe('gradeCells (several criteria in one request)', () => {
 			criteria: [crit, direct],
 			document: doc,
 			pages,
-			judge: { ...judge, maxOutputTokens: 40000 },
-			client
+			judge,
+			client,
+			maxOutputTokens: 40000,
+			timeoutMs: 60_000
 		});
 		expect(seen).toHaveLength(1);
 		expect(seen[0].maxTokens).toBe(40000);
+		expect(seen[0].timeoutMs).toBe(60_000);
 		expect(seen[0].cacheablePrefix).toContain('=== Page 2 ===');
 		const user = seen[0].messages[0].content;
 		expect(user).toContain('<criterion key="criterion_1">\n# Criterion: Staffing');
@@ -410,6 +414,36 @@ describe('gradeCells (several criteria in one request)', () => {
 		]);
 		expect(out[0]).not.toBeInstanceOf(Error);
 		expect(out[1]).toBeInstanceOf(Error);
+	});
+
+	it('fails a batch that hits the request timeout without retrying criterion by criterion', async () => {
+		let calls = 0;
+		const client: LlmClient = {
+			structured<T>(req: StructuredRequest<T>) {
+				calls++;
+				// Never answers: only the deadline (via the signal) ends the call.
+				return new Promise<T>((_r, reject) =>
+					req.signal?.addEventListener('abort', () =>
+						reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+					)
+				);
+			},
+			chat() {
+				return Promise.reject(new Error('unused'));
+			}
+		};
+		await expect(
+			gradeCells({
+				rubric,
+				criteria: [crit, direct],
+				document: doc,
+				pages,
+				judge,
+				client,
+				timeoutMs: 20
+			})
+		).rejects.toBeInstanceOf(GradingTimeoutError);
+		expect(calls).toBe(1);
 	});
 
 	it('sends a single criterion exactly as gradeCell does', async () => {

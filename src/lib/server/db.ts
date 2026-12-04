@@ -523,7 +523,7 @@ export const MIGRATIONS: Migration[] = [
 	// v13: finding fingerprints + active-content details + reviews (dismissed / accepted)
 	migrateV13,
 	// v14: per-judge "grade all of a submission's criteria in one request" (off for existing judges)
-	// and output-token cap for grading requests (NULL: the client's default)
+	// and a per-judge output-token cap (unused since: the cap is the global settings.grading.maxOutputTokens)
 	`ALTER TABLE judges ADD COLUMN batch_criteria INTEGER NOT NULL DEFAULT 0;
 	ALTER TABLE judges ADD COLUMN max_output_tokens INTEGER;`
 ];

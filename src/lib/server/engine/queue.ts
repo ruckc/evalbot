@@ -69,6 +69,11 @@ export interface QueueDeps {
 	 */
 	batchKey?(cell: Cell): string | null;
 	/**
+	 * Cells with the same non-null key never run at the same time: the next starts once the previous
+	 * finished (sequential requests let a server reuse its cache of the shared prompt prefix).
+	 */
+	chainKey?(cell: Cell): string | null;
+	/**
 	 * Runs a batch of 2+ cells; resolves with each cell's outcome, in order (a rejection: each cell
 	 * 'failed', or 'cancelled' / 'interrupted' by its own signal). An item's `signal` aborts when that cell
 	 * is cancelled; `signal` aborts when every cell of the batch is, or on shutdown (QueueShutdown).
@@ -87,6 +92,8 @@ export type QueueBlocker =
 	| { kind: 'global'; used: number; limit: number }
 	/** The same cell is still running (it was re-queued meanwhile). */
 	| { kind: 'same-cell' }
+	/** Another cell of its chain (same submission and judge) is running: they run one after another. */
+	| { kind: 'chain' }
 	| { kind: 'provider'; providerId: string; used: number; limit: number; waiting: number };
 
 export interface PendingCell {
@@ -118,6 +125,8 @@ interface Running {
 	startedAt: string;
 	requestId: string | null;
 	runId: number;
+	/** Its chain key (claimed in busyChains while it runs), or null. */
+	chain: string | null;
 }
 
 export class GradingQueue {
@@ -128,6 +137,8 @@ export class GradingQueue {
 	/** Runs in flight: a batch of cells counts once (global concurrency is per run, not per cell). */
 	private activeRuns = 0;
 	private nextRunId = 0;
+	/** Chain keys of running cells (with how many cells hold each). */
+	private busyChains = new Map<string, number>();
 	private stats = new Map<string, { done: number; failed: number }>();
 	private waiters: (() => void)[] = [];
 	private pumpScheduled = false;
@@ -265,6 +276,7 @@ export class GradingQueue {
 		const limits = new Map<string, number>();
 		const out: PendingCell[] = [];
 		const paused = this.isPaused();
+		const chains = new Set(this.busyChains.keys());
 		for (const c of this.pending) {
 			const key = cellKey(c);
 			const pid = this.deps.providerOf(c.judgeId) ?? `judge:${c.judgeId}`;
@@ -272,16 +284,19 @@ export class GradingQueue {
 			if (!used.has(pid)) used.set(pid, this.slots.used(pid));
 			const limit = limits.get(pid)!;
 			const waiting = this.slots.waiting(pid);
+			const chain = this.chainKeyOf(c);
 			let blocker: QueueBlocker | null = null;
 			if (paused) blocker = { kind: 'paused' };
 			else if (globalUsed >= globalMax)
 				blocker = { kind: 'global', used: globalUsed, limit: globalMax };
 			else if (this.running.has(key)) blocker = { kind: 'same-cell' };
+			else if (chain !== null && chains.has(chain)) blocker = { kind: 'chain' };
 			else if (used.get(pid)! >= limit || waiting > 0)
 				blocker = { kind: 'provider', providerId: pid, used: used.get(pid)!, limit, waiting };
 			else {
 				globalUsed++;
 				used.set(pid, used.get(pid)! + 1);
+				if (chain !== null) chains.add(chain);
 			}
 			out.push({
 				cell: c,
@@ -415,11 +430,21 @@ export class GradingQueue {
 			if (!batchKeys.has(key)) batchKeys.set(key, this.batchKeyOf(c));
 			return batchKeys.get(key)!;
 		};
+		const chainKeys = new Map<string, string | null>();
+		const chainBusy = (c: Cell, key: string) => {
+			if (!chainKeys.has(key)) chainKeys.set(key, this.chainKeyOf(c));
+			const ck = chainKeys.get(key)!;
+			return ck !== null && this.busyChains.has(ck);
+		};
 		for (let i = 0; i < this.pending.length && this.activeRuns < globalMax;) {
 			const c = this.pending[i];
 			const key = cellKey(c);
 			const pid = pidOf(c.judgeId);
-			if (this.running.has(key) || !this.slots.tryAcquire(pid, limitFor(pid))) {
+			if (
+				this.running.has(key) ||
+				chainBusy(c, key) ||
+				!this.slots.tryAcquire(pid, limitFor(pid))
+			) {
 				i++;
 				continue;
 			}
@@ -447,6 +472,16 @@ export class GradingQueue {
 		this.checkIdle();
 	}
 
+	private chainKeyOf(c: Cell): string | null {
+		if (!this.deps.chainKey) return null;
+		try {
+			return this.deps.chainKey(c) ?? null;
+		} catch (err) {
+			console.error('[queue] chainKey failed', err);
+			return null;
+		}
+	}
+
 	private batchKeyOf(c: Cell): string | null {
 		if (!this.deps.batchKey || !this.deps.runBatch) return null;
 		try {
@@ -471,9 +506,12 @@ export class GradingQueue {
 				enqueuedAt: this.enqueuedAt.get(key) ?? startedAt,
 				startedAt,
 				requestId: null,
-				runId
+				runId,
+				chain: this.chainKeyOf(cell)
 			};
 			this.running.set(key, entry);
+			if (entry.chain !== null)
+				this.busyChains.set(entry.chain, (this.busyChains.get(entry.chain) ?? 0) + 1);
 			return { key, entry };
 		});
 		this.activeRuns++;
@@ -532,6 +570,11 @@ export class GradingQueue {
 				entries.forEach(({ key, entry }, i) => {
 					const outcome = outcomes[i];
 					this.running.delete(key);
+					if (entry.chain !== null) {
+						const n = (this.busyChains.get(entry.chain) ?? 1) - 1;
+						if (n > 0) this.busyChains.set(entry.chain, n);
+						else this.busyChains.delete(entry.chain);
+					}
 					const requeued = this.pendingKeys.has(key);
 					if (!requeued) this.enqueuedAt.delete(key);
 					try {

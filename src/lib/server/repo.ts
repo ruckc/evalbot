@@ -15,6 +15,7 @@ import type {
 	EditProposal,
 	EvalDocument,
 	Grade,
+	GradingSettings,
 	HiddenTextPolicy,
 	IntegritySettings,
 	JudgeConfig,
@@ -390,7 +391,6 @@ function rowToJudge(r: Row): JudgeConfig {
 		temperature: Number(r.temperature),
 		persona: normalizePersona(j<unknown>(r.persona, DEFAULT_PERSONA)),
 		batchCriteria: Number(r.batch_criteria) === 1,
-		maxOutputTokens: r.max_output_tokens == null ? null : Number(r.max_output_tokens),
 		createdAt: txt(r.created_at),
 		provider: r.p_kind as ProviderKind,
 		baseUrl: str(r.p_base_url),
@@ -410,9 +410,7 @@ export function getJudge(id: string): JudgeConfig | undefined {
 }
 
 export type JudgeInput = Pick<JudgeConfig, 'label' | 'providerId' | 'model'> &
-	Partial<
-		Pick<JudgeConfig, 'enabled' | 'temperature' | 'persona' | 'batchCriteria' | 'maxOutputTokens'>
-	>;
+	Partial<Pick<JudgeConfig, 'enabled' | 'temperature' | 'persona' | 'batchCriteria'>>;
 export type JudgePatch = Partial<JudgeInput>;
 
 /** 400 unless the provider exists and exposes the model. */
@@ -434,9 +432,8 @@ export function createJudge(input: JudgeInput): JudgeConfig {
 	const p = checkProviderModel(input.providerId, input.model);
 	const id = randomUUID();
 	run(
-		`INSERT INTO judges (id,label,provider_id,model,enabled,temperature,persona,batch_criteria,
-		 max_output_tokens,created_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO judges (id,label,provider_id,model,enabled,temperature,persona,batch_criteria,created_at)
+		 VALUES (?,?,?,?,?,?,?,?,?)`,
 		id,
 		input.label.trim(),
 		p.id,
@@ -445,7 +442,6 @@ export function createJudge(input: JudgeInput): JudgeConfig {
 		input.temperature ?? 0,
 		JSON.stringify(normalizePersona(input.persona ?? DEFAULT_PERSONA)),
 		input.batchCriteria ? 1 : 0,
-		input.maxOutputTokens ?? null,
 		now()
 	);
 	return getJudge(id)!;
@@ -461,16 +457,13 @@ export function updateJudge(id: string, patch: JudgePatch): JudgeConfig {
 		enabled: patch.enabled ?? cur.enabled,
 		temperature: patch.temperature ?? cur.temperature,
 		persona: normalizePersona(patch.persona ?? cur.persona),
-		batchCriteria: patch.batchCriteria ?? cur.batchCriteria ?? false,
-		// null in a patch clears the cap (back to the default); undefined keeps it.
-		maxOutputTokens:
-			patch.maxOutputTokens !== undefined ? patch.maxOutputTokens : (cur.maxOutputTokens ?? null)
+		batchCriteria: patch.batchCriteria ?? cur.batchCriteria ?? false
 	};
 	if (patch.providerId !== undefined || patch.model !== undefined)
 		checkProviderModel(next.providerId, next.model);
 	run(
-		`UPDATE judges SET label=?,provider_id=?,model=?,enabled=?,temperature=?,persona=?,batch_criteria=?,
-		 max_output_tokens=? WHERE id=?`,
+		`UPDATE judges SET label=?,provider_id=?,model=?,enabled=?,temperature=?,persona=?,batch_criteria=?
+		 WHERE id=?`,
 		next.label,
 		next.providerId,
 		next.model,
@@ -478,7 +471,6 @@ export function updateJudge(id: string, patch: JudgePatch): JudgeConfig {
 		next.temperature,
 		JSON.stringify(next.persona),
 		next.batchCriteria ? 1 : 0,
-		next.maxOutputTokens,
 		id
 	);
 	return getJudge(id)!;
@@ -495,7 +487,6 @@ export function duplicateJudge(id: string): JudgeConfig {
 		temperature: cur.temperature,
 		persona: cur.persona,
 		batchCriteria: cur.batchCriteria,
-		maxOutputTokens: cur.maxOutputTokens,
 		enabled: true
 	});
 }
@@ -543,13 +534,39 @@ export const DEFAULT_INTEGRITY: IntegritySettings = {
 	}
 };
 
+export const DEFAULT_GRADING: GradingSettings = {
+	maxOutputTokens: 16000,
+	requestTimeoutMinutes: 15
+};
+export const GRADING_LIMITS = {
+	maxOutputTokens: { min: 256, max: 1_000_000 },
+	requestTimeoutMinutes: { min: 1, max: 1440 }
+} as const;
+
 export const DEFAULT_SETTINGS: AppSettings = {
 	assistant: DEFAULT_ASSISTANT,
 	diagnostics: DEFAULT_DIAGNOSTICS,
 	integrity: DEFAULT_INTEGRITY,
+	grading: DEFAULT_GRADING,
 	globalConcurrency: 4,
 	disagreementThreshold: 0.2
 };
+
+/** Fill missing/out-of-range grading limits from DEFAULT_GRADING. */
+function normalizeGrading(raw: unknown): GradingSettings {
+	const g = (raw && typeof raw === 'object' ? raw : {}) as Partial<
+		Record<keyof GradingSettings, unknown>
+	>;
+	const pick = (k: keyof GradingSettings) => {
+		const v = Number(g[k]);
+		const { min, max } = GRADING_LIMITS[k];
+		return Number.isInteger(v) && v >= min && v <= max ? v : DEFAULT_GRADING[k];
+	};
+	return {
+		maxOutputTokens: pick('maxOutputTokens'),
+		requestTimeoutMinutes: pick('requestTimeoutMinutes')
+	};
+}
 
 const POLICIES = new Set<string>(['exclude', 'annotate', 'include']);
 
@@ -603,6 +620,7 @@ export function getSettings(): AppSettings {
 		assistant: normalizeAssistant(stored.assistant),
 		diagnostics: normalizeDiagnostics(stored.diagnostics), // absent before diagnostics existed
 		integrity: normalizeIntegrity(stored.integrity), // absent before v12
+		grading: normalizeGrading(stored.grading),
 		globalConcurrency: stored.globalConcurrency ?? DEFAULT_SETTINGS.globalConcurrency,
 		disagreementThreshold: stored.disagreementThreshold ?? DEFAULT_SETTINGS.disagreementThreshold
 	};
@@ -615,6 +633,7 @@ export interface SettingsPatch {
 		hiddenTextPolicy?: HiddenTextPolicy;
 		screening?: Partial<IntegritySettings['screening']>;
 	};
+	grading?: Partial<GradingSettings>;
 	globalConcurrency?: number;
 	disagreementThreshold?: number;
 }
@@ -700,6 +719,17 @@ export function updateSettings(patch: SettingsPatch): AppSettings {
 				400
 			);
 		next.diagnostics.maxPayloadMB = dp.maxPayloadMB;
+	}
+	if (patch.grading) {
+		next.grading = { ...cur.grading };
+		for (const k of ['maxOutputTokens', 'requestTimeoutMinutes'] as const) {
+			const v = patch.grading[k];
+			if (v === undefined) continue;
+			const { min, max } = GRADING_LIMITS[k];
+			if (!Number.isInteger(v) || v < min || v > max)
+				throw new RepoError(`${k} must be a whole number between ${min} and ${max}`, 400);
+			next.grading[k] = v;
+		}
 	}
 	if (patch.globalConcurrency !== undefined) next.globalConcurrency = patch.globalConcurrency;
 	if (patch.disagreementThreshold !== undefined)

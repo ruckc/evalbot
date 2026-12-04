@@ -127,7 +127,7 @@ export function anthropicClient(judge: JudgeConfig): LlmClient {
 								messages: toAnthropicMessages(messages, req.cacheablePrefix),
 								output_config: { format: { type: 'json_schema', schema: format.schema } }
 							},
-							{ signal: req.signal }
+							{ signal: req.signal, ...(req.timeoutMs ? { timeout: req.timeoutMs } : {}) }
 						),
 					{ signal: req.signal, meta: req.meta }
 				);

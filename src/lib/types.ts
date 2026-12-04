@@ -76,13 +76,8 @@ export interface JudgeConfig {
 	 */
 	batchCriteria?: boolean;
 	/**
-	 * Output-token cap for this judge's grading requests (a batch of criteria needs more than one
-	 * criterion). null/absent → the client's default (16000). Prompt + cap must fit the model's context.
-	 */
-	maxOutputTokens?: number | null;
-	/**
 	 * Hash of everything about the judge that affects its grades: provider kind, model, temperature,
-	 * persona. NOT label/enabled/batchCriteria/maxOutputTokens. Computed by the repo on read. A done grade whose
+	 * persona. NOT label/enabled/batchCriteria. Computed by the repo on read. A done grade whose
 	 * judgeHash differs is stale for that judge only.
 	 */
 	configHash: string;
@@ -166,10 +161,25 @@ export interface IntegritySettings {
 	};
 }
 
+/** Limits for every judge's grading requests. */
+export interface GradingSettings {
+	/**
+	 * Output-token cap per grading request (a batch of criteria needs more than one criterion). The
+	 * document plus this cap must fit the model's context window. Default 16000.
+	 */
+	maxOutputTokens: number;
+	/**
+	 * Longest a grading request may take, retries included, before it fails. Default 15 minutes. A
+	 * batched request that times out is not retried criterion by criterion.
+	 */
+	requestTimeoutMinutes: number;
+}
+
 export interface AppSettings {
 	assistant: AssistantConfig;
 	diagnostics: DiagnosticsSettings;
 	integrity: IntegritySettings;
+	grading: GradingSettings;
 	/** Max total concurrent grading calls across all judges. */
 	globalConcurrency: number;
 	/** Std-dev (in normalized 0..1 units) above which judges are flagged as disagreeing. */

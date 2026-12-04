@@ -436,6 +436,35 @@ export interface GradeCellInput {
 	signal?: AbortSignal;
 	/** For tests: inject a client. */
 	client?: LlmClient;
+	/** Output-token cap per request (settings.grading.maxOutputTokens); absent → the client default. */
+	maxOutputTokens?: number;
+	/** Longest a request may take, retries included (settings.grading); absent → no deadline. */
+	timeoutMs?: number;
+}
+
+/** A grading request got no answer within the configured request timeout. */
+export class GradingTimeoutError extends Error {
+	constructor(readonly timeoutMs: number) {
+		const min = Math.round((timeoutMs / 60_000) * 10) / 10;
+		super(`No answer within ${min} min (Settings → Grading → Request timeout)`);
+		this.name = 'GradingTimeoutError';
+	}
+}
+
+/** One structured call under the request deadline: past it, the call is aborted (GradingTimeoutError). */
+async function withDeadline<T>(
+	signal: AbortSignal | undefined,
+	timeoutMs: number | undefined,
+	call: (signal: AbortSignal | undefined) => Promise<T>
+): Promise<T> {
+	if (!timeoutMs) return call(signal);
+	const deadline = AbortSignal.timeout(timeoutMs);
+	try {
+		return await call(signal ? AbortSignal.any([signal, deadline]) : deadline);
+	} catch (err) {
+		if (deadline.aborted && !signal?.aborted) throw new GradingTimeoutError(timeoutMs);
+		throw err;
+	}
 }
 
 export interface GradeCellOutput {
@@ -451,26 +480,29 @@ export async function gradeCell(input: GradeCellInput): Promise<GradeCellOutput>
 	const { rubric, criterion: c, document, pages, judge, signal } = input;
 	const client = input.client ?? clientFor(judge);
 	const req = buildGradeRequest(rubric, c, document, pages, judge);
-	const base = {
-		system: req.system,
-		messages: [{ role: 'user' as const, content: req.userContent }],
-		cacheablePrefix: req.cacheablePrefix,
-		temperature: judge.temperature,
-		maxTokens: judge.maxOutputTokens ?? undefined,
-		signal
-	};
 	const fileNames = fileNamesOf(pages);
-	const out: CriterionGradeOutput = c.measures.length
-		? await client.structured({
-				...base,
-				schema: measureGradeSchema(c, fileNames),
-				schemaName: 'criterion_grade'
-			})
-		: await client.structured({
-				...base,
-				schema: directGradeSchemaFor(fileNames),
-				schemaName: 'criterion_grade'
-			});
+	const out = await withDeadline(signal, input.timeoutMs, (s): Promise<CriterionGradeOutput> => {
+		const base = {
+			system: req.system,
+			messages: [{ role: 'user' as const, content: req.userContent }],
+			cacheablePrefix: req.cacheablePrefix,
+			temperature: judge.temperature,
+			maxTokens: input.maxOutputTokens,
+			timeoutMs: input.timeoutMs,
+			signal: s
+		};
+		return c.measures.length
+			? client.structured({
+					...base,
+					schema: measureGradeSchema(c, fileNames),
+					schemaName: 'criterion_grade'
+				})
+			: client.structured({
+					...base,
+					schema: directGradeSchemaFor(fileNames),
+					schemaName: 'criterion_grade'
+				});
+	});
 	return toCellOutput(c, out, pages, input.integrity, req.truncatedNote);
 }
 
@@ -525,18 +557,23 @@ export async function gradeCells(input: GradeCellsInput): Promise<(GradeCellOutp
 	>;
 	let out: Record<string, CriterionGradeOutput>;
 	try {
-		out = await client.structured({
-			system: req.system,
-			messages: [{ role: 'user', content: req.userContent }],
-			cacheablePrefix: req.cacheablePrefix,
-			temperature: judge.temperature,
-			maxTokens: judge.maxOutputTokens ?? undefined,
-			signal,
-			schema,
-			schemaName: 'criteria_grades'
-		});
+		out = await withDeadline(signal, input.timeoutMs, (s) =>
+			client.structured({
+				system: req.system,
+				messages: [{ role: 'user', content: req.userContent }],
+				cacheablePrefix: req.cacheablePrefix,
+				temperature: judge.temperature,
+				maxTokens: input.maxOutputTokens,
+				timeoutMs: input.timeoutMs,
+				signal: s,
+				schema,
+				schemaName: 'criteria_grades'
+			})
+		);
 	} catch (err) {
-		if (signal?.aborted || errorStatus(err) !== undefined) throw err;
+		// Aborted, refused by the server, or too slow: grading each criterion alone wouldn't help.
+		if (signal?.aborted || errorStatus(err) !== undefined || err instanceof GradingTimeoutError)
+			throw err;
 		// The answer didn't fit the schema (or the output limit): grade the criteria one by one.
 		console.warn(
 			`[grade] ${judge.label}: the request grading ${criteria.length} criteria together failed, so each is graded on its own request instead: ${asError(err).message}`

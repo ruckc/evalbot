@@ -40,6 +40,11 @@ export interface StructuredRequest<T> {
 	temperature?: number;
 	signal?: AbortSignal;
 	maxTokens?: number;
+	/**
+	 * Per-HTTP-call timeout handed to the SDK, replacing its default (10 min for OpenAI / Anthropic) so
+	 * a caller's longer deadline isn't cut short. The caller's signal still bounds the whole request.
+	 */
+	timeoutMs?: number;
 	/** Optional accumulator: the client adds token usage / retries / HTTP status of every call it makes. */
 	meta?: CallMeta;
 }

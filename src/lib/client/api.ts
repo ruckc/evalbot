@@ -10,6 +10,7 @@ import type {
 	ChatMessage,
 	Criterion,
 	DiagnosticsSettings,
+	GradingSettings,
 	DocumentFile,
 	IntegritySettings,
 	IntegritySummary,
@@ -102,6 +103,7 @@ export type SettingsPatch = {
 	globalConcurrency?: number;
 	disagreementThreshold?: number;
 	diagnostics?: Partial<DiagnosticsSettings>;
+	grading?: Partial<GradingSettings>;
 };
 
 /** Multipart POST with upload progress (XHR); resolves to the parsed JSON body. */

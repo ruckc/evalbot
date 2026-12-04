@@ -157,20 +157,22 @@ export function openaiClient(judge: JudgeConfig): LlmClient {
 	async function create(
 		params: ChatCompletionCreateParamsNonStreaming,
 		signal?: AbortSignal,
-		meta?: CallMeta
+		meta?: CallMeta,
+		timeout?: number
 	): Promise<OpenAI.Chat.Completions.ChatCompletion> {
+		const opts = { signal, ...(timeout ? { timeout } : {}) };
 		const res = await withRetry(
 			async () => {
 				const p = { ...params };
 				if (!sendTemperature) delete p.temperature;
 				try {
-					return await sdk.chat.completions.create(p, { signal });
+					return await sdk.chat.completions.create(p, opts);
 				} catch (err) {
 					if (p.temperature !== undefined && isTemperatureRejected(err)) {
 						sendTemperature = false; // reasoning models reject sampling params
 						delete p.temperature;
 						markAttempt('fallback');
-						return await sdk.chat.completions.create(p, { signal });
+						return await sdk.chat.completions.create(p, opts);
 					}
 					throw err;
 				}
@@ -231,7 +233,7 @@ export function openaiClient(judge: JudgeConfig): LlmClient {
 						};
 						let res: OpenAI.Chat.Completions.ChatCompletion;
 						try {
-							res = await create(params, req.signal, req.meta);
+							res = await create(params, req.signal, req.meta, req.timeoutMs);
 						} catch (err) {
 							// 'auto' only: step down when the server clearly rejects this response_format.
 							if (structuredMode === 'auto' && mode !== 'prompt' && isModeRejected(err)) {

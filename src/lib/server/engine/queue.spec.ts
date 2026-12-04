@@ -331,6 +331,43 @@ describe('GradingQueue pause / persistence hooks / shutdown', () => {
 		expect(q.counts()).toEqual({ queued: 1, running: 0 });
 	});
 
+	it('runs cells of one chain one after another, other chains in parallel', async () => {
+		const c = (doc: number, criterionId: string): Cell => ({
+			rubricId: 'r1',
+			documentId: `d${doc}`,
+			criterionId,
+			judgeId: 'j'
+		});
+		const gates = new Map<string, ReturnType<typeof deferred>>();
+		const started: string[] = [];
+		const q = new GradingQueue({
+			globalConcurrency: () => 8,
+			providerOf: () => 'p',
+			providerConcurrency: () => 8,
+			chainKey: (x) => `${x.documentId}|${x.judgeId}`,
+			run: (x) => {
+				const id = `${x.documentId}/${x.criterionId}`;
+				started.push(id);
+				const g = deferred();
+				gates.set(id, g);
+				return g.promise;
+			}
+		});
+		q.enqueue([c(0, 'c1'), c(0, 'c2'), c(0, 'c3'), c(1, 'c1'), c(1, 'c2')]);
+		await new Promise((r) => setTimeout(r, 0));
+		expect(started).toEqual(['d0/c1', 'd1/c1']); // one per submission, both submissions at once
+		const waiting = q.pendingCells();
+		expect(waiting.map((p) => p.blocker?.kind)).toEqual(['chain', 'chain', 'chain']);
+		gates.get('d0/c1')!.resolve('done');
+		await new Promise((r) => setTimeout(r, 0));
+		expect(started).toEqual(['d0/c1', 'd1/c1', 'd0/c2']); // the next of that chain, right after
+		for (const id of ['d1/c1', 'd0/c2']) gates.get(id)!.resolve('done');
+		await new Promise((r) => setTimeout(r, 0));
+		for (const id of ['d0/c3', 'd1/c2']) gates.get(id)!.resolve('done');
+		await q.idle();
+		expect(started).toHaveLength(5);
+	});
+
 	describe('batches', () => {
 		const crit = (judgeId: string, doc: number, criterionId: string): Cell => ({
 			rubricId: 'r1',

@@ -37,10 +37,23 @@ const integritySchema = z
 	})
 	.partial();
 
+const L = repo.GRADING_LIMITS;
+const gradingSchema = z
+	.object({
+		maxOutputTokens: z.number().int().min(L.maxOutputTokens.min).max(L.maxOutputTokens.max),
+		requestTimeoutMinutes: z
+			.number()
+			.int()
+			.min(L.requestTimeoutMinutes.min)
+			.max(L.requestTimeoutMinutes.max)
+	})
+	.partial();
+
 const patchSchema = z.object({
 	assistant: assistantSchema.optional(),
 	diagnostics: diagnosticsSchema.optional(),
 	integrity: integritySchema.optional(),
+	grading: gradingSchema.optional(),
 	globalConcurrency: z.number().int().min(1).max(64).optional(),
 	disagreementThreshold: z.number().min(0).max(1).optional()
 });

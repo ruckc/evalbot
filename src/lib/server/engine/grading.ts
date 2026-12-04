@@ -136,6 +136,7 @@ export async function runCellsPersisted(
 			}),
 			{ onStart: onRequest }
 		);
+		const limits = repo.getSettings().grading;
 		const results = await gradeCells({
 			rubric,
 			criteria: live.map((it) => it.criterion),
@@ -144,7 +145,9 @@ export async function runCellsPersisted(
 			integrity: { scans, flagged, accepted },
 			judge,
 			signal,
-			client
+			client,
+			maxOutputTokens: limits.maxOutputTokens,
+			timeoutMs: limits.requestTimeoutMinutes * 60_000
 		});
 		live.forEach((it, k) => {
 			const out = results[k];
@@ -202,6 +205,8 @@ export function gradingQueue(): GradingQueue {
 			run: runCellPersisted,
 			runBatch: runCellsPersisted,
 			batchKey: batchKeyOf,
+			// One judge's cells of one submission run one after another (prefix cache reuse).
+			chainKey: (c) => `${c.rubricId}|${c.documentId}|${c.judgeId}`,
 			globalConcurrency: () => repo.getSettings().globalConcurrency,
 			providerOf: (id) => repo.getJudge(id)?.providerId,
 			providerConcurrency: (id) => repo.getProvider(id)?.maxConcurrency ?? 1,

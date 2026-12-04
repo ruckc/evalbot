@@ -122,10 +122,18 @@ describe('pending work', () => {
 		expect(items).toHaveLength(8);
 		const queued = items.filter((i) => i.status === 'queued');
 		expect(queued.map((i) => i.position)).toEqual([1, 2, 3, 4, 5, 6, 7]);
-		expect(new Set(queued.map((i) => i.waitingReason))).toEqual(
+		const running = items.at(-1)!;
+		// The running cell's judge waits on that submission (chain); everything else on the slot.
+		const sameChain = (i: (typeof items)[number]) =>
+			i.documentId === running.documentId && i.judgeId === running.judgeId;
+		expect(new Set(queued.filter(sameChain).map((i) => i.waitingReason))).toEqual(
+			new Set([
+				'waiting for this judge’s previous criterion on this submission (run one after another)'
+			])
+		);
+		expect(new Set(queued.filter((i) => !sameChain(i)).map((i) => i.waitingReason))).toEqual(
 			new Set(['waiting for a slot on Local box (1 of 1 in use)'])
 		);
-		const running = items.at(-1)!;
 		expect(running).toMatchObject({
 			kind: 'grade',
 			status: 'running',

@@ -17,7 +17,7 @@ import {
 	scoreFromDirect,
 	scoreFromMeasures
 } from './scoring';
-import { DEFAULT_INTEGRITY } from './repo';
+import { DEFAULT_GRADING, DEFAULT_INTEGRITY } from './repo';
 
 const T = '2026-01-01T00:00:00.000Z';
 
@@ -184,6 +184,7 @@ describe('computeMatrix', () => {
 		assistant: DEFAULT_ASSISTANT,
 		diagnostics: { capturePayloads: 'failures', maxPayloadMB: 500 },
 		integrity: DEFAULT_INTEGRITY,
+		grading: DEFAULT_GRADING,
 		globalConcurrency: 4,
 		disagreementThreshold: 0.2
 	};

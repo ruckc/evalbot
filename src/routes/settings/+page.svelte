@@ -81,6 +81,8 @@
 	// Grading draft
 	let globalConcurrency = $state<number | null>(4);
 	let disagreementThreshold = $state<number | null>(0.15);
+	let maxOutputTokens = $state<number | null>(16000);
+	let requestTimeoutMinutes = $state<number | null>(15);
 	let savingSettings = $state(false);
 
 	// Diagnostics draft
@@ -207,13 +209,17 @@
 		if (which !== 'assistant') {
 			globalConcurrency = s.globalConcurrency;
 			disagreementThreshold = s.disagreementThreshold;
+			maxOutputTokens = s.grading.maxOutputTokens;
+			requestTimeoutMinutes = s.grading.requestTimeoutMinutes;
 		}
 	}
 
 	const settingsDirty = $derived(
 		!!settings &&
 			(globalConcurrency !== settings.globalConcurrency ||
-				disagreementThreshold !== settings.disagreementThreshold)
+				disagreementThreshold !== settings.disagreementThreshold ||
+				maxOutputTokens !== settings.grading.maxOutputTokens ||
+				requestTimeoutMinutes !== settings.grading.requestTimeoutMinutes)
 	);
 	const savedDiagnostics = $derived<DiagnosticsSettings>({
 		...DEFAULT_DIAGNOSTICS,
@@ -516,7 +522,11 @@
 			setSettings(
 				await api.updateSettings({
 					globalConcurrency: Math.max(1, Math.round(globalConcurrency ?? 1)),
-					disagreementThreshold: disagreementThreshold ?? 0.15
+					disagreementThreshold: disagreementThreshold ?? 0.15,
+					grading: {
+						maxOutputTokens: Math.round(maxOutputTokens ?? 16000),
+						requestTimeoutMinutes: Math.round(requestTimeoutMinutes ?? 15)
+					}
 				}),
 				'grading'
 			);
@@ -1049,7 +1059,7 @@
 					min={1}
 					max={64}
 					step={1}
-					hint="Max grading calls in flight across all judges"
+					hint="Max grading requests in flight across all judges and providers. It caps every provider's own limit: raise both to run more at once."
 				/>
 				<NumberInput
 					label="Disagreement threshold"
@@ -1058,6 +1068,24 @@
 					max={1}
 					step={0.05}
 					hint="Std-dev of normalized (0–1) scores above which judges are flagged"
+				/>
+			</div>
+			<div class="row">
+				<NumberInput
+					label="Max output tokens"
+					bind:value={maxOutputTokens}
+					min={256}
+					max={1000000}
+					step={1000}
+					hint="Per grading request. Raise it when judges grade many criteria in one request; the document plus this cap must fit the model's context window."
+				/>
+				<NumberInput
+					label="Request timeout (minutes)"
+					bind:value={requestTimeoutMinutes}
+					min={1}
+					max={1440}
+					step={1}
+					hint="Longest a grading request may take, retries included, before it fails."
 				/>
 			</div>
 			<div>
