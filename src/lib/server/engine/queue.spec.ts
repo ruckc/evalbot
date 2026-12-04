@@ -400,7 +400,8 @@ describe('GradingQueue pause / persistence hooks / shutdown', () => {
 			});
 			q.enqueue([crit('b', 0, 'c1'), crit('b', 0, 'c2')]);
 			await new Promise((r) => setTimeout(r, 0));
-			expect(q.counts()).toEqual({ queued: 0, running: 2 });
+			expect(q.counts()).toEqual({ queued: 0, running: 1 }); // one request for both cells
+			expect(new Set(q.runningCells().map((r) => r.runId)).size).toBe(1);
 			q.cancelWhere((c) => c.criterionId === 'c1');
 			expect(itemSignals.map((s) => s.aborted)).toEqual([true, false]);
 			expect(batchSignal?.aborted).toBe(false);

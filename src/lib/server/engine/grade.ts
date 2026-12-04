@@ -538,6 +538,9 @@ export async function gradeCells(input: GradeCellsInput): Promise<(GradeCellOutp
 	} catch (err) {
 		if (signal?.aborted || errorStatus(err) !== undefined) throw err;
 		// The answer didn't fit the schema (or the output limit): grade the criteria one by one.
+		console.warn(
+			`[grade] ${judge.label}: the request grading ${criteria.length} criteria together failed, so each is graded on its own request instead: ${asError(err).message}`
+		);
 		const results: (GradeCellOutput | Error)[] = [];
 		for (const c of criteria) results.push(await one(c));
 		return results;

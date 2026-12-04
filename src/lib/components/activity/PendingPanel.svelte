@@ -120,8 +120,13 @@
 		}
 	}
 
-	const cancelOne = (i: QueueItem) => cancel({ keys: [i.key] }, [i.key]);
-	const cancelSelected = () => cancel({ keys: selectedVisible }, selectedVisible);
+	/** A batch row stands for all of its cells (one request): cancel them together. */
+	const keysOf = (i: QueueItem) => i.cellKeys ?? [i.key];
+	const cancelOne = (i: QueueItem) => cancel({ keys: keysOf(i) }, keysOf(i));
+	const cancelSelected = () => {
+		const keys = items.filter((i) => selected.has(i.key)).flatMap(keysOf);
+		return cancel({ keys }, keys);
+	};
 
 	async function cancelRubric() {
 		if (!rubricId) return;

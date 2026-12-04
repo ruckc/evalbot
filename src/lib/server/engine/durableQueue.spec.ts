@@ -385,4 +385,22 @@ describe('durable queue', () => {
 		open()[0].finish();
 		await vi.waitFor(() => expect(store.getQueueItem(key)).toBeUndefined());
 	});
+
+	it('a batching judge grades all of a submission’s criteria in one request', async () => {
+		repo.updateJudge(j1.id, { batchCriteria: true });
+		try {
+			enqueueGrading(rubric.id, { documentIds: [docs[0].id], judgeIds: [j1.id] });
+			await waitOpen(1);
+			await sleep(20);
+			expect(open().map((c) => c.purpose)).toEqual(['criteria_grades']);
+			// The live list shows the batch as one running item that cancels both cells.
+			const running = listQueueItems().filter((i) => i.status === 'running');
+			expect(running).toHaveLength(1);
+			expect(running[0].criterionTitle).toBe('2 criteria in one request: Clarity, Feasibility');
+			expect(running[0].cellKeys).toHaveLength(2);
+			expect(queueItemCounts().running).toBe(1);
+		} finally {
+			repo.updateJudge(j1.id, { batchCriteria: false });
+		}
+	});
 });

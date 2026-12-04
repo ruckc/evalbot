@@ -104,6 +104,8 @@ export interface RunningCell {
 	startedAt: string;
 	providerId: string;
 	requestId: string | null;
+	/** Cells with the same runId run together in one request (a batch). */
+	runId: number;
 }
 
 export const cellKey = (c: Cell) => `${c.documentId}|${c.criterionId}|${c.judgeId}`;
@@ -115,6 +117,7 @@ interface Running {
 	enqueuedAt: string;
 	startedAt: string;
 	requestId: string | null;
+	runId: number;
 }
 
 export class GradingQueue {
@@ -124,6 +127,7 @@ export class GradingQueue {
 	private running = new Map<string, Running>();
 	/** Runs in flight: a batch of cells counts once (global concurrency is per run, not per cell). */
 	private activeRuns = 0;
+	private nextRunId = 0;
 	private stats = new Map<string, { done: number; failed: number }>();
 	private waiters: (() => void)[] = [];
 	private pumpScheduled = false;
@@ -298,13 +302,14 @@ export class GradingQueue {
 			enqueuedAt: r.enqueuedAt,
 			startedAt: r.startedAt,
 			providerId: r.providerId,
-			requestId: r.requestId
+			requestId: r.requestId,
+			runId: r.runId
 		}));
 	}
 
-	/** Total pending / running cells across all rubrics. */
+	/** Pending cells and running requests (a batch of cells counts once) across all rubrics. */
 	counts(): { queued: number; running: number } {
-		return { queued: this.pending.length, running: this.running.size };
+		return { queued: this.pending.length, running: this.activeRuns };
 	}
 
 	status(rubricId: string): QueueStatus {
@@ -455,6 +460,7 @@ export class GradingQueue {
 	/** Starts one run: a single cell through `run`, or a batch of cells through `runBatch`. */
 	private start(batch: { cell: Cell; key: string }[], providerId: string) {
 		const startedAt = new Date().toISOString();
+		const runId = ++this.nextRunId;
 		const runController = new AbortController();
 		const entries = batch.map(({ cell, key }) => {
 			const entry: Running = {
@@ -464,7 +470,8 @@ export class GradingQueue {
 				providerId,
 				enqueuedAt: this.enqueuedAt.get(key) ?? startedAt,
 				startedAt,
-				requestId: null
+				requestId: null,
+				runId
 			};
 			this.running.set(key, entry);
 			return { key, entry };

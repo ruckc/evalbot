@@ -225,16 +225,27 @@ export function listQueueItems(): QueueItem[] {
 		...screens
 			.filter((j) => j.status === 'running')
 			.map((j) => screenItem(j, { position: null, waitingReason: null })),
-		...q.runningCells().map((r) =>
-			gradeItem(r.cell, {
-				status: 'running',
-				position: null,
-				enqueuedAt: r.enqueuedAt,
-				startedAt: r.startedAt,
-				waitingReason: null,
-				requestId: r.requestId
+		...Map.groupBy(q.runningCells(), (r) => r.runId)
+			.values()
+			.map((run) => {
+				const [r] = run;
+				const item = gradeItem(r.cell, {
+					status: 'running',
+					position: null,
+					enqueuedAt: r.enqueuedAt,
+					startedAt: r.startedAt,
+					waitingReason: null,
+					requestId: r.requestId
+				});
+				if (run.length === 1) return item;
+				// A batch: one item for its one request, naming every criterion it grades.
+				const titles = run.map((x) => L.criterion(x.cell.criterionId) ?? 'Criterion');
+				return {
+					...item,
+					criterionTitle: `${run.length} criteria in one request: ${titles.join(', ')}`,
+					cellKeys: run.map((x) => gradeItemKey(x.cell))
+				};
 			})
-		)
 	];
 	return [...queued, ...running];
 }

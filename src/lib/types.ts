@@ -545,6 +545,11 @@ export interface QueueItem {
 	requestId: string | null;
 	/** Times this item was interrupted (server restart) and re-queued. */
 	interruptions: number;
+	/**
+	 * A batch (several criteria graded in one request): the keys of all its cells, `key` first. Cancel
+	 * them together. Absent for a single cell.
+	 */
+	cellKeys?: string[];
 }
 
 export interface QueueCounts {
