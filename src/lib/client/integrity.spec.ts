@@ -1,12 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ReviewedFinding } from '#lib/types';
-import {
-	filterFindings,
-	findingKey,
-	findingsInPageOrder,
-	pageGroups,
-	successorAfterRemoval
-} from './integrity';
+import { filterFindings, findingKey, findingsInPageOrder } from './integrity';
 
 let n = 0;
 function finding(p: Partial<ReviewedFinding>): ReviewedFinding {
@@ -48,54 +42,13 @@ describe('findingsInPageOrder', () => {
 	});
 });
 
-describe('pageGroups', () => {
-	it('groups consecutive findings by page (null = document)', () => {
-		const a = finding({ page: null });
-		const b = finding({ page: 1 });
-		const c = finding({ page: 1 });
-		const d = finding({ page: 4 });
-		expect(pageGroups([a, b, c, d])).toEqual([
-			{ page: null, findings: [a] },
-			{ page: 1, findings: [b, c] },
-			{ page: 4, findings: [d] }
-		]);
-		expect(pageGroups([])).toEqual([]);
-	});
-});
-
-describe('successorAfterRemoval', () => {
-	it('moves to the finding that takes the place of the removed one', () => {
-		const l = ['a', 'b', 'c', 'd'];
-		expect(successorAfterRemoval(l, 'b')).toBe('c');
-		expect(successorAfterRemoval(l, 'a')).toBe('b');
-	});
-
-	it('moves back to the new last one at the end, and to nothing when the list empties', () => {
-		expect(successorAfterRemoval(['a', 'b', 'c'], 'c')).toBe('b');
-		expect(successorAfterRemoval(['a'], 'a')).toBeNull();
-		expect(successorAfterRemoval(['a', 'b'], 'x')).toBeNull();
-	});
-
-	it('gives a fast triage loop over the Open list', () => {
-		const fs = [finding({}), finding({}), finding({})];
-		let open = filterFindings(fs, 'open');
-		let cur: ReviewedFinding | null = open[0];
-		const visited: string[] = [];
-		while (cur) {
-			visited.push(cur.id);
-			const next: ReviewedFinding | null = successorAfterRemoval(open, cur);
-			const done = cur;
-			// Dismiss it: it leaves the Open list.
-			open = filterFindings(
-				open.map((f): ReviewedFinding =>
-					f === done ? { ...f, review: { status: 'dismissed', note: '', reviewedAt: '' } } : f
-				),
-				'open'
-			);
-			cur = next ? (open.find((f) => f.id === next.id) ?? null) : null;
-		}
-		expect(visited).toEqual(fs.map((f) => f.id));
-		expect(open).toEqual([]);
+describe('filterFindings', () => {
+	it('keeps the findings in a review state, or all of them', () => {
+		const open = finding({});
+		const dismissed = finding({ review: { status: 'dismissed', note: '', reviewedAt: '' } });
+		expect(filterFindings([open, dismissed], 'open')).toEqual([open]);
+		expect(filterFindings([open, dismissed], 'dismissed')).toEqual([dismissed]);
+		expect(filterFindings([open, dismissed], 'all')).toEqual([open, dismissed]);
 	});
 });
 

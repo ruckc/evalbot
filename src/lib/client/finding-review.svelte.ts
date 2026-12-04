@@ -31,6 +31,10 @@ const VERB: Record<FindingReviewStatus, string> = {
 export const needsAcceptConfirm = (f: ReviewedFinding) =>
 	reviewState(f) !== 'accepted' && (f.hidden || f.severity === 'high');
 
+/** The "send this text to the judges?" explanation for accepting `n` findings. */
+export const acceptConfirmText = (n: number) =>
+	`Accepting ${n === 1 ? 'this finding' : `these ${n} findings`} sends ${n === 1 ? 'its' : 'their'} text to the judges as ordinary text: no exclusion and no hidden-text markers. The submission's text changes, so its grades become stale and need re-running.`;
+
 /** What the findings list depends on: the scan, screening results, reviews and the content hash. */
 function findingsVersion(d: EvalDocument): string {
 	const i: ReviewedSummary | null | undefined = d.integrity;
@@ -47,6 +51,8 @@ export interface FindingReviewOptions {
 export interface ReviewHooks {
 	/** Runs once the review is confirmed, right before it is applied (optimistically). */
 	onconfirmed?: (targets: ReviewedFinding[]) => void;
+	/** The caller already asked before accepting (the viewer's review panel): don't ask again. */
+	confirmed?: boolean;
 }
 
 export class FindingReviews {
@@ -183,7 +189,7 @@ export class FindingReviews {
 	): Promise<ReviewedFinding[] | null> {
 		const targets = list.filter((f) => !!f.fingerprint);
 		if (!targets.length) return null;
-		if (status === 'accepted') {
+		if (status === 'accepted' && !hooks.confirmed) {
 			const risky = targets.filter(needsAcceptConfirm);
 			if (risky.length && !(await this.askAccept(risky))) return null;
 		}

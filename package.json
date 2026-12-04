@@ -52,10 +52,10 @@
 		"@ruckc/truss-chat": "^1.72.0",
 		"@ruckc/truss-code": "^1.72.0",
 		"@ruckc/truss-markdown": "^1.72.0",
+		"@ruckc/truss-pdf": "^1.72.0",
 		"@ruckc/truss-ui": "^1.72.0",
 		"fflate": "^0.8.3",
 		"openai": "^7.68.0",
-		"pdfjs-dist": "^6.5.438",
 		"saxes": "^6.0.0",
 		"unpdf": "^2.2.3",
 		"zod": "^4.6.7"

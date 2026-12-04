@@ -2,7 +2,7 @@
 	// "Send this text to the judges?" — asked before accepting hidden or high-severity findings (their
 	// text then reaches the judges as ordinary text and the grades go stale). Excerpts are plain text.
 	import { Button, Dialog, Tag, Text } from '@ruckc/truss-ui';
-	import type { FindingReviews } from '#lib/client/finding-review.svelte';
+	import { acceptConfirmText, type FindingReviews } from '#lib/client/finding-review.svelte';
 	import { SEVERITY, findingLabel } from '#lib/client/integrity';
 	import type { ReviewedFinding } from '#lib/types';
 
@@ -25,12 +25,7 @@
 	{#if reviews.acceptAsk}
 		{@const n = reviews.acceptAsk.list.length}
 		<div class="askbody">
-			<Text size="sm">
-				Accepting {n === 1 ? 'this finding' : `these ${n} findings`} sends {n === 1
-					? 'its'
-					: 'their'} text to the judges as ordinary text: no exclusion and no hidden-text markers. The
-				submission's text changes, so its grades become stale and need re-running.
-			</Text>
+			<Text size="sm">{acceptConfirmText(n)}</Text>
 			<ul class="asklist">
 				{#each reviews.acceptAsk.list.slice(0, 5) as f (f.id)}
 					<li>

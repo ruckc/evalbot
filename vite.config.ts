@@ -13,6 +13,11 @@ export default defineConfig({
 			adapter: adapter()
 		})
 	],
+	optimizeDeps: {
+		// Pre-bundling can't load truss-pdf's `pdfjs-dist/build/pdf.worker.min.mjs?url` import (nor its
+		// import.meta.glob of the pdf.js data files): serve the package as source.
+		exclude: ['@ruckc/truss-pdf']
+	},
 	test: {
 		expect: { requireAssertions: true },
 		projects: [

@@ -22,9 +22,6 @@ export interface ViewerTarget {
 	finding?: string | null;
 }
 
-/** A rectangle in PDF user space (origin bottom-left, y up). */
-export type PdfBox = { x: number; y: number; width: number; height: number };
-
 class ViewerState {
 	open = $state(false);
 	target = $state<ViewerTarget | null>(null);

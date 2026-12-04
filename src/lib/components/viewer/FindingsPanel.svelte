@@ -1,59 +1,50 @@
 <!--
-	Integrity findings of the file shown in the document viewer, in page order, with Previous / Next and
-	review actions on the selected finding. The selected finding expands to show its excerpt (hidden
-	text is otherwise invisible on the page), explanation and active-content details. Everything from
-	the submitted file is plain text (no {@html}) and bidi-isolated.
+	Integrity findings of the file shown in the document viewer: truss-pdf's ReviewPanel (filters with
+	counts, page groups, Previous / Next with "n of m", auto-advance) with EvalBot's review actions mapped
+	onto its host-defined actions. FindingReviews stays the source of truth (optimistic update, rollback,
+	Undo, stale-grades notice); the panel's own confirmation dialog asks before text goes to the judges
+	and takes the notes. Everything from the submitted file is plain text (no {@html}), bidi-isolated.
 -->
 <script lang="ts">
+	import { Button, Callout, Kbd, Spinner, Text } from '@ruckc/truss-ui';
 	import {
-		Button,
-		Callout,
-		Kbd,
-		MenuButton,
-		SegmentedControl,
-		Spinner,
-		Tag,
-		Text
-	} from '@ruckc/truss-ui';
-	import { tick } from 'svelte';
+		ReviewPanel,
+		type PdfGoToResult,
+		type ReviewAction,
+		type ReviewConfirm,
+		type ReviewFilter as PanelFilter,
+		type ReviewViewer
+	} from '@ruckc/truss-pdf';
 	import type { FindingReviewStatus } from '#lib/client/api';
 	import {
 		ACCEPT_HELP,
 		DISMISS_HELP,
 		NO_FP,
 		REOPEN_HELP,
-		type FindingReviews,
-		type ReviewHooks
+		acceptConfirmText,
+		needsAcceptConfirm,
+		type FindingReviews
 	} from '#lib/client/finding-review.svelte';
-	import {
-		REVIEW_LABEL,
-		SEVERITY,
-		findingKey,
-		findingLabel,
-		pageGroups,
-		reviewState,
-		type ReviewFilter
-	} from '#lib/client/integrity';
+	import { SEVERITY, findingLabel, reviewState, type ReviewFilter } from '#lib/client/integrity';
 	import type { ReviewedFinding } from '#lib/types';
 	import FindingDetails from '../submissions/FindingDetails.svelte';
 	import StaleGradesNotice from '../submissions/StaleGradesNotice.svelte';
+	import type { FindingItem } from './finding-items';
 
 	let {
 		reviews,
-		list,
-		counts,
-		filter,
-		selectedKey,
+		items,
+		filter = $bindable('open'),
+		current = $bindable(null),
+		selected = $bindable(null),
+		viewer,
+		page,
 		textOnly = false,
 		otherFiles = [],
 		pageLabel,
+		where,
 		locNote,
-		noteHooks = () => ({}),
-		onfilter,
-		onselect,
-		onstep,
-		onreview,
-		onnote,
+		onnavigate,
 		onfile,
 		onclose,
 		onregrade = undefined,
@@ -61,26 +52,26 @@
 		regrading = false
 	}: {
 		reviews: FindingReviews;
-		/** This file's findings under the filter, in page order (the Previous / Next order). */
-		list: ReviewedFinding[];
-		/** This file's counts per filter. */
-		counts: Record<ReviewFilter, number>;
-		filter: ReviewFilter;
-		selectedKey: string | null;
+		/** This file's findings in page order (the Previous / Next order). */
+		items: FindingItem[];
+		filter?: ReviewFilter;
+		/** The selected finding (its item id). */
+		current?: string | null;
+		/** The selected annotation (shared with the PDF viewer). */
+		selected?: string | null;
+		viewer: ReviewViewer | undefined;
+		/** The page on screen: Next / Previous with nothing selected start there. */
+		page: number;
 		/** The file is shown as extracted text (Word): no outlines on the page. */
 		textOnly?: boolean;
 		/** Other files of the submission with findings under the filter. */
 		otherFiles?: { id: string; name: string; count: number }[];
 		pageLabel: (page: number) => string;
+		/** Where a finding is (file / page), for the confirmation. */
+		where: (f: ReviewedFinding) => string;
 		/** Where the selected finding is shown on the page (or why it isn't). */
 		locNote: (f: ReviewedFinding) => { text: string; tone?: 'muted' | 'warning' } | null;
-		/** Passed to the review made by saving a note. */
-		noteHooks?: (f: ReviewedFinding) => ReviewHooks;
-		onfilter: (f: ReviewFilter) => void;
-		onselect: (f: ReviewedFinding) => void;
-		onstep: (dir: 1 | -1) => void;
-		onreview: (f: ReviewedFinding, status: FindingReviewStatus) => void;
-		onnote: (f: ReviewedFinding, status: 'accepted' | 'dismissed') => void;
+		onnavigate: (item: FindingItem, result: PdfGoToResult) => void;
 		onfile: (fileId: string) => void;
 		onclose: () => void;
 		onregrade?: () => void;
@@ -88,12 +79,14 @@
 		regrading?: boolean;
 	} = $props();
 
-	const index = $derived(selectedKey ? list.findIndex((f) => findingKey(f) === selectedKey) : -1);
-	const groups = $derived(pageGroups(list));
-	const position = $derived(
-		list.length ? `${index >= 0 ? index + 1 : '–'} of ${list.length}` : '0 of 0'
-	);
+	let panel = $state<ReturnType<typeof ReviewPanel<FindingItem>>>();
 
+	const FILTERS: PanelFilter<FindingItem>[] = [
+		{ id: 'open', label: 'Open', match: (it) => it.status === 'open' },
+		{ id: 'accepted', label: 'Accepted', match: (it) => it.status === 'accepted' },
+		{ id: 'dismissed', label: 'Dismissed', match: (it) => it.status === 'dismissed' },
+		{ id: 'all', label: 'All', match: () => true }
+	];
 	const EMPTY: Record<ReviewFilter, string> = {
 		open: 'No open findings in this file — everything has been reviewed.',
 		accepted: 'No accepted findings in this file.',
@@ -101,254 +94,226 @@
 		all: 'No findings in this file.'
 	};
 
-	/** First line of an excerpt, for the collapsed rows. */
-	const snippet = (s: string) => s.split('\n', 1)[0].slice(0, 160);
+	const reviewable = (it: FindingItem) => !!it.finding.fingerprint;
 
-	// Keep the selected finding in view in the list.
-	let listEl = $state<HTMLElement>();
-	$effect(() => {
-		const key = selectedKey;
-		const el = listEl;
-		if (!key || !el) return;
-		void tick().then(() => {
-			const item = el.querySelector<HTMLElement>(`[data-key="${CSS.escape(key)}"]`);
-			item?.scrollIntoView({ block: 'nearest' });
-		});
-	});
+	/** The confirmation before accepting: the judges warning for risky findings, and the note field. */
+	function acceptConfirm(f: ReviewedFinding, note: boolean): ReviewConfirm | null {
+		const risky = needsAcceptConfirm(f);
+		if (!risky && !note) return null;
+		const what = `${findingLabel(f.kind)} · ${SEVERITY[f.severity].label}${f.hidden ? ' · hidden' : ''} · ${where(f)}`;
+		return risky
+			? {
+					title: 'Send this text to the judges?',
+					message: `${what}. ${acceptConfirmText(1)}`,
+					excerpt: f.excerpt || undefined,
+					confirmLabel: 'Accept and send to judges',
+					tone: 'warning',
+					note: note ? { value: f.review?.note ?? '' } : false
+				}
+			: {
+					title: 'Accept with a note',
+					message: `${what}. ${ACCEPT_HELP}.`,
+					note: { value: f.review?.note ?? '' }
+				};
+	}
+
+	const ACTIONS: ReviewAction<FindingItem>[] = [
+		{
+			id: 'accepted',
+			label: 'Accept',
+			shortcut: 'a',
+			tone: 'primary',
+			applies: (it) => reviewable(it) && it.status !== 'accepted',
+			confirm: (it) => acceptConfirm(it.finding, false)
+		},
+		{
+			id: 'accepted+note',
+			label: 'Accept with note…',
+			shortcut: 'shift+a',
+			tone: 'neutral',
+			applies: (it) => reviewable(it) && it.status === 'open',
+			confirm: (it) => acceptConfirm(it.finding, true)
+		},
+		{
+			id: 'dismissed',
+			label: 'Dismiss',
+			shortcut: 'd',
+			tone: 'neutral',
+			applies: (it) => reviewable(it) && it.status !== 'dismissed'
+		},
+		{
+			id: 'dismissed+note',
+			label: 'Dismiss with note…',
+			shortcut: 'shift+d',
+			tone: 'neutral',
+			applies: (it) => reviewable(it) && it.status === 'open',
+			confirm: (it) => ({
+				title: 'Dismiss with a note',
+				message: `${findingLabel(it.finding.kind)} · ${where(it.finding)}. ${DISMISS_HELP}.`,
+				note: { value: it.finding.review?.note ?? '' }
+			})
+		},
+		{
+			id: 'open',
+			label: 'Reopen',
+			shortcut: 'o',
+			tone: 'neutral',
+			applies: (it) => reviewable(it) && it.status !== 'open'
+		},
+		{
+			id: 'note',
+			label: 'Note',
+			shortcut: 'e',
+			tone: 'neutral',
+			applies: (it) => reviewable(it) && it.status !== 'open',
+			confirm: (it) => ({
+				title: it.finding.review?.note ? 'Edit the note' : 'Add a note',
+				message: `${findingLabel(it.finding.kind)} · ${where(it.finding)}`,
+				confirmLabel: 'Save note',
+				note: { value: it.finding.review?.note ?? '' }
+			})
+		}
+	];
+
+	/** Runs a review action through FindingReviews (the panel has already asked, when it had to). */
+	async function onaction(action: string, it: FindingItem, { note }: { note?: string }) {
+		const f = it.finding;
+		const status: FindingReviewStatus =
+			action === 'note' ? reviewState(f) : (action.split('+')[0] as FindingReviewStatus);
+		await reviews.review([f], status, note?.trim(), { confirmed: true });
+	}
+
+	/** Next / previous finding; with none selected, from the page on screen. */
+	export function step(dir: 1 | -1) {
+		const list = items.filter(FILTERS.find((x) => x.id === filter)!.match);
+		if (!list.length || !panel) return;
+		if (current && list.some((it) => it.id === current)) {
+			if (dir > 0) panel.next();
+			else panel.previous();
+			return;
+		}
+		const pg = (it: FindingItem) => it.page ?? 0;
+		const i =
+			dir > 0 ? list.findIndex((it) => pg(it) >= page) : list.findLastIndex((it) => pg(it) <= page);
+		current = list[i >= 0 ? i : dir > 0 ? list.length - 1 : 0].id;
+	}
+
+	/** Runs the action bound to this key on the selected finding (opening its confirmation when it has one). */
+	export function actionKey(e: KeyboardEvent): boolean {
+		// A detached copy: ReviewPanel.handleKey ignores keys from inside a <dialog>, and this viewer is one.
+		const copy = new KeyboardEvent('keydown', { key: e.key, shiftKey: e.shiftKey });
+		return panel?.handleKey(copy) ?? false;
+	}
 </script>
 
 <aside class="panel" aria-label="Integrity findings">
 	<header class="head">
-		<div class="title">
-			<h3>Findings</h3>
-			{#if reviews.reviewing}<Spinner size={12} label="Saving review" />{/if}
-			<span class="grow"></span>
-			<Button
-				size="sm"
-				variant="minimal"
-				icon="cross"
-				aria-label="Hide findings"
-				tooltip="Hide the findings panel"
-				onclick={onclose}
-			/>
-		</div>
-		<div class="nav" role="group" aria-label="Step through findings">
-			<Button
-				size="sm"
-				variant="outlined"
-				icon="chevron-up"
-				shortcut="k"
-				disabled={!list.length}
-				onclick={() => onstep(-1)}
-			>
-				Previous
-			</Button>
-			<span class="pos" aria-live="polite" aria-atomic="true">{position}</span>
-			<Button
-				size="sm"
-				variant="outlined"
-				rightIcon="chevron-down"
-				shortcut="j"
-				disabled={!list.length}
-				onclick={() => onstep(1)}
-			>
-				Next
-			</Button>
-		</div>
-		<SegmentedControl
+		<h3>Findings</h3>
+		{#if reviews.reviewing}<Spinner size={12} label="Saving review" />{/if}
+		<span class="grow"></span>
+		<Button
 			size="sm"
-			label="Show findings"
-			value={filter}
-			onchange={(v: string) =>
-				onfilter(v === 'accepted' || v === 'dismissed' || v === 'all' ? v : 'open')}
-			options={[
-				{ value: 'open', label: `Open (${counts.open})` },
-				{ value: 'accepted', label: `Accepted (${counts.accepted})` },
-				{ value: 'dismissed', label: `Dismissed (${counts.dismissed})` },
-				{ value: 'all', label: `All (${counts.all})` }
-			]}
+			variant="minimal"
+			icon="cross"
+			aria-label="Hide findings"
+			tooltip="Hide the findings panel"
+			onclick={onclose}
 		/>
-		{#if textOnly}
-			<Text size="xs" tone="muted">
-				Word files are shown as extracted text, so findings can't be outlined on the page. Each
-				finding's excerpt is shown here and highlighted in the text when it can be found.
-			</Text>
-		{/if}
 	</header>
-
+	{#if textOnly}
+		<Text size="xs" tone="muted" class="note">
+			Word files are shown as extracted text, so findings can't be outlined on the page. Each
+			finding's excerpt is shown here and highlighted in the text when it can be found.
+		</Text>
+	{/if}
 	{#if reviews.staleNotice}
 		<div class="notice">
 			<StaleGradesNotice {reviews} {onregrade} {regradeBlock} {regrading} />
 		</div>
 	{/if}
 
-	<div class="flist" bind:this={listEl}>
-		{#if reviews.loadError}
+	{#if reviews.loadError}
+		<div class="notice">
 			<Callout intent="danger" title="Couldn't load the findings">{reviews.loadError}</Callout>
-		{:else if reviews.findings === null}
-			<Spinner size={16} label="Loading findings" />
-		{:else if !list.length}
-			<Text size="sm" tone="muted">{EMPTY[filter]}</Text>
-		{/if}
-		{#each groups as g (g.page ?? 'doc')}
-			<section class="group">
-				<h4 class="ghead">{g.page === null ? 'Document' : pageLabel(g.page)}</h4>
-				<ul class="list">
-					{#each g.findings as f (f.id)}
-						{@const key = findingKey(f)}
-						{@const sel = key === selectedKey}
-						{@const rs = reviewState(f)}
-						{@const label = findingLabel(f.kind)}
-						<li class="item" data-key={key} data-sev={f.severity} data-review={rs} class:sel>
-							<button
-								type="button"
-								class="row"
-								aria-current={sel ? 'true' : undefined}
-								onclick={() => onselect(f)}
-							>
-								<span class="dot" aria-hidden="true"></span>
-								<span class="kind">{label}</span>
-								<span class="tags">
-									<Tag size="sm" intent={rs === 'open' ? SEVERITY[f.severity].intent : 'neutral'}>
-										{SEVERITY[f.severity].label}
-									</Tag>
-									{#if f.hidden}
-										<Tag size="sm" variant="outlined" intent="danger" icon="eye-off">Hidden</Tag>
-									{/if}
-									{#if rs !== 'open'}
-										<Tag
-											size="sm"
-											variant="outlined"
-											intent={rs === 'accepted' ? 'success' : 'neutral'}
-											icon={rs === 'accepted' ? 'tick' : 'ban'}
-										>
-											{REVIEW_LABEL[rs]}
-										</Tag>
-									{/if}
-								</span>
-								{#if !sel && f.excerpt}
-									<span class="snip" dir="ltr"><bdi>{snippet(f.excerpt)}</bdi></span>
-								{/if}
-							</button>
-							{#if sel}
-								{@const loc = locNote(f)}
-								<div class="selbody">
-									{#if loc}
-										<Text as="p" size="xs" tone={loc.tone ?? 'muted'} class="loc">{loc.text}</Text>
-									{/if}
-									{#if f.fingerprint}
-										<div class="acts" role="group" aria-label={`Review ${label}`}>
-											{#if rs !== 'accepted'}
-												<Button
-													size="sm"
-													variant="tonal"
-													intent="primary"
-													icon="tick"
-													shortcut="a"
-													tooltip={ACCEPT_HELP}
-													disabled={reviews.reviewing > 0}
-													onclick={() => onreview(f, 'accepted')}
-												>
-													Accept
-												</Button>
-											{/if}
-											{#if rs !== 'dismissed'}
-												<Button
-													size="sm"
-													variant="tonal"
-													icon="ban"
-													shortcut="d"
-													tooltip={DISMISS_HELP}
-													disabled={reviews.reviewing > 0}
-													onclick={() => onreview(f, 'dismissed')}
-												>
-													Dismiss
-												</Button>
-											{/if}
-											{#if rs !== 'open'}
-												<Button
-													size="sm"
-													variant="tonal"
-													icon="undo"
-													shortcut="o"
-													tooltip={REOPEN_HELP}
-													disabled={reviews.reviewing > 0}
-													onclick={() => onreview(f, 'open')}
-												>
-													Reopen
-												</Button>
-												<Button
-													size="sm"
-													variant="minimal"
-													icon="edit"
-													shortcut="e"
-													tooltip={f.review?.note ? 'Edit the note' : 'Add a note'}
-													onclick={() => onnote(f, rs)}
-												>
-													Note
-												</Button>
-											{:else}
-												<MenuButton
-													label="With a note"
-													icon="edit"
-													size="sm"
-													variant="minimal"
-													align="end"
-													items={[
-														{
-															label: 'Accept with note…',
-															icon: 'tick',
-															shortcut: 'shift+a',
-															description: ACCEPT_HELP,
-															onselect: () => onnote(f, 'accepted')
-														},
-														{
-															label: 'Dismiss with note…',
-															icon: 'ban',
-															shortcut: 'shift+d',
-															description: DISMISS_HELP,
-															onselect: () => onnote(f, 'dismissed')
-														}
-													]}
-												/>
-											{/if}
-										</div>
-									{:else}
-										<Text as="p" size="xs" tone="muted">{NO_FP}</Text>
-									{/if}
-									<FindingDetails {reviews} finding={f} excerptLines={12} hooks={noteHooks(f)} />
-								</div>
-							{/if}
-						</li>
-					{/each}
-				</ul>
-			</section>
-		{/each}
-		{#if otherFiles.length}
-			<section class="group">
-				<h4 class="ghead">Other files</h4>
-				<ul class="files">
-					{#each otherFiles as o (o.id)}
-						<li>
-							<Button size="sm" variant="minimal" icon="file" onclick={() => onfile(o.id)}>
-								<bdi>{o.name}</bdi>
-								<span class="n">({o.count})</span>
-							</Button>
-						</li>
-					{/each}
-				</ul>
-			</section>
-		{/if}
-	</div>
+		</div>
+	{:else if reviews.findings === null}
+		<div class="notice"><Spinner size={16} label="Loading findings" /></div>
+	{:else}
+		<ReviewPanel
+			bind:this={panel}
+			class="ev-review"
+			{items}
+			filters={FILTERS}
+			bind:filter={() => filter, (v) => (filter = v ?? 'open')}
+			bind:current
+			bind:selected
+			{viewer}
+			actions={ACTIONS}
+			{onaction}
+			{onnavigate}
+			keys={false}
+			statuses={{
+				open: { label: 'Open', tone: 'neutral' },
+				accepted: { label: 'Accepted', tone: 'success' },
+				dismissed: { label: 'Dismissed', tone: 'neutral' }
+			}}
+			labels={{
+				panel: 'Review findings',
+				filters: 'Show findings',
+				list: 'Findings',
+				page: pageLabel,
+				navigation: 'Step through findings',
+				previous: 'Previous finding',
+				next: 'Next finding',
+				count: (n: number) => `${n} finding${n === 1 ? '' : 's'}`,
+				actions: 'Review the finding',
+				empty: EMPTY.all,
+				emptyFilter: EMPTY[filter]
+			}}
+		>
+			{#snippet detail(it: FindingItem)}
+				{@const f = it.finding}
+				{@const loc = locNote(f)}
+				<div class="selbody">
+					{#if loc}
+						<Text as="p" size="xs" tone={loc.tone ?? 'muted'} class="loc">{loc.text}</Text>
+					{/if}
+					{#if !f.fingerprint}
+						<Text as="p" size="xs" tone="muted">{NO_FP}</Text>
+					{/if}
+					<FindingDetails {reviews} finding={f} excerptLines={12} />
+				</div>
+			{/snippet}
+		</ReviewPanel>
+	{/if}
+
+	{#if otherFiles.length}
+		<section class="files">
+			<h4>Other files</h4>
+			<ul>
+				{#each otherFiles as o (o.id)}
+					<li>
+						<Button size="sm" variant="minimal" icon="file" onclick={() => onfile(o.id)}>
+							<bdi>{o.name}</bdi>
+							<span class="n">({o.count})</span>
+						</Button>
+					</li>
+				{/each}
+			</ul>
+		</section>
+	{/if}
 
 	<footer class="keys" aria-label="Keyboard shortcuts">
 		<span>
-			<Kbd keys="j" />/<Kbd keys="k" /> or <Kbd keys="]" />/<Kbd keys="[" /> next / previous
+			<Kbd keys="j" />/<Kbd keys="k" />, <Kbd keys="n" />/<Kbd keys="p" /> or <Kbd keys="]" />/<Kbd
+				keys="["
+			/> next / previous
 		</span>
-		<span><Kbd keys="a" /> accept</span>
-		<span><Kbd keys="d" /> dismiss</span>
-		<span><Kbd keys="o" /> reopen</span>
+		<span title={ACCEPT_HELP}><Kbd keys="a" /> accept</span>
+		<span title={DISMISS_HELP}><Kbd keys="d" /> dismiss</span>
+		<span title={REOPEN_HELP}><Kbd keys="o" /> reopen</span>
 		<span><Kbd keys="e" /> note</span>
+		<span><Kbd keys="shift+a" />/<Kbd keys="shift+d" /> with a note</span>
 	</footer>
 </aside>
 
@@ -363,17 +328,12 @@
 	}
 	.head {
 		display: flex;
-		flex-direction: column;
-		gap: var(--tr-space-1);
-		padding: var(--tr-space-2) var(--tr-space-3);
-		border-bottom: 1px solid var(--tr-outline-variant);
-	}
-	.title {
-		display: flex;
 		align-items: center;
 		gap: var(--tr-space-1);
+		padding: var(--tr-space-1) var(--tr-space-3);
+		border-bottom: 1px solid var(--tr-outline-variant);
 	}
-	.title h3 {
+	.head h3 {
 		margin: 0;
 		font-size: var(--tr-text-sm);
 		font-weight: 600;
@@ -381,36 +341,35 @@
 	.grow {
 		flex: 1;
 	}
-	.nav {
-		display: flex;
-		align-items: center;
-		gap: var(--tr-space-2);
-	}
-	.pos {
-		flex: 1;
-		text-align: center;
-		font-size: var(--tr-text-sm);
-		font-variant-numeric: tabular-nums;
-		white-space: nowrap;
+	.panel :global(.note) {
+		padding: var(--tr-space-1) var(--tr-space-3) 0;
 	}
 	.notice {
 		padding: var(--tr-space-2) var(--tr-space-3) 0;
 	}
-	.flist {
+	.panel :global(.ev-review) {
 		flex: 1;
 		min-height: 0;
-		overflow-y: auto;
-		padding: var(--tr-space-2) var(--tr-space-3);
+		height: auto;
+	}
+	/* The selected finding's details get the room the list doesn't need. */
+	.panel :global(.ev-review .current) {
+		max-height: 60%;
+	}
+	.selbody {
 		display: flex;
 		flex-direction: column;
-		gap: var(--tr-space-2);
+		gap: var(--tr-space-1);
+		min-width: 0;
 	}
-	.group {
-		display: flex;
-		flex-direction: column;
-		gap: 2px;
+	.selbody :global(.loc) {
+		margin: 0;
 	}
-	.ghead {
+	.files {
+		padding: var(--tr-space-1) var(--tr-space-3);
+		border-top: 1px solid var(--tr-outline-variant);
+	}
+	.files h4 {
 		margin: 0;
 		font-size: var(--tr-text-xs);
 		font-weight: 600;
@@ -418,103 +377,10 @@
 		letter-spacing: 0.04em;
 		color: var(--tr-on-surface-variant);
 	}
-	.list,
-	.files {
+	.files ul {
 		list-style: none;
 		margin: 0;
 		padding: 0;
-		display: flex;
-		flex-direction: column;
-		gap: 2px;
-	}
-	.item {
-		--sev: var(--tr-outline);
-		border-left: 3px solid var(--sev);
-		border-radius: var(--tr-radius-sm);
-		background: var(--tr-surface-container-low);
-		min-width: 0;
-	}
-	.item[data-sev='high'] {
-		--sev: var(--tr-danger);
-	}
-	.item[data-sev='warning'] {
-		--sev: var(--tr-warning);
-	}
-	.item[data-sev='info'] {
-		--sev: var(--tr-info, var(--tr-primary));
-	}
-	.item[data-review='accepted'],
-	.item[data-review='dismissed'] {
-		--sev: var(--tr-outline-variant);
-	}
-	.item.sel {
-		background: var(--tr-surface-container);
-		box-shadow: inset 0 0 0 2px var(--tr-primary);
-	}
-	.row {
-		all: unset;
-		box-sizing: border-box;
-		width: 100%;
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: 2px var(--tr-space-1);
-		padding: var(--tr-space-1) var(--tr-space-2);
-		cursor: pointer;
-		min-width: 0;
-	}
-	.row:hover .kind {
-		text-decoration: underline;
-	}
-	.row:focus-visible {
-		box-shadow: var(--tr-focus-ring);
-		border-radius: var(--tr-radius-sm);
-	}
-	.dot {
-		width: 8px;
-		height: 8px;
-		border-radius: 50%;
-		background: var(--sev);
-		flex: none;
-	}
-	.kind {
-		font-weight: 600;
-		font-size: var(--tr-text-sm);
-	}
-	.item[data-review='accepted'] .kind,
-	.item[data-review='dismissed'] .kind {
-		opacity: 0.7;
-	}
-	.tags {
-		display: inline-flex;
-		flex-wrap: wrap;
-		gap: 2px;
-	}
-	.snip {
-		flex-basis: 100%;
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-		font-family: var(--tr-font-mono, ui-monospace, monospace);
-		font-size: var(--tr-text-xs);
-		color: var(--tr-on-surface-variant);
-		unicode-bidi: isolate;
-	}
-	.selbody {
-		display: flex;
-		flex-direction: column;
-		gap: var(--tr-space-1);
-		padding: 0 var(--tr-space-2) var(--tr-space-2);
-		min-width: 0;
-	}
-	.selbody :global(.loc) {
-		margin: 0;
-	}
-	.acts {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: var(--tr-space-1);
 	}
 	.n {
 		color: var(--tr-on-surface-variant);
