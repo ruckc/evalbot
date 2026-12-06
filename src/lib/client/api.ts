@@ -624,8 +624,10 @@ export const api = {
 	async cancelGrading(rubricId: string) {
 		await request('POST', `/api/rubrics/${encodeURIComponent(rubricId)}/grade/cancel`);
 	},
-	exportUrl(rubricId: string, format: 'csv' | 'json') {
-		return `/api/rubrics/${encodeURIComponent(rubricId)}/export?format=${format}`;
+	/** Download URL; `documentId` limits a PDF report to that submission. */
+	exportUrl(rubricId: string, format: 'csv' | 'json' | 'pdf', documentId?: string) {
+		const doc = documentId ? `&documentId=${encodeURIComponent(documentId)}` : '';
+		return `/api/rubrics/${encodeURIComponent(rubricId)}/export?format=${format}${doc}`;
 	},
 	eventsUrl(rubricId: string) {
 		return `/api/rubrics/${encodeURIComponent(rubricId)}/events`;

@@ -416,7 +416,14 @@
 				onselect: () => downloadUrl(url, only.filename)
 			});
 		}
+		const report = api.exportUrl(live.id, 'pdf', d.id);
 		items.push(
+			{
+				label: 'Report (PDF)',
+				icon: 'file-text',
+				href: report,
+				onselect: () => downloadUrl(report)
+			},
 			{ divider: true },
 			{ label: 'Delete', icon: 'trash', danger: true, onselect: () => void remove(d) }
 		);
@@ -623,6 +630,11 @@
 			icon="download"
 			variant="minimal"
 			items={[
+				{
+					label: 'Report (PDF)',
+					icon: 'file-text',
+					href: api.exportUrl(live.id, 'pdf')
+				},
 				{ label: 'Results (CSV)', icon: 'table', href: api.exportUrl(live.id, 'csv') },
 				{
 					label: 'Rubric (JSON, re-importable)',

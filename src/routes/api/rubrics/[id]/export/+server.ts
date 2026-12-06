@@ -1,11 +1,13 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
-import type { Criterion, EvalDocument } from '#lib/types';
+import type { Criterion } from '#lib/types';
 import * as repo from '#lib/server/repo';
 import { listFindings } from '#lib/server/integrity';
 import { csvLine } from '#lib/server/csv';
 import { HttpError, respond } from '#lib/server/http';
 import { buildMatrix, leafCriteria } from '#lib/server/scoring';
+import { buildReport, criterionPath, integritySummary } from '#lib/server/report/model';
+import { renderReportPdf } from '#lib/server/report/pdf';
 
 const round = (n: number | null, d = 3) =>
 	n == null ? '' : String(Math.round(n * 10 ** d) / 10 ** d);
@@ -14,27 +16,8 @@ function slug(name: string) {
 	return name.replace(/[^\w.-]+/g, '_').slice(0, 80) || 'rubric';
 }
 
-/** One-cell integrity summary, e.g. "2 high, 1 warning, 3 info; 120 hidden chars; screening done". */
-function integrityCell(
-	d: EvalDocument,
-	evidence: { hiddenEvidence?: number; flaggedEvidence?: number } | undefined
-): string {
-	const parts: string[] = [];
-	const s = d.integrity;
-	if (!s) parts.push('not scanned');
-	else {
-		parts.push(s.findings ? `${s.high} high, ${s.warning} warning, ${s.info} info` : 'no findings');
-		if (s.hiddenChars) parts.push(`${s.hiddenChars} hidden chars`);
-	}
-	if (d.screening.status !== 'none') parts.push(`screening ${d.screening.status}`);
-	if (evidence?.hiddenEvidence)
-		parts.push(`${evidence.hiddenEvidence} evidence quotes from hidden text`);
-	if (evidence?.flaggedEvidence)
-		parts.push(`${evidence.flaggedEvidence} evidence quotes from flagged passages`);
-	return parts.join('; ');
-}
-
 /**
+ * A file download (kept as a route: remote functions don't serve file responses).
  * ?format=csv  → results matrix: one row per document, one column per leaf criterion (mean score across
  *               judges on the criterion's scale), then Total (0..100), Complete and Integrity (summary).
  *               Cells starting with = + - @ TAB CR are prefixed with ' (formula injection).
@@ -42,9 +25,11 @@ function integrityCell(
  * ?format=results → results as JSON: { exportedAt, rubric, criteria (leaves), settings: {hiddenTextPolicy},
  *               documents: [{ id, filename, total, complete, scores: {criterionId: meanScore}, integrity,
  *               screening, hiddenEvidence, flaggedEvidence, findings: DocumentFinding[] }] }.
+ * ?format=pdf[&documentId=] → PDF report organized submission → criterion → judge (every submission, or
+ *               only that one): scores, confidence, summaries, measures with rationales and evidence.
  */
 export const GET: RequestHandler = ({ params, url }) =>
-	respond(() => {
+	respond(async () => {
 		const format = url.searchParams.get('format') ?? 'json';
 		if (format === 'json') {
 			const data = repo.exportRubric(params.id);
@@ -54,21 +39,28 @@ export const GET: RequestHandler = ({ params, url }) =>
 				}
 			});
 		}
-		if (format !== 'csv' && format !== 'results')
-			throw new HttpError(400, 'format must be csv, json or results');
+		if (format !== 'csv' && format !== 'results' && format !== 'pdf')
+			throw new HttpError(400, 'format must be csv, json, results or pdf');
 
 		const m = buildMatrix(params.id);
+
+		if (format === 'pdf') {
+			const documentId = url.searchParams.get('documentId') || undefined;
+			const report = buildReport(params.id, { documentId, matrix: m });
+			const pdf = await renderReportPdf(report);
+			const name = documentId
+				? `${slug(m.rubric.name)}-${slug(report.submissions[0].filename)}-report.pdf`
+				: `${slug(m.rubric.name)}-report.pdf`;
+			return new Response(new Uint8Array(pdf), {
+				headers: {
+					'content-type': 'application/pdf',
+					'content-disposition': `attachment; filename="${name}"`
+				}
+			});
+		}
+
 		const byId = new Map(m.criteria.map((c) => [c.id, c]));
-		const path = (c: Criterion) => {
-			const parts = [c.title];
-			for (
-				let p = c.parentId ? byId.get(c.parentId) : undefined;
-				p;
-				p = p.parentId ? byId.get(p.parentId) : undefined
-			)
-				parts.unshift(p.title);
-			return parts.join(' > ');
-		};
+		const path = (c: Criterion) => criterionPath(c, byId);
 		const leaves = leafCriteria(m.criteria);
 		const cells = new Map(m.cells.map((c) => [`${c.documentId}|${c.criterionId}`, c]));
 		const totals = new Map(m.summaries.map((s) => [s.documentId, s]));
@@ -128,7 +120,7 @@ export const GET: RequestHandler = ({ params, url }) =>
 					...leaves.map((c) => round(cells.get(`${d.id}|${c.id}`)?.meanScore ?? null)),
 					round(s?.total ?? null, 1),
 					s?.complete ? 'yes' : 'no',
-					integrityCell(d, s)
+					integritySummary(d, s)
 				])
 			);
 		}
