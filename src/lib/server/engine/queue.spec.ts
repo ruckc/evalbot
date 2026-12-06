@@ -368,6 +368,48 @@ describe('GradingQueue pause / persistence hooks / shutdown', () => {
 		expect(started).toHaveLength(5);
 	});
 
+	it('fills 8 slots with 8 submissions, each running its criteria in order before the next starts', async () => {
+		const DOCS = 15;
+		const CRITS = 5;
+		const running = new Set<number>(); // documents with a request in flight
+		const finished = new Map<number, number>(); // criteria done per document
+		let maxRunning = 0;
+		const problems: string[] = [];
+		const q = new GradingQueue({
+			globalConcurrency: () => 8,
+			providerOf: () => 'p',
+			providerConcurrency: () => 8,
+			chainKey: (x) => `${x.documentId}|${x.judgeId}`,
+			run: async (x) => {
+				const d = Number(x.documentId.slice(1));
+				const k = Number(x.criterionId.slice(1));
+				if (running.has(d)) problems.push(`d${d} ran two criteria at once`);
+				if ((finished.get(d) ?? 0) !== k) problems.push(`d${d}/c${k} out of order`);
+				if (k === 0) {
+					// A new submission starts only once an earlier one has finished all its criteria.
+					const complete = [...finished.values()].filter((n) => n === CRITS).length;
+					if (d >= 8 && complete < d - 7) problems.push(`d${d} started before a slot was free`);
+				}
+				running.add(d);
+				maxRunning = Math.max(maxRunning, running.size);
+				await new Promise((r) => setTimeout(r, Math.random() * 3));
+				running.delete(d);
+				finished.set(d, k + 1);
+				return 'done';
+			}
+		});
+		const cells: Cell[] = [];
+		for (let d = 0; d < DOCS; d++)
+			for (let k = 0; k < CRITS; k++)
+				cells.push({ rubricId: 'r1', documentId: `d${d}`, criterionId: `c${k}`, judgeId: 'j' });
+		q.enqueue(cells);
+		await q.idle();
+		expect(problems).toEqual([]);
+		expect(maxRunning).toBe(8);
+		expect([...finished.values()].every((n) => n === CRITS)).toBe(true);
+		expect(finished.size).toBe(DOCS);
+	});
+
 	describe('batches', () => {
 		const crit = (judgeId: string, doc: number, criterionId: string): Cell => ({
 			rubricId: 'r1',
