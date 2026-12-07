@@ -52,6 +52,15 @@
 	/** Per page: the judges that never see it (document over their budget). */
 	let cutFor = $state<Map<string, string[]>>(new Map());
 	let textInfo = $state<SubmissionText | null>(null);
+	/** Why the extracted-vs-judges comparison could not load (the pages still show). */
+	let compareError = $state<string | null>(null);
+
+	/** A remote function's error ({ status, body: { message } }) or any other thrown value. */
+	function remoteMessage(e: unknown): string {
+		const body =
+			e && typeof e === 'object' && 'body' in e ? (e.body as { message?: unknown }) : null;
+		return typeof body?.message === 'string' ? body.message : errorMessage(e);
+	}
 	let mode = $state<'extracted' | 'judges'>('extracted');
 
 	const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
@@ -74,9 +83,11 @@
 
 	/** "pages 1, 14–22" (per file when there are several). */
 	function where(list: { fileId: string; fileName: string; page: number }[]): string {
-		const byFile = Map.groupBy(list, (p) => p.fileId);
+		// (No Map.groupBy: older browsers lack it.)
+		const byFile: Record<string, typeof list> = {};
+		for (const p of list) (byFile[p.fileId] ??= []).push(p);
 		const multi = new Set((textInfo?.pages ?? []).map((p) => p.fileId)).size > 1;
-		return [...byFile.values()]
+		return Object.values(byFile)
 			.map((ps) => {
 				const r = `page${ps.length === 1 ? '' : 's'} ${ranges(ps.map((p) => p.page))}`;
 				return multi ? `${isolate(ps[0].fileName)} ${r}` : r;
@@ -141,34 +152,33 @@
 		textInfo = null;
 		pagesError = null;
 		pagesLoading = true;
+		compareError = null;
+		info = new Map();
+		cutFor = new Map();
 		try {
-			const q = submissionText(d.id);
-			// Cached from an earlier opening: fetch again (the text or the hidden-text policy may have changed).
-			if (q.ready) await q.refresh();
-			const t = q.ready ? q.current : await q;
-			textInfo = t;
-			info = new Map(t.pages.map((p) => [pkey(p.fileId, p.page), p]));
-			const cuts = t.cuts.flatMap((c) =>
-				c.omitted.map((o) => ({ k: pkey(o.fileId, o.page), judges: c.judges }))
-			);
-			cutFor = new Map(
-				[...Map.groupBy(cuts, (x) => x.k)].map(([k, xs]) => [k, xs.flatMap((x) => x.judges)])
-			);
-			groups = groupPages(
-				d,
-				t.pages.map((p) => ({
-					fileId: p.fileId,
-					fileName: p.fileName,
-					page: p.page,
-					text: p.extracted
-				}))
-			);
+			// The extracted pages first, so the text shows even if the comparison below fails.
+			groups = groupPages(d, await api.documentPages(d.id));
 			const focus = fileId && groups.some((g) => g.fileId === fileId) ? fileId : groups[0]?.fileId;
 			openFiles = [focus].filter((x): x is string => !!x);
 		} catch (e) {
 			pagesError = errorMessage(e);
 		} finally {
 			pagesLoading = false;
+		}
+		if (!pagesError) {
+			try {
+				// Awaited outside a component's reactive scope: fetched fresh on every opening.
+				const t = await submissionText(d.id);
+				info = new Map(t.pages.map((p) => [pkey(p.fileId, p.page), p]));
+				const judgesByPage: Record<string, string[]> = {};
+				for (const c of t.cuts)
+					for (const o of c.omitted)
+						(judgesByPage[pkey(o.fileId, o.page)] ??= []).push(...c.judges);
+				cutFor = new Map(Object.entries(judgesByPage));
+				textInfo = t;
+			} catch (e) {
+				compareError = remoteMessage(e);
+			}
 		}
 		if (fileId && pageNo) {
 			await tick();
@@ -253,6 +263,13 @@
 	title={viewing ? `${isolate(viewing.filename)} — text` : 'Submission'}
 	size="xl"
 >
+	{#if !pagesLoading && !pagesError && compareError}
+		<div class="top">
+			<Callout intent="danger" title="Could not compare with what the judges receive">
+				{compareError}
+			</Callout>
+		</div>
+	{/if}
 	{#if !pagesLoading && !pagesError && textInfo}
 		<div class="top">
 			<SegmentedControl
