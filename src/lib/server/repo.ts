@@ -965,6 +965,34 @@ export function getCriterion(id: string): Criterion | undefined {
 	return r ? strip(rowToCriterion(r)) : undefined;
 }
 
+/**
+ * Whether the criterion's measures were compiled from its current authored fields (title,
+ * description, scale, levels, assumptions); false without measures.
+ */
+export function measuresCurrent(id: string): boolean {
+	const r = one('SELECT * FROM criteria WHERE id = ?', id);
+	if (!r) return false;
+	const c = rowToCriterion(r);
+	return c.measures.length > 0 && c.measuresAuthoredHash === authoredHash(c);
+}
+
+/**
+ * After an edit that keeps the measures' meaning (renumbering the levels' scores, see rescale): mark
+ * the measures compiled for the criterion's current authored fields, so they don't count as stale.
+ */
+export function keepMeasuresCompiled(id: string): Criterion | undefined {
+	const r = one('SELECT * FROM criteria WHERE id = ?', id);
+	if (!r) return undefined;
+	const c = rowToCriterion(r);
+	if (!c.measures.length) return strip(c);
+	c.measuresAuthoredHash = authoredHash(c);
+	c.compileStatus = 'compiled';
+	writeCriterion(c);
+	const out = strip(c);
+	publish(c.rubricId, { type: 'criterion', criterion: out });
+	return out;
+}
+
 function writeCriterion(c: StoredCriterion): void {
 	run(
 		`INSERT INTO criteria (id,rubric_id,parent_id,ord,title,description,weight,scale_min,scale_max,levels,levels_mode,assumptions,measures,compile_status,hash,measures_authored_hash,updated_at)

@@ -16,6 +16,7 @@
 	import AssumptionsEditor from './AssumptionsEditor.svelte';
 	import LevelsTable from './LevelsTable.svelte';
 	import MeasuresView from './MeasuresView.svelte';
+	import RescaleLevelsDialog from './RescaleLevelsDialog.svelte';
 	import { api, errorMessage } from '#lib/client/api';
 	import { saveEdits, type DraftAssumption } from '#lib/client/edits';
 	import {
@@ -205,6 +206,8 @@
 			modeOf(criterion) !== 'custom'
 	);
 	const levelIssues = $derived(validateLevels(draft.levels, levelsChanged));
+	/** "Rescale levels without regrading" dialog (renumbers saved levels; unsaved draft edits aside). */
+	let rescaleOpen = $state(false);
 
 	/** Switch this draft to custom levels, starting from the rubric defaults. */
 	function customize() {
@@ -361,6 +364,17 @@
 				<div class="levels">
 					<div class="lhead">
 						<span class="lbl">Performance levels</span>
+						{#if criterion.levels.length >= 2}
+							<Button
+								size="sm"
+								variant="minimal"
+								icon="chart"
+								tooltip="Give the levels new scores and rescale existing grades, without regrading"
+								onclick={() => (rescaleOpen = true)}
+							>
+								Rescale…
+							</Button>
+						{/if}
 						<SegmentedControl
 							size="sm"
 							label="Performance levels source"
@@ -440,6 +454,8 @@
 		<MeasuresView {criterion} {compiling} oncompile={compile} />
 	{/if}
 </div>
+
+<RescaleLevelsDialog bind:open={rescaleOpen} {live} start={criterion.id} />
 
 <style>
 	.editor {

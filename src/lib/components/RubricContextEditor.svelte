@@ -14,6 +14,7 @@
 	import { untrack } from 'svelte';
 	import AssumptionsEditor from './AssumptionsEditor.svelte';
 	import LevelsTable from './LevelsTable.svelte';
+	import RescaleLevelsDialog from './RescaleLevelsDialog.svelte';
 	import { isLeaf } from '#lib/client/criteria';
 	import { saveEdits, type DraftAssumption } from '#lib/client/edits';
 	import {
@@ -92,6 +93,8 @@
 	let levels = $state<DraftLevel[]>(untrack(() => levelsOf(rubric)));
 	let levelsBaseline = $state(untrack(() => JSON.stringify(levelsOf(rubric))));
 	let savingLevels = $state(false);
+	/** "Rescale levels without regrading" dialog for the default levels. */
+	let rescaleOpen = $state(false);
 	let showLevelIssues = $state(false);
 	const levelsDirty = $derived(JSON.stringify(levels) !== levelsBaseline);
 	const levelIssues = $derived(validateLevels(levels));
@@ -224,6 +227,18 @@
 	>
 		{#snippet actions()}
 			{#if levelsDirty}<Tag size="sm" intent="warning">Unsaved</Tag>{/if}
+			{#if (rubric.defaultLevels ?? []).length >= 2}
+				<Button
+					size="sm"
+					variant="minimal"
+					icon="chart"
+					disabled={levelsDirty}
+					tooltip="Give the default levels new scores and rescale existing grades of the criteria that use them, without regrading"
+					onclick={() => (rescaleOpen = true)}
+				>
+					Rescale…
+				</Button>
+			{/if}
 			<Button size="sm" variant="minimal" disabled={!levelsDirty} onclick={revertLevels}>
 				Revert
 			</Button>
@@ -286,6 +301,8 @@
 		</div>
 	</Panel>
 </div>
+
+<RescaleLevelsDialog bind:open={rescaleOpen} {live} start="defaults" />
 
 <style>
 	.stack {
