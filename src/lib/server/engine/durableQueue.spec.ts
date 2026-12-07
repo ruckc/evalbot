@@ -169,7 +169,7 @@ afterAll(() => {
 
 describe('durable queue', () => {
 	it('persists items; a restart re-queues the running one first with interruptions', async () => {
-		expect(enqueueGrading(rubric.id)).toEqual({ queued: 8 });
+		expect(enqueueGrading(rubric.id)).toEqual({ queued: 8, tooLarge: [] });
 		await waitOpen(1);
 		const before = listQueueItems();
 		const running = before.find((i) => i.status === 'running')!;
@@ -209,13 +209,13 @@ describe('durable queue', () => {
 	});
 
 	it('re-queuing a running cell keeps its seq: after a crash it resumes first', async () => {
-		expect(enqueueGrading(rubric.id)).toEqual({ queued: 8 });
+		expect(enqueueGrading(rubric.id)).toEqual({ queued: 8, tooLarge: [] });
 		await waitOpen(1);
 		const runningKey = listQueueItems().find((i) => i.status === 'running')!.key;
 		const seq = store.getQueueItem(runningKey)!.seq;
 		pauseQueue();
 		// "Grade all" again: only the running cell is accepted (the others are already queued)
-		expect(enqueueGrading(rubric.id)).toEqual({ queued: 1 });
+		expect(enqueueGrading(rubric.id)).toEqual({ queued: 1, tooLarge: [] });
 		expect(store.getQueueItem(runningKey)).toMatchObject({ seq, options: { requeued: true } });
 		const r = await restart();
 		expect(r).toMatchObject({ resumed: 8, interrupted: 1, paused: true });
@@ -384,6 +384,48 @@ describe('durable queue', () => {
 		expect(store.getQueueItem(key)?.prevGrade).toMatchObject({ status: 'done', summary: 'fresh' });
 		open()[0].finish();
 		await vi.waitFor(() => expect(store.getQueueItem(key)).toBeUndefined());
+	});
+
+	it('holds back submissions over a judge budget (never cut) until files are excluded', () => {
+		const p = repo.getJudge(j1.id)!.providerId;
+		const d = repo.createDocument({
+			rubricId: rubric.id,
+			filename: 'big.zip',
+			sizeBytes: 1,
+			sha256: 'b'
+		});
+		const main = repo.addDocumentFile({
+			documentId: d.id,
+			filename: 'main.pdf',
+			order: 0,
+			sizeBytes: 1,
+			sha256: 'm'
+		});
+		const annex = repo.addDocumentFile({
+			documentId: d.id,
+			filename: 'annex.pdf',
+			order: 1,
+			sizeBytes: 1,
+			sha256: 'a'
+		});
+		repo.setFilePages(d.id, main.id, [{ page: 1, text: 'Main text. '.repeat(300) }]);
+		repo.setFilePages(d.id, annex.id, [{ page: 1, text: 'Annex text. '.repeat(1500) }]);
+		repo.updateDocument(d.id, { status: 'ready', pageCount: 2 });
+		repo.updateProvider(p, { maxDocChars: 10_000 });
+		try {
+			const r = enqueueGrading(rubric.id, { documentIds: [d.id] });
+			expect(r.queued).toBe(0);
+			expect(r.tooLarge.map((f) => [f.filename, f.tooLargeFor.length])).toEqual([['big.zip', 2]]);
+			repo.setFileExcluded(d.id, annex.id, true);
+			expect(enqueueGrading(rubric.id, { documentIds: [d.id] })).toEqual({
+				queued: 4, // 2 criteria × 2 judges
+				tooLarge: []
+			});
+		} finally {
+			repo.updateProvider(p, { maxDocChars: null });
+			cancelQueueItems({ all: true });
+			repo.deleteDocument(d.id);
+		}
 	});
 
 	it('a batching judge grades all of a submission’s criteria in one request', async () => {

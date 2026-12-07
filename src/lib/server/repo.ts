@@ -132,6 +132,7 @@ function rowToProvider(r: Row): ProviderConfig {
 		exposedModels: j<string[]>(r.exposed_models, []),
 		maxConcurrency: Number(r.max_concurrency) || defaultProviderConcurrency(r.kind as ProviderKind),
 		structuredOutput: structuredOutputOf(r.structured_output),
+		maxDocChars: r.max_doc_chars == null ? null : Number(r.max_doc_chars),
 		status: (str(r.status) ?? 'unknown') as ProviderConfig['status'],
 		lastError: str(r.last_error),
 		modelsFetchedAt: str(r.models_fetched_at),
@@ -154,11 +155,11 @@ export function defaultProviderConcurrency(kind: ProviderKind): number {
 
 function writeProvider(p: ProviderConfig): void {
 	run(
-		`INSERT INTO providers (id,label,kind,base_url,api_key,available_models,exposed_models,max_concurrency,structured_output,status,last_error,models_fetched_at,created_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+		`INSERT INTO providers (id,label,kind,base_url,api_key,available_models,exposed_models,max_concurrency,structured_output,max_doc_chars,status,last_error,models_fetched_at,created_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		 ON CONFLICT(id) DO UPDATE SET label=excluded.label, kind=excluded.kind, base_url=excluded.base_url,
 		   api_key=excluded.api_key, available_models=excluded.available_models, exposed_models=excluded.exposed_models,
-		   max_concurrency=excluded.max_concurrency, structured_output=excluded.structured_output, status=excluded.status, last_error=excluded.last_error, models_fetched_at=excluded.models_fetched_at`,
+		   max_concurrency=excluded.max_concurrency, structured_output=excluded.structured_output, max_doc_chars=excluded.max_doc_chars, status=excluded.status, last_error=excluded.last_error, models_fetched_at=excluded.models_fetched_at`,
 		p.id,
 		p.label,
 		p.kind,
@@ -168,6 +169,7 @@ function writeProvider(p: ProviderConfig): void {
 		JSON.stringify(p.exposedModels),
 		p.maxConcurrency,
 		p.structuredOutput,
+		p.maxDocChars,
 		p.status,
 		p.lastError,
 		p.modelsFetchedAt,
@@ -218,6 +220,21 @@ export interface ProviderInput {
 	maxConcurrency?: number;
 	/** Default 'auto'. */
 	structuredOutput?: ProviderConfig['structuredOutput'];
+	/** Default null (env / kind default). */
+	maxDocChars?: number | null;
+}
+
+export const MAX_DOC_CHARS_MIN = 10_000;
+export const MAX_DOC_CHARS_MAX = 20_000_000;
+
+function checkMaxDocChars(v: number | null | undefined): number | null {
+	if (v == null) return null;
+	if (!Number.isInteger(v) || v < MAX_DOC_CHARS_MIN || v > MAX_DOC_CHARS_MAX)
+		throw new RepoError(
+			`Max document size must be a whole number of characters between ${MAX_DOC_CHARS_MIN.toLocaleString('en-US')} and ${MAX_DOC_CHARS_MAX.toLocaleString('en-US')}`,
+			400
+		);
+	return v;
 }
 
 export function createProvider(input: ProviderInput): ProviderConfig {
@@ -234,6 +251,7 @@ export function createProvider(input: ProviderInput): ProviderConfig {
 		exposedModels: dedupe(input.exposedModels ?? []),
 		maxConcurrency: input.maxConcurrency ?? defaultProviderConcurrency(input.kind),
 		structuredOutput: input.structuredOutput ?? 'auto',
+		maxDocChars: checkMaxDocChars(input.maxDocChars),
 		status: 'unknown',
 		lastError: null,
 		modelsFetchedAt: null,
@@ -252,6 +270,8 @@ export interface ProviderPatch {
 	exposedModels?: string[];
 	maxConcurrency?: number;
 	structuredOutput?: ProviderConfig['structuredOutput'];
+	/** undefined = keep, null = clear (env / kind default). */
+	maxDocChars?: number | null;
 }
 
 /**
@@ -281,6 +301,7 @@ export function updateProvider(id: string, patch: ProviderPatch): ProviderConfig
 		if (patch.baseUrl !== undefined) next.baseUrl = patch.baseUrl?.trim() || null;
 		if (patch.maxConcurrency !== undefined) next.maxConcurrency = patch.maxConcurrency;
 		if (patch.structuredOutput !== undefined) next.structuredOutput = patch.structuredOutput;
+		if (patch.maxDocChars !== undefined) next.maxDocChars = checkMaxDocChars(patch.maxDocChars);
 		if (patch.apiKey !== undefined) next.apiKey = patch.apiKey || null;
 		if (next.kind === 'openai-compatible' && !next.baseUrl)
 			throw new RepoError('baseUrl is required for openai-compatible providers', 400);
@@ -359,7 +380,7 @@ export function toPublicProvider(p: ProviderConfig): PublicProviderConfig {
 // ---------------------------------------------------------------- judges
 
 const JUDGE_SELECT = `SELECT j.*, p.kind AS p_kind, p.base_url AS p_base_url, p.api_key AS p_api_key,
-	p.structured_output AS p_structured_output
+	p.structured_output AS p_structured_output, p.max_doc_chars AS p_max_doc_chars
 	FROM judges j JOIN providers p ON p.id = j.provider_id`;
 
 const STANCE_VALUES = new Set<string>(STANCES.map((x) => x.value));
@@ -396,6 +417,7 @@ function rowToJudge(r: Row): JudgeConfig {
 		provider: r.p_kind as ProviderKind,
 		baseUrl: str(r.p_base_url),
 		apiKey: str(r.p_api_key),
+		maxDocChars: r.p_max_doc_chars == null ? null : Number(r.p_max_doc_chars),
 		structuredOutput: structuredOutputOf(r.p_structured_output)
 	};
 	return { ...base, configHash: judgeConfigHash(base) };
@@ -1056,7 +1078,8 @@ function rowToFile(r: Row): DocumentFile {
 		pageCount: Number(r.page_count),
 		sha256: txt(r.sha256),
 		status: r.status === 'ready' ? 'ready' : 'error',
-		error: str(r.error)
+		error: str(r.error),
+		excluded: Number(r.excluded) === 1
 	};
 }
 
@@ -1247,10 +1270,43 @@ export function getJudgeView(documentId: string): JudgeView {
 	const s = getSettings().integrity;
 	return judgeView(
 		documentId,
-		getDocumentPages(documentId),
+		judgedPages(documentId),
 		s.hiddenTextPolicy,
 		s.screening.minConfidence
 	);
+}
+
+/** The pages of a submission's files that are not excluded from judging. */
+function judgedPages(documentId: string): DocumentPage[] {
+	const excluded = new Set(
+		all('SELECT id FROM document_files WHERE document_id = ? AND excluded = 1', documentId).map(
+			(r) => txt(r.id)
+		)
+	);
+	const pages = getDocumentPages(documentId);
+	return excluded.size ? pages.filter((p) => !excluded.has(p.fileId)) : pages;
+}
+
+/**
+ * Include or exclude one file of a submission from what the judges receive. Refreshes the content
+ * hash (grades made with the other choice become outdated) and publishes the document.
+ */
+export function setFileExcluded(
+	documentId: string,
+	fileId: string,
+	excluded: boolean
+): EvalDocument {
+	const r = run(
+		'UPDATE document_files SET excluded = ? WHERE id = ? AND document_id = ?',
+		excluded ? 1 : 0,
+		fileId,
+		documentId
+	);
+	if (!Number(r.changes)) throw new RepoError('File not found in this submission', 404);
+	refreshContentHash(documentId);
+	const d = getDocument(documentId)!;
+	publish(d.rubricId, { type: 'document', document: d });
+	return d;
 }
 
 /**
@@ -1260,14 +1316,15 @@ export function getJudgeView(documentId: string): JudgeView {
  * screening minConfidence change; grades whose documentHash differs become stale.
  */
 export function refreshContentHash(documentId: string): string {
+	// Excluded files are left out: excluding or re-including one outdates the grades.
 	const shas = all(
-		'SELECT sha256 FROM document_files WHERE document_id = ? ORDER BY ord, id',
+		'SELECT sha256 FROM document_files WHERE document_id = ? AND excluded = 0 ORDER BY ord, id',
 		documentId
 	).map((r) => txt(r.sha256));
 	const s = getSettings().integrity;
 	const digest = judgeTextDigest(
 		documentId,
-		getDocumentPages(documentId),
+		judgedPages(documentId),
 		s.hiddenTextPolicy,
 		s.screening.minConfidence
 	);
@@ -1357,7 +1414,8 @@ export function addDocumentFile(input: {
 		pageCount: 0,
 		sha256: input.sha256,
 		status: input.status ?? 'ready',
-		error: input.error ?? null
+		error: input.error ?? null,
+		excluded: false
 	};
 	run(
 		`INSERT INTO document_files (id,document_id,filename,archive_path,ord,size_bytes,page_count,sha256,status,error,storage_path,kind,page_basis)

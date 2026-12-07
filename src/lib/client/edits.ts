@@ -2,6 +2,7 @@
 
 import { toasts } from '@ruckc/truss-ui';
 import { api, errorMessage } from './api';
+import { queue } from './queue.svelte';
 import type { RubricLive } from './live.svelte';
 import type { RubricEdit } from '#lib/types';
 
@@ -39,6 +40,7 @@ export async function saveEdits(
 						run: async () => {
 							const g = await api.grade(live.id, { criterionIds: stale });
 							toasts.success(`${g.queued} regrade${g.queued === 1 ? '' : 's'} queued`);
+							queue.warnTooLarge(g.tooLarge);
 						},
 						errorMessage: (e) => `Could not queue regrades: ${errorMessage(e)}`
 					}

@@ -84,7 +84,8 @@
 				criterionIds: [criterionId]
 			});
 			if (r.queued) queue.toastQueued(`Queued ${r.queued} regrade${r.queued === 1 ? '' : 's'}`);
-			else toasts.success('Nothing to regrade');
+			else if (!r.tooLarge.length) toasts.success('Nothing to regrade');
+			queue.warnTooLarge(r.tooLarge);
 		} catch (e) {
 			toasts.danger(errorMessage(e));
 		} finally {

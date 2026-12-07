@@ -48,6 +48,8 @@
 	let maxConcurrency = $state<number | null>(4);
 	let concurrencyTouched = $state(false);
 	let structuredOutput = $state<StructuredOutputMode>('auto');
+	/** Document budget in characters; empty = the provider kind's default. */
+	let maxDocChars = $state<number | null>(null);
 	let saving = $state(false);
 	let error = $state<string | null>(null);
 	let testing = $state(false);
@@ -70,6 +72,7 @@
 		maxConcurrency = p?.maxConcurrency ?? defaultConcurrency(kind);
 		concurrencyTouched = !!p;
 		structuredOutput = p?.structuredOutput ?? 'auto';
+		maxDocChars = p?.maxDocChars ?? null;
 		error = null;
 		testResult = null;
 	}
@@ -144,12 +147,14 @@
 		const parallel = Math.min(32, Math.max(1, Math.round(maxConcurrency ?? 1)));
 		const key = apiKey.trim() ? { apiKey: apiKey.trim() } : clearKey ? { apiKey: null } : {};
 		const so = isLocal ? { structuredOutput } : {};
+		const docChars = maxDocChars ? Math.round(maxDocChars) : null;
 		try {
 			if (provider) {
 				const saved = await api.updateProvider(provider.id, {
 					label: label.trim(),
 					baseUrl: baseUrl.trim() || null,
 					maxConcurrency: parallel,
+					maxDocChars: docChars,
 					...so,
 					...key
 				});
@@ -161,6 +166,7 @@
 					kind,
 					baseUrl: baseUrl.trim() || null,
 					maxConcurrency: parallel,
+					maxDocChars: docChars,
 					...so,
 					...key
 				});
@@ -248,6 +254,15 @@
 			step={1}
 			allowEmpty={false}
 			hint="Shared by every judge using this provider. Use 1 for a local GPU server; raise for hosted APIs within your rate limits."
+		/>
+		<NumberInput
+			label="Max document size (characters)"
+			bind:value={maxDocChars}
+			min={10000}
+			max={20000000}
+			step={10000}
+			placeholder={kind === 'openai-compatible' ? '90000 (default)' : 'provider default'}
+			hint="Submissions longer than this are cut at the end before judges see them (about 4 characters per token). Set it from the model's context window minus the output cap and prompts: e.g. 2800000 for a 1M-token model, 320000 for 128k. Empty uses the default (90,000 for OpenAI-compatible servers)."
 		/>
 		{#if isLocal}
 			<Select

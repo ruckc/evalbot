@@ -112,7 +112,13 @@
 				intent: 'warning',
 				text: `No text extracted on ${where(noText)}: likely images or scans without a text layer, so judges see nothing there.`
 			});
-		const emptied = t.pages.filter((p) => trim(p.extracted) && !trim(p.judge));
+		const left = t.pages.filter((p) => p.excluded);
+		if (left.length)
+			lines.push({
+				intent: 'neutral',
+				text: `Left out of judging: ${where(left)} (files excluded from what the judges receive).`
+			});
+		const emptied = t.pages.filter((p) => !p.excluded && trim(p.extracted) && !trim(p.judge));
 		if (emptied.length)
 			lines.push({
 				intent: 'warning',
@@ -133,7 +139,7 @@
 			}));
 			lines.push({
 				intent: 'warning',
-				text: `Not sent to ${c.judges.join(', ')}: ${where(pages)}. The document is over their ${c.maxChars.toLocaleString()}-character budget, so the last pages are cut (raise it with EVALBOT_MAX_DOC_CHARS_<PROVIDER>, e.g. EVALBOT_MAX_DOC_CHARS_OPENAI_COMPATIBLE).`
+				text: `Too large for ${c.judges.join(', ')}: their document budget is ${c.maxChars.toLocaleString('en-US')} characters, and ${where(pages)} don't fit. The submission is never cut, so they won't grade it until you leave out files (Submissions tab → Review) or raise the provider's Max document size (Settings → Providers).`
 			});
 		}
 		return lines;
@@ -220,7 +226,9 @@
 					<div class="pno">
 						<span class="phead">
 							{pageHeading(p.page, g.file)}
-							{#if !trim(extracted)}
+							{#if t?.excluded}
+								<Tag size="sm" variant="outlined">left out of judging</Tag>
+							{:else if !trim(extracted)}
 								<Tag size="sm" intent="warning">no text extracted</Tag>
 							{:else if !trim(judge)}
 								<Tag size="sm" intent="warning">empty for judges</Tag>
@@ -228,7 +236,7 @@
 								<Tag size="sm" variant="outlined">changed for judges</Tag>
 							{/if}
 							{#if cut}
-								<Tag size="sm" intent="warning">not sent to {cut.join(', ')}</Tag>
+								<Tag size="sm" intent="warning">over the budget of {cut.join(', ')}</Tag>
 							{/if}
 						</span>
 						{#if viewing && g.file && g.file.kind !== 'docx'}

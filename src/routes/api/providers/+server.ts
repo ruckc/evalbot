@@ -10,6 +10,7 @@ const createSchema = z.object({
 	baseUrl: z.string().nullable().optional(),
 	apiKey: z.string().nullable().optional(),
 	maxConcurrency: providerConcurrencySchema.optional(),
+	maxDocChars: z.number().int().nullable().optional(),
 	structuredOutput: z.enum(['auto', 'json_schema', 'json_object', 'prompt']).optional()
 });
 

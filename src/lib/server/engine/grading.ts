@@ -8,6 +8,7 @@ import { clientFor } from '#lib/server/llm';
 import { judgeContext, withRequestLog } from '#lib/server/requestLog';
 import { errorMessage } from './common';
 import { gradeCells, newGrade } from './grade';
+import { submissionFit, type SubmissionFit } from './documentText';
 import { providerSlots } from './slots';
 import {
 	GradingQueue,
@@ -261,7 +262,16 @@ export interface EnqueueOptions {
 	onlyStale?: boolean;
 }
 
-export function enqueueGrading(rubricId: string, opts: EnqueueOptions = {}): { queued: number } {
+export interface EnqueueResult {
+	queued: number;
+	/**
+	 * Submissions too large for some of the judges (over their document budget): those submission ×
+	 * judge cells were not queued. A submission is never cut: exclude files or raise Max document size.
+	 */
+	tooLarge: SubmissionFit[];
+}
+
+export function enqueueGrading(rubricId: string, opts: EnqueueOptions = {}): EnqueueResult {
 	const rubric = repo.getRubric(rubricId);
 	if (!rubric) throw new Error(`Rubric not found: ${rubricId}`);
 	const docIds = opts.documentIds?.length ? new Set(opts.documentIds) : null;
@@ -277,12 +287,20 @@ export function enqueueGrading(rubricId: string, opts: EnqueueOptions = {}): { q
 	// Explicitly requested judges run even if disabled; otherwise only enabled judges.
 	const judges = repo.listJudges().filter((j) => (judgeIds ? judgeIds.has(j.id) : j.enabled));
 
+	// Submissions over a judge's document budget are not queued for that judge (never cut).
+	const tooLarge =
+		criteria.length && judges.length ? docs.map((d) => submissionFit(d, judges)) : [];
+	const oversized = new Set(
+		tooLarge.flatMap((f) => f.tooLargeFor.map((t) => `${f.documentId}|${t.judgeId}`))
+	);
+
 	const q = gradingQueue();
 	const cells: Cell[] = [];
 	for (const d of docs) {
 		for (const c of criteria) {
 			for (const j of judges) {
 				const cell: Cell = { rubricId, documentId: d.id, criterionId: c.id, judgeId: j.id };
+				if (oversized.has(`${d.id}|${j.id}`)) continue;
 				if (q.isPending(cell)) continue;
 				if (opts.onlyStale) {
 					if (q.isRunning(cell)) continue;
@@ -322,7 +340,7 @@ export function enqueueGrading(rubricId: string, opts: EnqueueOptions = {}): { q
 	);
 	for (const g of queuedGrades) publish(g.rubricId, { type: 'grade', grade: g });
 	const accepted = q.enqueue(cells); // work starts on a microtask (unless paused)
-	return { queued: accepted.length };
+	return { queued: accepted.length, tooLarge: tooLarge.filter((f) => f.tooLargeFor.length) };
 }
 
 /** Cancel a rubric's grading: pending cells are dropped, running ones aborted (see cancelQueueItems). */

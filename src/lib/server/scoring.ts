@@ -127,18 +127,30 @@ export interface MatrixInput {
 }
 
 /**
+ * How the summary of a grade made on a cut document starts (grading used to cut submissions over a
+ * judge's document budget and noted it here; it now refuses instead).
+ */
+export const CUT_DOCUMENT_NOTE = '[Document truncated to fit the model context';
+
+/** Whether a grade was made on a submission cut to fit the judge's budget (part of it unseen). */
+export const madeOnCutDocument = (g: { summary?: string }) =>
+	!!g.summary?.startsWith(CUT_DOCUMENT_NOTE);
+
+/**
  * A done grade is stale when the criterion changed (criterionHash), the judge's grading-relevant
  * config changed (judgeHash vs configHash) or the submission's files changed (documentHash vs
- * document.contentHash). Shared by buildMatrix, the queue's onlyStale filter and the chat agent.
+ * document.contentHash), or when it was made on a cut document (the judge never saw all of it).
+ * Shared by buildMatrix, the queue's onlyStale filter and the chat agent.
  * An undefined judge/document hash is not compared (unknown judge, or a caller without documents).
  */
 export function isGradeStale(
-	g: Pick<Grade, 'criterionHash' | 'judgeHash'> & { documentHash?: string },
+	g: Pick<Grade, 'criterionHash' | 'judgeHash'> & { documentHash?: string; summary?: string },
 	criterionHash: string,
 	judgeConfigHash: string | undefined,
 	documentContentHash?: string
 ): boolean {
 	return (
+		madeOnCutDocument(g) ||
 		g.criterionHash !== criterionHash ||
 		(judgeConfigHash != null && g.judgeHash !== judgeConfigHash) ||
 		(documentContentHash != null && (g.documentHash ?? '') !== documentContentHash)

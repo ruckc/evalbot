@@ -42,6 +42,12 @@ export interface ProviderConfig {
 	 * Default 4 for hosted APIs, 1 for openai-compatible (local GPU).
 	 */
 	maxConcurrency: number;
+	/**
+	 * Largest submission text sent to this provider's judges, in characters (~4 per token); longer
+	 * submissions are cut at the end. null: EVALBOT_MAX_DOC_CHARS_<KIND> if set, else the kind's default
+	 * (90,000 for openai-compatible). Set it from the model's context window, minus output and prompts.
+	 */
+	maxDocChars: number | null;
 	status: 'unknown' | 'connected' | 'error';
 	lastError: string | null;
 	modelsFetchedAt: string | null;
@@ -88,6 +94,8 @@ export interface JudgeConfig {
 	apiKey: string | null;
 	/** Provider's structured-output mode (openai-compatible only); absent → 'auto'. */
 	structuredOutput?: ProviderConfig['structuredOutput'];
+	/** Provider's document budget (ProviderConfig.maxDocChars); absent/null → env or kind default. */
+	maxDocChars?: number | null;
 }
 
 export type JudgeStance = 'strict' | 'balanced' | 'lenient' | 'skeptical';
@@ -328,6 +336,26 @@ export interface DocumentFile {
 	sha256: string;
 	status: 'ready' | 'error';
 	error: string | null;
+	/**
+	 * Left out of what the judges receive (e.g. an annex that makes the submission too large for a
+	 * judge's document budget). Its text is still extracted and viewable; changing it outdates grades.
+	 */
+	excluded: boolean;
+}
+
+/**
+ * Whether a submission fits the judges' document budgets. Grading never cuts a submission: judges in
+ * `tooLargeFor` don't grade it until files are excluded from judging or their budget is raised.
+ */
+export interface SubmissionFit {
+	documentId: string;
+	filename: string;
+	/** Characters the judges would receive for the whole submission. */
+	chars: number;
+	/** Judges whose document budget it exceeds (they won't grade it). */
+	tooLargeFor: { judgeId: string; label: string; budget: number }[];
+	/** Per file: characters it adds for the judges (its extracted text when excluded), to pick exclusions. */
+	files: { id: string; filename: string; chars: number; excluded: boolean }[];
 }
 
 /**

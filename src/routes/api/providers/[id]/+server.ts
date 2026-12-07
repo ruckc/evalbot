@@ -19,6 +19,8 @@ const patchSchema = z.object({
 	apiKey: z.string().nullable().optional(),
 	exposedModels: z.array(z.string().min(1)).optional(),
 	maxConcurrency: providerConcurrencySchema.optional(),
+	/** null clears it (env / kind default). The repo checks the range. */
+	maxDocChars: z.number().int().nullable().optional(),
 	structuredOutput: z.enum(['auto', 'json_schema', 'json_object', 'prompt']).optional()
 });
 

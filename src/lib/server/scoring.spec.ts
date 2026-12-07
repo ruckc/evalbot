@@ -269,6 +269,13 @@ describe('computeMatrix', () => {
 		expect(isGradeStale(grade('a', 'j1', 1), 'h-a', 'jh-j1-new')).toBe(true);
 		expect(isGradeStale(grade('a', 'j2', 1), 'h-a', 'jh-j2')).toBe(false);
 		expect(isGradeStale(grade('a', 'j2', 1), 'h-other', 'jh-j2')).toBe(true);
+		// Made on a document cut to fit the judge's budget: outdated, whatever the hashes say.
+		const cut = {
+			...grade('a', 'j2', 1),
+			summary:
+				'[Document truncated to fit the model context; not shown to this judge: pages 8–23.] Good.'
+		};
+		expect(isGradeStale(cut, 'h-a', 'jh-j2')).toBe(true);
 		const fresh = computeMatrix({
 			rubric,
 			criteria,

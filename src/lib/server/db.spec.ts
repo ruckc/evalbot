@@ -197,6 +197,8 @@ describe('migration v2 → v3 (judge personas, per-provider concurrency)', () =>
 			// rewind to the v2 schema (undo v13, v12, v11, v10, v9, v8, v7, v6, v5, then v3)
 			d.exec(`
 			DROP TABLE finding_reviews;
+			ALTER TABLE providers DROP COLUMN max_doc_chars;
+			ALTER TABLE document_files DROP COLUMN excluded;
 			DROP TABLE report_summaries;
 			ALTER TABLE judges DROP COLUMN batch_criteria;
 			ALTER TABLE judges DROP COLUMN max_output_tokens;
@@ -385,7 +387,8 @@ describe('migration v4 → v5 (multi-file submissions)', () => {
 					pageCount: 2,
 					sha256: 'sha1',
 					status: 'ready',
-					error: null
+					error: null,
+					excluded: false
 				}
 			]);
 			expect(repo.getDocumentPages('d1')).toEqual([

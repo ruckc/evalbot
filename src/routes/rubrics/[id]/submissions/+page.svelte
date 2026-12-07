@@ -58,13 +58,16 @@
 	import { viewer } from '#lib/client/viewer.svelte';
 	import { downloadUrl } from '#lib/client/download';
 	import { reportSummaryStatus, summarizeForReport } from '#lib/report.remote';
+	import { documentBudgets } from '#lib/documents.remote';
+	import TooLargeDialog from '#lib/components/submissions/TooLargeDialog.svelte';
 	import type {
 		CellAggregate,
 		Criterion,
 		DocumentFile,
 		EvalDocument,
 		IntegritySummary,
-		PublicJudgeConfig
+		PublicJudgeConfig,
+		SubmissionFit
 	} from '#lib/types';
 
 	const getLive = getRubricLive();
@@ -185,12 +188,24 @@
 		}
 	}
 
+	// ---------- document budgets: submissions never cut; too-large ones are held back ----------
+	const budgets = $derived(documentBudgets(live.id));
+	let tooLargeOpen = $state(false);
+	let tooLargeItems = $state<SubmissionFit[]>([]);
+
+	function reviewTooLarge(items: SubmissionFit[]) {
+		tooLargeItems = items;
+		tooLargeOpen = true;
+	}
+
 	async function grade(kind: 'all' | 'stale') {
 		busy = kind;
 		try {
 			const r = await api.grade(live.id, kind === 'stale' ? { onlyStale: true } : {});
 			if (r.queued) queue.toastQueued(`Queued ${plural(r.queued, 'cell')}`);
-			else toasts.success('Nothing to grade — everything is up to date');
+			else if (!r.tooLarge.length) toasts.success('Nothing to grade — everything is up to date');
+			if (r.tooLarge.length) reviewTooLarge(r.tooLarge);
+			void budgets.refresh();
 		} catch (e) {
 			toasts.danger(errorMessage(e));
 		} finally {
@@ -703,6 +718,31 @@
 		/>
 	</Toolbar>
 
+	{#if budgets.current?.oversized.length}
+		{@const n = budgets.current.oversized.length}
+		<Callout intent="warning" title="Some submissions are too large for some judges">
+			{n === 1 ? '1 submission is' : `${n} submissions are`} longer than a judge's document budget. They
+			are never cut, so those judges won't grade them until you leave out files (such as annexes) or raise
+			the provider's Max document size in Settings → Providers.
+			{#snippet actions()}
+				<Button
+					size="sm"
+					variant="outlined"
+					onclick={() => reviewTooLarge(budgets.current?.oversized ?? [])}
+				>
+					Review
+				</Button>
+			{/snippet}
+		</Callout>
+	{/if}
+	{#if budgets.current?.cutGrades}
+		{@const n = budgets.current.cutGrades}
+		<Callout intent="warning" title="Grades made on cut documents">
+			{n === 1 ? '1 grade was' : `${n} grades were`} made on submissions cut to fit a judge's budget,
+			so the judge never saw the end of them. They're marked outdated: use Regrade stale to grade them
+			again on the whole submission.
+		</Callout>
+	{/if}
 	{#if active || q.failed > 0}
 		<div class="queue">
 			<ProgressBar
@@ -1104,6 +1144,7 @@
 {/snippet}
 
 <TextViewerDialog request={textReq} />
+<TooLargeDialog bind:open={tooLargeOpen} bind:items={tooLargeItems} rubricId={live.id} />
 <AddFilesDialog
 	bind:target={addTarget}
 	documents={live.documents}

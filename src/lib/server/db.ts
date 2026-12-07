@@ -527,7 +527,11 @@ export const MIGRATIONS: Migration[] = [
 	`ALTER TABLE judges ADD COLUMN batch_criteria INTEGER NOT NULL DEFAULT 0;
 	ALTER TABLE judges ADD COLUMN max_output_tokens INTEGER;`,
 	// v15: report summaries (one per submission × criterion) + queue kind 'summary'
-	migrateV15
+	migrateV15,
+	// v16: per-provider document budget in characters (NULL: EVALBOT_MAX_DOC_CHARS_<KIND>, else the
+	// provider kind's default), and files excluded from what the judges receive
+	`ALTER TABLE providers ADD COLUMN max_doc_chars INTEGER;
+	ALTER TABLE document_files ADD COLUMN excluded INTEGER NOT NULL DEFAULT 0;`
 ];
 
 /**

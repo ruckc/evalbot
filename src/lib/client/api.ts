@@ -12,6 +12,7 @@ import type {
 	DiagnosticsSettings,
 	GradingSettings,
 	ReportSettings,
+	SubmissionFit,
 	DocumentFile,
 	IntegritySettings,
 	IntegritySummary,
@@ -282,6 +283,8 @@ export interface ProviderInput {
 	maxConcurrency?: number;
 	/** openai-compatible only: how structured (JSON) output is requested. */
 	structuredOutput?: StructuredOutputMode;
+	/** Document budget in characters; null = env / kind default. */
+	maxDocChars?: number | null;
 }
 
 export type StructuredOutputMode = ProviderConfig['structuredOutput'];
@@ -291,6 +294,8 @@ export interface ProviderPatch {
 	label?: string;
 	baseUrl?: string | null;
 	maxConcurrency?: number;
+	/** null clears it (env / kind default). */
+	maxDocChars?: number | null;
 	/** `null` clears the stored key; omitted keeps it. */
 	apiKey?: string | null;
 	exposedModels?: string[];
@@ -618,7 +623,8 @@ export const api = {
 			onlyStale?: boolean;
 		} = {}
 	) {
-		return request<{ queued: number }>(
+		// tooLarge: submissions over some judges' document budget, not queued for those judges.
+		return request<{ queued: number; tooLarge: SubmissionFit[] }>(
 			'POST',
 			`/api/rubrics/${encodeURIComponent(rubricId)}/grade`,
 			opts

@@ -7,7 +7,7 @@ import { toasts } from '@ruckc/truss-ui';
 import { api, errorMessage } from './api';
 import { ActivityStream } from './activity.svelte';
 import { isolate } from './bidi';
-import type { QueueCounts, QueueItem } from '#lib/types';
+import type { QueueCounts, QueueItem, SubmissionFit } from '#lib/types';
 
 const DEBOUNCE_MS = 300;
 const POLL_MS = 5000;
@@ -106,8 +106,19 @@ class QueueStore {
 			this.toastQueued(
 				`Queued ${r.queued} ${r.queued === 1 ? 'cell' : 'cells'} for ${isolate(d.filename)}`
 			);
-		else toasts.success('Nothing to grade — all cells are up to date');
+		else if (!r.tooLarge.length) toasts.success('Nothing to grade — all cells are up to date');
+		this.warnTooLarge(r.tooLarge);
 		return r.queued;
+	}
+
+	/** Grading held back submissions over some judges' document budget (never cut): say so. */
+	warnTooLarge(list: SubmissionFit[]) {
+		if (!list.length) return;
+		const judges = [...new Set(list.flatMap((s) => s.tooLargeFor.map((t) => t.label)))];
+		toasts.warning(
+			`${list.length === 1 ? `${isolate(list[0].filename)} is` : `${list.length} submissions are`} too large for ${judges.join(', ')} and ${list.length === 1 ? 'was' : 'were'} not queued for ${judges.length === 1 ? 'that judge' : 'those judges'}. Review them on the Submissions tab (leave out annexes or raise Max document size).`,
+			12000
+		);
 	}
 
 	/** Drop items locally right away (after a cancel), before the refetch lands. */

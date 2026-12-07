@@ -116,7 +116,7 @@ const runningRequestId = async () => {
 
 describe('pending work', () => {
 	it('lists queued items in order with positions and slot reasons, then the running one', async () => {
-		expect(enqueueGrading(rubric.id)).toEqual({ queued: 8 });
+		expect(enqueueGrading(rubric.id)).toEqual({ queued: 8, tooLarge: [] });
 		const reqId = await runningRequestId();
 		const items = listQueueItems();
 		expect(items).toHaveLength(8);
@@ -310,17 +310,20 @@ describe('pending work', () => {
 				});
 			}
 		expect(enqueueGrading(rubric.id, { documentIds: [d.id], onlyStale: true })).toEqual({
-			queued: 1
+			queued: 1,
+			tooLarge: []
 		});
 		cancelQueueItems({ all: true });
 		await gradingQueue().idle();
 		repo.updateJudge(j2.id, { enabled: false });
 		try {
 			expect(enqueueGrading(rubric.id, { documentIds: [d.id], onlyStale: true })).toEqual({
-				queued: 0
+				queued: 0,
+				tooLarge: []
 			});
 			expect(enqueueGrading(rubric.id, { documentIds: [d.id], onlyStale: false })).toEqual({
-				queued: 2
+				queued: 2,
+				tooLarge: []
 			});
 		} finally {
 			repo.updateJudge(j2.id, { enabled: true });
