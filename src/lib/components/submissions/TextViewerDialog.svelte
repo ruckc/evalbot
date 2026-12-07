@@ -1,10 +1,25 @@
 <script lang="ts">
-	// Extracted-text viewer for one submission: per-file accordion, approximate page labels for Word
-	// files, and "Open in PDF" links into the document viewer. Opens whenever `request` changes to a
-	// new object (set it to `{ doc, fileId?, page? }`).
-	import { Accordion, Button, Dialog, EmptyState, Icon, Spinner, Text } from '@ruckc/truss-ui';
+	// Submission text viewer: per page, what text extraction read or what the judges receive (hidden-text
+	// policy and screening flags applied), with tags and a summary of pages that are empty, changed for
+	// the judges, or cut by a judge's document budget. Per-file accordion, approximate page labels for
+	// Word files, "Open in PDF" links into the document viewer. Opens whenever `request` changes to a new
+	// object (set it to `{ doc, fileId?, page? }`).
+	import {
+		Accordion,
+		Button,
+		Callout,
+		Dialog,
+		EmptyState,
+		Icon,
+		SegmentedControl,
+		Spinner,
+		Tag,
+		Text
+	} from '@ruckc/truss-ui';
 	import { tick, untrack } from 'svelte';
 	import { api, errorMessage } from '#lib/client/api';
+	import { submissionText } from '#lib/documents.remote';
+	import type { SubmissionText, TextPage } from '#lib/server/engine/documentText';
 	import {
 		approxPages,
 		filesOf,
@@ -32,8 +47,86 @@
 	let pagesLoading = $state(false);
 	let pagesError = $state<string | null>(null);
 
+	/** Per page: extracted vs judge text, by "fileId|page". */
+	let info = $state<Map<string, TextPage>>(new Map());
+	/** Per page: the judges that never see it (document over their budget). */
+	let cutFor = $state<Map<string, string[]>>(new Map());
+	let textInfo = $state<SubmissionText | null>(null);
+	let mode = $state<'extracted' | 'judges'>('extracted');
+
 	const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`;
 	const pageAnchor = (fileId: string, p: number) => `pg-${fileId}-${p}`;
+	const pkey = (fileId: string, page: number) => `${fileId}|${page}`;
+	const trim = (s: string) => s.trim();
+
+	/** "1, 14–22" from page numbers. */
+	function ranges(nums: number[]): string {
+		const s = [...new Set(nums)].sort((a, b) => a - b);
+		const out: string[] = [];
+		for (let i = 0; i < s.length;) {
+			let j = i;
+			while (j + 1 < s.length && s[j + 1] === s[j] + 1) j++;
+			out.push(i === j ? `${s[i]}` : `${s[i]}–${s[j]}`);
+			i = j + 1;
+		}
+		return out.join(', ');
+	}
+
+	/** "pages 1, 14–22" (per file when there are several). */
+	function where(list: { fileId: string; fileName: string; page: number }[]): string {
+		const byFile = Map.groupBy(list, (p) => p.fileId);
+		const multi = new Set((textInfo?.pages ?? []).map((p) => p.fileId)).size > 1;
+		return [...byFile.values()]
+			.map((ps) => {
+				const r = `page${ps.length === 1 ? '' : 's'} ${ranges(ps.map((p) => p.page))}`;
+				return multi ? `${isolate(ps[0].fileName)} ${r}` : r;
+			})
+			.join('; ');
+	}
+
+	const POLICY: Record<string, string> = {
+		exclude: 'hidden text is removed',
+		annotate: 'hidden text is kept with markers',
+		include: 'hidden text is kept as ordinary text'
+	};
+
+	/** Summary lines: no text extracted, emptied / changed for judges, cut by a budget. */
+	const findings = $derived.by(() => {
+		const t = textInfo;
+		if (!t) return [];
+		const lines: { intent: 'warning' | 'neutral'; text: string }[] = [];
+		const noText = t.pages.filter((p) => !trim(p.extracted));
+		if (noText.length)
+			lines.push({
+				intent: 'warning',
+				text: `No text extracted on ${where(noText)}: likely images or scans without a text layer, so judges see nothing there.`
+			});
+		const emptied = t.pages.filter((p) => trim(p.extracted) && !trim(p.judge));
+		if (emptied.length)
+			lines.push({
+				intent: 'warning',
+				text: `Empty for the judges on ${where(emptied)}: the text was removed before grading (${POLICY[t.hiddenTextPolicy] ?? t.hiddenTextPolicy}; check the submission's integrity findings).`
+			});
+		const changed = t.pages.filter(
+			(p) => trim(p.judge) && trim(p.extracted) && p.judge !== p.extracted
+		);
+		if (changed.length)
+			lines.push({
+				intent: 'neutral',
+				text: `Changed for the judges on ${where(changed)} (hidden text or flagged passages).`
+			});
+		for (const c of t.cuts) {
+			const pages = c.omitted.map((o) => ({
+				...o,
+				fileName: t.pages.find((p) => p.fileId === o.fileId)?.fileName ?? ''
+			}));
+			lines.push({
+				intent: 'warning',
+				text: `Not sent to ${c.judges.join(', ')}: ${where(pages)}. The document is over their ${c.maxChars.toLocaleString()}-character budget, so the last pages are cut (raise it with EVALBOT_MAX_DOC_CHARS_<PROVIDER>, e.g. EVALBOT_MAX_DOC_CHARS_OPENAI_COMPATIBLE).`
+			});
+		}
+		return lines;
+	});
 
 	function singleFile(d: EvalDocument): DocumentFile | undefined {
 		const files = filesOf(d);
@@ -45,10 +138,31 @@
 		viewing = d;
 		viewOpen = true;
 		groups = [];
+		textInfo = null;
 		pagesError = null;
 		pagesLoading = true;
 		try {
-			groups = groupPages(d, await api.documentPages(d.id));
+			const q = submissionText(d.id);
+			// Cached from an earlier opening: fetch again (the text or the hidden-text policy may have changed).
+			if (q.ready) await q.refresh();
+			const t = q.ready ? q.current : await q;
+			textInfo = t;
+			info = new Map(t.pages.map((p) => [pkey(p.fileId, p.page), p]));
+			const cuts = t.cuts.flatMap((c) =>
+				c.omitted.map((o) => ({ k: pkey(o.fileId, o.page), judges: c.judges }))
+			);
+			cutFor = new Map(
+				[...Map.groupBy(cuts, (x) => x.k)].map(([k, xs]) => [k, xs.flatMap((x) => x.judges)])
+			);
+			groups = groupPages(
+				d,
+				t.pages.map((p) => ({
+					fileId: p.fileId,
+					fileName: p.fileName,
+					page: p.page,
+					text: p.extracted
+				}))
+			);
 			const focus = fileId && groups.some((g) => g.fileId === fileId) ? fileId : groups[0]?.fileId;
 			openFiles = [focus].filter((x): x is string => !!x);
 		} catch (e) {
@@ -84,13 +198,29 @@
 		{/if}
 		<div class="pages">
 			{#each g.pages as p (p.page)}
+				{@const t = info.get(pkey(g.fileId, p.page))}
+				{@const cut = cutFor.get(pkey(g.fileId, p.page))}
+				{@const extracted = t?.extracted ?? p.text}
+				{@const judge = t?.judge ?? p.text}
 				<section
 					class="page"
 					id={pageAnchor(g.fileId, p.page)}
 					aria-label={`${g.fileName}, ${pageHeading(p.page, g.file).toLowerCase()}`}
 				>
 					<div class="pno">
-						<span>{pageHeading(p.page, g.file)}</span>
+						<span class="phead">
+							{pageHeading(p.page, g.file)}
+							{#if !trim(extracted)}
+								<Tag size="sm" intent="warning">no text extracted</Tag>
+							{:else if !trim(judge)}
+								<Tag size="sm" intent="warning">empty for judges</Tag>
+							{:else if judge !== extracted}
+								<Tag size="sm" variant="outlined">changed for judges</Tag>
+							{/if}
+							{#if cut}
+								<Tag size="sm" intent="warning">not sent to {cut.join(', ')}</Tag>
+							{/if}
+						</span>
 						{#if viewing && g.file && g.file.kind !== 'docx'}
 							<!-- eslint-disable svelte/no-navigation-without-resolve -- API file URL, not an app route -->
 							<a
@@ -108,7 +238,10 @@
 							<!-- eslint-enable svelte/no-navigation-without-resolve -->
 						{/if}
 					</div>
-					<pre>{p.text || '(no text on this page)'}</pre>
+					<pre>{(mode === 'judges' ? judge : extracted) ||
+							(mode === 'judges'
+								? '(judges receive no text for this page)'
+								: '(no text on this page)')}</pre>
 				</section>
 			{/each}
 		</div>
@@ -117,9 +250,30 @@
 
 <Dialog
 	bind:open={viewOpen}
-	title={viewing ? `${isolate(viewing.filename)} — extracted text` : 'Submission'}
+	title={viewing ? `${isolate(viewing.filename)} — text` : 'Submission'}
 	size="xl"
 >
+	{#if !pagesLoading && !pagesError && textInfo}
+		<div class="top">
+			<SegmentedControl
+				size="sm"
+				label="Text shown"
+				bind:value={mode}
+				options={[
+					{ value: 'extracted', label: 'Extracted text' },
+					{ value: 'judges', label: 'Sent to judges' }
+				]}
+			/>
+			{#each findings as f (f.text)}
+				<Callout intent={f.intent}>{f.text}</Callout>
+			{/each}
+			{#if !findings.length}
+				<Text size="sm" tone="muted">
+					Every page has text, and judges receive all of it unchanged.
+				</Text>
+			{/if}
+		</div>
+	{/if}
 	{#if pagesLoading}
 		<div class="center"><Spinner label="Loading pages" /></div>
 	{:else if pagesError}
@@ -203,6 +357,18 @@
 	}
 	:global(.approxnote) {
 		margin-bottom: var(--tr-space-2);
+	}
+	.top {
+		display: flex;
+		flex-direction: column;
+		gap: var(--tr-space-2);
+		margin-bottom: var(--tr-space-3);
+	}
+	.phead {
+		display: inline-flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--tr-space-1);
 	}
 	.center {
 		display: flex;
