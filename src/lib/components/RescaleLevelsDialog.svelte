@@ -114,7 +114,7 @@
 			{#each base as level, i (i)}
 				<NumberInput
 					label={`${level.label || `Level ${i + 1}`} (now ${fmt(level.score)})`}
-					bind:value={scores[i]}
+					bind:value={() => scores[i] ?? null, (v) => (scores[i] = v)}
 					step={1}
 				/>
 			{/each}
