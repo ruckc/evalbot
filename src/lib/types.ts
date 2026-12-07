@@ -175,11 +175,38 @@ export interface GradingSettings {
 	requestTimeoutMinutes: number;
 }
 
+/** The model that writes the report's per-submission, per-criterion summaries of the judges' views. */
+export interface ReportSettings {
+	/** An exposed model of an existing provider; null = not configured (summaries can't be generated). */
+	providerId: string | null;
+	model: string | null;
+}
+
+/**
+ * A model-written synthesis of every judge's grade of one submission × criterion (report page). Cached:
+ * `inputHash` covers the grades it read, so it is redone only when they change.
+ */
+export interface ReportSummary {
+	documentId: string;
+	criterionId: string;
+	inputHash: string;
+	/** "provider label · model" that wrote it. */
+	model: string;
+	consensus: string;
+	disagreements: string;
+	strengths: string[];
+	weaknesses: string[];
+	/** Quotes the judges cited and EvalBot verified, chosen by the model as most decisive. */
+	keyEvidence: { quote: string; file: string | null; page: number | null; why: string }[];
+	createdAt: string;
+}
+
 export interface AppSettings {
 	assistant: AssistantConfig;
 	diagnostics: DiagnosticsSettings;
 	integrity: IntegritySettings;
 	grading: GradingSettings;
+	report: ReportSettings;
 	/** Max total concurrent grading calls across all judges. */
 	globalConcurrency: number;
 	/** Std-dev (in normalized 0..1 units) above which judges are flagged as disagreeing. */
@@ -532,7 +559,9 @@ export type ActivityEvent =
 export interface QueueItem {
 	/** Stable key, e.g. "grade:<docId>:<criterionId>:<judgeId>" or "compile:<criterionId>". */
 	key: string;
-	kind: 'grade' | 'compile' | 'screen'; // 'screen' = LLM prompt-injection screening of a submission
+	// 'screen' = LLM prompt-injection screening of a submission; 'summary' = report summary of one
+	// submission × criterion (documentId and criterionId set)
+	kind: 'grade' | 'compile' | 'screen' | 'summary';
 	status: 'queued' | 'running';
 	/** 1-based position among queued items (null while running). */
 	position: number | null;
@@ -571,7 +600,7 @@ export interface QueueCounts {
 
 // ---------- LLM request log (Activity tab) ----------
 
-export type LlmPurpose = 'grade' | 'compile' | 'chat' | 'provider-test' | 'screen';
+export type LlmPurpose = 'grade' | 'compile' | 'chat' | 'provider-test' | 'screen' | 'summary';
 
 /** Token usage as reported by the provider; null where the provider doesn't report that figure. */
 export interface TokenUsage {

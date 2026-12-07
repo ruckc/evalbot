@@ -211,7 +211,8 @@
 	> = {
 		grade: { label: 'Grading', intent: 'accent' },
 		compile: { label: 'Compile', intent: 'secondary' },
-		screen: { label: 'Screening', intent: 'warning' }
+		screen: { label: 'Screening', intent: 'warning' },
+		summary: { label: 'Summary', intent: 'secondary' }
 	};
 </script>
 

@@ -1,8 +1,24 @@
 // The results report as plain data, organized submission → criterion → judge (rendered by ./pdf).
-import type { Criterion, EvalDocument, Evidence, Grade, ResultsMatrix } from '#lib/types';
+import type {
+	Criterion,
+	EvalDocument,
+	Evidence,
+	Grade,
+	PublicJudgeConfig,
+	ReportSummary,
+	ResultsMatrix
+} from '#lib/types';
 import { HttpError } from '#lib/server/http';
 import { buildMatrix, isGradeStale, leafCriteria } from '#lib/server/scoring';
 import * as repo from '#lib/server/repo';
+import { STANCES } from '#lib/personas';
+import { isSummaryCurrent, listSummaries } from '#lib/server/engine/reportSummary';
+
+function perspectiveOf(j: PublicJudgeConfig | undefined): string | null {
+	if (!j) return null;
+	const stance = STANCES.find((s) => s.value === j.persona.stance)?.label ?? j.persona.stance;
+	return [j.persona.role.trim() || 'Impartial evaluator', stance].join(' · ');
+}
 
 export interface ReportEvidence {
 	quote: string;
@@ -26,6 +42,8 @@ export interface ReportMeasure {
 export interface ReportJudgeGrade {
 	judgeLabel: string;
 	model: string | null;
+	/** The judge's persona in a few words, e.g. "Compliance reviewer · skeptical". */
+	perspective: string | null;
 	status: Grade['status'];
 	score: number | null;
 	confidence: number | null;
@@ -45,6 +63,10 @@ export interface ReportCriterion {
 	meanScore: number | null;
 	disagreement: boolean;
 	judges: ReportJudgeGrade[];
+	/** The report model's synthesis (summary report only); null when none was generated yet. */
+	summary: ReportSummary | null;
+	/** Whether `summary` was made from the judges' current grades (false: they changed since). */
+	summaryCurrent: boolean;
 }
 
 export interface ReportSubmission {
@@ -126,10 +148,13 @@ function measuresOf(c: Criterion, g: Grade): ReportMeasure[] {
 	});
 }
 
-/** The report for a rubric's results: every submission, or only `documentId` (404 if not in it). */
+/**
+ * The report for a rubric's results: every submission, or only `documentId` (404 if not in it).
+ * `withSummaries` adds each criterion's stored report summary (the summary report).
+ */
 export function buildReport(
 	rubricId: string,
-	opts: { documentId?: string; matrix?: ResultsMatrix } = {}
+	opts: { documentId?: string; matrix?: ResultsMatrix; withSummaries?: boolean } = {}
 ): ReportModel {
 	const m = opts.matrix ?? buildMatrix(rubricId);
 	const byId = new Map(m.criteria.map((c) => [c.id, c]));
@@ -142,6 +167,9 @@ export function buildReport(
 		? m.documents.filter((d) => d.id === opts.documentId)
 		: m.documents;
 	if (opts.documentId && !documents.length) throw new HttpError(404, 'Submission not found');
+	const summaries = opts.withSummaries
+		? new Map(listSummaries(rubricId).map((s) => [`${s.documentId}|${s.criterionId}`, s]))
+		: new Map<string, ReportSummary>();
 
 	const submissions = documents.map((d): ReportSubmission => {
 		const s = totals.get(d.id);
@@ -156,7 +184,10 @@ export function buildReport(
 					(a, b) =>
 						(judgeOrder.get(a.judgeId) ?? Infinity) - (judgeOrder.get(b.judgeId) ?? Infinity)
 				);
+				const summary = summaries.get(`${d.id}|${c.id}`) ?? null;
 				return {
+					summary,
+					summaryCurrent: summary ? isSummaryCurrent(summary, c) : false,
 					path: criterionPath(c, byId),
 					scaleMin: c.scaleMin,
 					scaleMax: c.scaleMax,
@@ -167,6 +198,7 @@ export function buildReport(
 						return {
 							judgeLabel: j?.label ?? 'Removed judge',
 							model: j?.model ?? null,
+							perspective: perspectiveOf(j),
 							status: g.status,
 							score: g.score,
 							confidence: g.confidence,

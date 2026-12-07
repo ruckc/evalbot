@@ -49,6 +49,7 @@ export const PURPOSES: { value: Purpose; label: string; intent: Intent }[] = [
 	{ value: 'compile', label: 'Compile', intent: 'accent' },
 	{ value: 'chat', label: 'Assistant', intent: 'secondary' },
 	{ value: 'screen', label: 'Screening', intent: 'warning' },
+	{ value: 'summary', label: 'Report summary', intent: 'secondary' },
 	{ value: 'provider-test', label: 'Provider test', intent: 'neutral' }
 ];
 

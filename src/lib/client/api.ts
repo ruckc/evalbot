@@ -11,6 +11,7 @@ import type {
 	Criterion,
 	DiagnosticsSettings,
 	GradingSettings,
+	ReportSettings,
 	DocumentFile,
 	IntegritySettings,
 	IntegritySummary,
@@ -104,6 +105,8 @@ export type SettingsPatch = {
 	disagreementThreshold?: number;
 	diagnostics?: Partial<DiagnosticsSettings>;
 	grading?: Partial<GradingSettings>;
+	/** providerId: null clears the report model. */
+	report?: Partial<ReportSettings>;
 };
 
 /** Multipart POST with upload progress (XHR); resolves to the parsed JSON body. */
@@ -624,10 +627,19 @@ export const api = {
 	async cancelGrading(rubricId: string) {
 		await request('POST', `/api/rubrics/${encodeURIComponent(rubricId)}/grade/cancel`);
 	},
-	/** Download URL; `documentId` limits a PDF report to that submission. */
-	exportUrl(rubricId: string, format: 'csv' | 'json' | 'pdf', documentId?: string) {
-		const doc = documentId ? `&documentId=${encodeURIComponent(documentId)}` : '';
-		return `/api/rubrics/${encodeURIComponent(rubricId)}/export?format=${format}${doc}`;
+	/**
+	 * Download URL. PDF: `report` 'summary' (default, one page per submission × criterion) or
+	 * 'detailed'; `documentId` limits it to that submission.
+	 */
+	exportUrl(
+		rubricId: string,
+		format: 'csv' | 'json' | 'pdf',
+		opts: { documentId?: string; report?: 'summary' | 'detailed' } = {}
+	) {
+		const q = new URLSearchParams({ format });
+		if (opts.report) q.set('report', opts.report);
+		if (opts.documentId) q.set('documentId', opts.documentId);
+		return `/api/rubrics/${encodeURIComponent(rubricId)}/export?${q}`;
 	},
 	eventsUrl(rubricId: string) {
 		return `/api/rubrics/${encodeURIComponent(rubricId)}/events`;

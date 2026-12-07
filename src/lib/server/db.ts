@@ -525,8 +525,61 @@ export const MIGRATIONS: Migration[] = [
 	// v14: per-judge "grade all of a submission's criteria in one request" (off for existing judges)
 	// and a per-judge output-token cap (unused since: the cap is the global settings.grading.maxOutputTokens)
 	`ALTER TABLE judges ADD COLUMN batch_criteria INTEGER NOT NULL DEFAULT 0;
-	ALTER TABLE judges ADD COLUMN max_output_tokens INTEGER;`
+	ALTER TABLE judges ADD COLUMN max_output_tokens INTEGER;`,
+	// v15: report summaries (one per submission × criterion) + queue kind 'summary'
+	migrateV15
 ];
+
+/**
+ * v15 (report summaries):
+ * - `report_summaries`: the report model's synthesis of all judges' grades of one submission × criterion
+ *   (PK document_id + criterion_id, both FK cascade). `input_hash` covers the grades it read: a summary
+ *   whose hash no longer matches its cell's grades is out of date. `body` is JSON (consensus,
+ *   disagreements, strengths, weaknesses, keyEvidence).
+ * - `queue_items` rebuilt: kind also 'summary' (document_id and criterion_id required). Rows copied.
+ */
+function migrateV15(d: DatabaseSync): void {
+	d.exec(`
+	CREATE TABLE report_summaries (
+		document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+		criterion_id TEXT NOT NULL REFERENCES criteria(id) ON DELETE CASCADE,
+		input_hash TEXT NOT NULL,
+		model TEXT NOT NULL,
+		body TEXT NOT NULL,
+		created_at TEXT NOT NULL,
+		PRIMARY KEY (document_id, criterion_id)
+	);
+	CREATE TABLE queue_items_v15 (
+		key TEXT PRIMARY KEY,
+		kind TEXT NOT NULL CHECK (kind IN ('grade', 'compile', 'screen', 'summary')),
+		seq INTEGER NOT NULL UNIQUE,
+		status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running')),
+		rubric_id TEXT NOT NULL REFERENCES rubrics(id) ON DELETE CASCADE,
+		document_id TEXT REFERENCES documents(id) ON DELETE CASCADE,
+		criterion_id TEXT REFERENCES criteria(id) ON DELETE CASCADE,
+		judge_id TEXT REFERENCES judges(id) ON DELETE CASCADE,
+		enqueued_at TEXT NOT NULL,
+		started_at TEXT,
+		interruptions INTEGER NOT NULL DEFAULT 0,
+		prev_grade TEXT,
+		options TEXT NOT NULL DEFAULT '{}',
+		CHECK (kind <> 'grade' OR (document_id IS NOT NULL AND judge_id IS NOT NULL AND criterion_id IS NOT NULL)),
+		CHECK (kind <> 'compile' OR criterion_id IS NOT NULL),
+		CHECK (kind <> 'screen' OR document_id IS NOT NULL),
+		CHECK (kind <> 'summary' OR (document_id IS NOT NULL AND criterion_id IS NOT NULL))
+	);
+	INSERT INTO queue_items_v15 (key, kind, seq, status, rubric_id, document_id, criterion_id, judge_id,
+		enqueued_at, started_at, interruptions, prev_grade, options)
+	SELECT key, kind, seq, status, rubric_id, document_id, criterion_id, judge_id,
+		enqueued_at, started_at, interruptions, prev_grade, options FROM queue_items;
+	DROP TABLE queue_items;
+	ALTER TABLE queue_items_v15 RENAME TO queue_items;
+	CREATE INDEX queue_items_rubric ON queue_items(rubric_id);
+	CREATE INDEX queue_items_document ON queue_items(document_id);
+	CREATE INDEX queue_items_criterion ON queue_items(criterion_id);
+	CREATE INDEX queue_items_judge ON queue_items(judge_id);
+	`);
+}
 
 /**
  * v13 (finding reviews):

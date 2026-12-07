@@ -4,7 +4,7 @@
 import type { Grade } from '#lib/types';
 import { db } from '#lib/server/db';
 
-export type StoredKind = 'grade' | 'compile' | 'screen';
+export type StoredKind = 'grade' | 'compile' | 'screen' | 'summary';
 
 export interface StoredQueueItem {
 	key: string;

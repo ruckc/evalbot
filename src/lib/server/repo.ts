@@ -16,6 +16,7 @@ import type {
 	EvalDocument,
 	Grade,
 	GradingSettings,
+	ReportSettings,
 	HiddenTextPolicy,
 	IntegritySettings,
 	JudgeConfig,
@@ -543,11 +544,22 @@ export const GRADING_LIMITS = {
 	requestTimeoutMinutes: { min: 1, max: 1440 }
 } as const;
 
+export const DEFAULT_REPORT: ReportSettings = { providerId: null, model: null };
+
+function normalizeReport(raw: unknown): ReportSettings {
+	const r = (raw && typeof raw === 'object' ? raw : {}) as Partial<
+		Record<keyof ReportSettings, unknown>
+	>;
+	const id = (v: unknown) => (typeof v === 'string' && v ? v : null);
+	return { providerId: id(r.providerId), model: id(r.providerId) ? id(r.model) : null };
+}
+
 export const DEFAULT_SETTINGS: AppSettings = {
 	assistant: DEFAULT_ASSISTANT,
 	diagnostics: DEFAULT_DIAGNOSTICS,
 	integrity: DEFAULT_INTEGRITY,
 	grading: DEFAULT_GRADING,
+	report: DEFAULT_REPORT,
 	globalConcurrency: 4,
 	disagreementThreshold: 0.2
 };
@@ -621,6 +633,7 @@ export function getSettings(): AppSettings {
 		diagnostics: normalizeDiagnostics(stored.diagnostics), // absent before diagnostics existed
 		integrity: normalizeIntegrity(stored.integrity), // absent before v12
 		grading: normalizeGrading(stored.grading),
+		report: normalizeReport(stored.report),
 		globalConcurrency: stored.globalConcurrency ?? DEFAULT_SETTINGS.globalConcurrency,
 		disagreementThreshold: stored.disagreementThreshold ?? DEFAULT_SETTINGS.disagreementThreshold
 	};
@@ -634,6 +647,8 @@ export interface SettingsPatch {
 		screening?: Partial<IntegritySettings['screening']>;
 	};
 	grading?: Partial<GradingSettings>;
+	/** providerId: null clears both; a model must be exposed by the provider (400). */
+	report?: Partial<ReportSettings>;
 	globalConcurrency?: number;
 	disagreementThreshold?: number;
 }
@@ -729,6 +744,22 @@ export function updateSettings(patch: SettingsPatch): AppSettings {
 			if (!Number.isInteger(v) || v < min || v > max)
 				throw new RepoError(`${k} must be a whole number between ${min} and ${max}`, 400);
 			next.grading[k] = v;
+		}
+	}
+	const rp = patch.report;
+	if (rp && (rp.providerId !== undefined || rp.model !== undefined)) {
+		if (rp.providerId === null) {
+			if (rp.model) throw new RepoError('Choose a provider for the report model', 400);
+			next.report = { providerId: null, model: null };
+		} else {
+			const providerId = rp.providerId ?? cur.report.providerId;
+			if (!providerId) throw new RepoError('Choose a provider for the report model', 400);
+			const p = getProvider(providerId);
+			if (!p) throw new RepoError('Report providerId does not refer to a configured provider', 400);
+			let model = rp.model !== undefined ? rp.model || null : cur.report.model;
+			if (rp.model === undefined && model && !p.exposedModels.includes(model)) model = null;
+			if (model && !p.exposedModels.includes(model)) throw new RepoError(notExposed(model, p), 400);
+			next.report = { providerId: p.id, model };
 		}
 	}
 	if (patch.globalConcurrency !== undefined) next.globalConcurrency = patch.globalConcurrency;

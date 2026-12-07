@@ -57,6 +57,7 @@
 	import { queue } from '#lib/client/queue.svelte';
 	import { viewer } from '#lib/client/viewer.svelte';
 	import { downloadUrl } from '#lib/client/download';
+	import { reportSummaryStatus, summarizeForReport } from '#lib/report.remote';
 	import type {
 		CellAggregate,
 		Criterion,
@@ -156,6 +157,31 @@
 			toasts.danger(errorMessage(e));
 		} finally {
 			busy = null;
+		}
+	}
+
+	// ---------- report summaries (remote functions) ----------
+	const summaries = $derived(reportSummaryStatus(live.id));
+	/** A remote function's error ({ status, body: { message } }) or any other thrown value. */
+	function remoteMessage(e: unknown): string {
+		const body =
+			e && typeof e === 'object' && 'body' in e ? (e.body as { message?: unknown }) : null;
+		return typeof body?.message === 'string' ? body.message : errorMessage(e);
+	}
+
+	async function summarize(documentIds?: string[]) {
+		try {
+			const r = await summarizeForReport({ rubricId: live.id, documentIds });
+			if (r.queued)
+				queue.toastQueued(
+					`Queued ${r.queued === 1 ? '1 report summary' : `${r.queued} report summaries`}`
+				);
+			else if (r.upToDate)
+				toasts.success('Every graded criterion already has an up-to-date summary');
+			else toasts.warning('Nothing to summarize yet: grade the submissions first');
+			void summaries.refresh();
+		} catch (e) {
+			toasts.danger(remoteMessage(e));
 		}
 	}
 
@@ -416,13 +442,27 @@
 				onselect: () => downloadUrl(url, only.filename)
 			});
 		}
-		const report = api.exportUrl(live.id, 'pdf', d.id);
+		const summary = api.exportUrl(live.id, 'pdf', { documentId: d.id, report: 'summary' });
+		const detailed = api.exportUrl(live.id, 'pdf', { documentId: d.id, report: 'detailed' });
 		items.push(
+			{ divider: true },
 			{
-				label: 'Report (PDF)',
+				label: 'Summarize for report',
+				icon: 'sparkles',
+				disabled: notReady,
+				onselect: () => void summarize([d.id])
+			},
+			{
+				label: 'Summary report (PDF)',
 				icon: 'file-text',
-				href: report,
-				onselect: () => downloadUrl(report)
+				href: summary,
+				onselect: () => downloadUrl(summary)
+			},
+			{
+				label: 'Detailed report (PDF)',
+				icon: 'file-text',
+				href: detailed,
+				onselect: () => downloadUrl(detailed)
 			},
 			{ divider: true },
 			{ label: 'Delete', icon: 'trash', danger: true, onselect: () => void remove(d) }
@@ -629,12 +669,30 @@
 			label="Export"
 			icon="download"
 			variant="minimal"
+			onpointerdown={() => void summaries.refresh()}
+			onkeydown={() => void summaries.refresh()}
 			items={[
 				{
-					label: 'Report (PDF)',
-					icon: 'file-text',
-					href: api.exportUrl(live.id, 'pdf')
+					label: 'Summarize for report',
+					icon: 'sparkles',
+					meta: summaries.current
+						? `${summaries.current.ready}/${summaries.current.cells}${summaries.current.pending ? ` · ${summaries.current.pending} running` : ''}`
+						: undefined,
+					tooltip:
+						'Have the report model summarize each submission × criterion that is missing an up-to-date summary (runs in the background; see Activity)',
+					onselect: () => void summarize()
 				},
+				{
+					label: 'Summary report (PDF)',
+					icon: 'file-text',
+					href: api.exportUrl(live.id, 'pdf', { report: 'summary' })
+				},
+				{
+					label: 'Detailed report (PDF)',
+					icon: 'file-text',
+					href: api.exportUrl(live.id, 'pdf', { report: 'detailed' })
+				},
+				{ divider: true },
 				{ label: 'Results (CSV)', icon: 'table', href: api.exportUrl(live.id, 'csv') },
 				{
 					label: 'Rubric (JSON, re-importable)',

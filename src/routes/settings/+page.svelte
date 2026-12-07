@@ -83,6 +83,9 @@
 	let disagreementThreshold = $state<number | null>(0.15);
 	let maxOutputTokens = $state<number | null>(16000);
 	let requestTimeoutMinutes = $state<number | null>(15);
+	// The report model (writes the summary report's per-criterion syntheses).
+	let rProviderId = $state<string | null>(null);
+	let rModel = $state<string | null>(null);
 	let savingSettings = $state(false);
 
 	// Diagnostics draft
@@ -211,6 +214,8 @@
 			disagreementThreshold = s.disagreementThreshold;
 			maxOutputTokens = s.grading.maxOutputTokens;
 			requestTimeoutMinutes = s.grading.requestTimeoutMinutes;
+			rProviderId = s.report.providerId;
+			rModel = s.report.model;
 		}
 	}
 
@@ -219,7 +224,9 @@
 			(globalConcurrency !== settings.globalConcurrency ||
 				disagreementThreshold !== settings.disagreementThreshold ||
 				maxOutputTokens !== settings.grading.maxOutputTokens ||
-				requestTimeoutMinutes !== settings.grading.requestTimeoutMinutes)
+				requestTimeoutMinutes !== settings.grading.requestTimeoutMinutes ||
+				rProviderId !== settings.report.providerId ||
+				rModel !== settings.report.model)
 	);
 	const savedDiagnostics = $derived<DiagnosticsSettings>({
 		...DEFAULT_DIAGNOSTICS,
@@ -424,21 +431,21 @@
 
 	// ---------- assistant ----------
 
-	const aProvider = $derived(aProviderId ? providerById.get(aProviderId) : undefined);
-	const assistantProviderOptions = $derived(
-		providers
-			.filter((p) => p.exposedModels.length > 0 || p.id === aProviderId)
+	/** Providers that expose a model (plus `current`, so a saved choice stays visible). */
+	function providerOptionsWith(current: string | null) {
+		return providers
+			.filter((p) => p.exposedModels.length > 0 || p.id === current)
 			.map((p) => ({
 				value: p.id,
 				label: p.label,
 				description: `${kindLabel[p.kind]} · ${p.exposedModels.length} model${p.exposedModels.length === 1 ? '' : 's'}`
-			}))
-	);
-	const assistantModelOptions = $derived.by(() => {
-		const p = aProvider;
+			}));
+	}
+	/** A provider's exposed models (plus `current`), with display name and context size. */
+	function modelOptionsOf(p: PublicProviderConfig | undefined, current: string | null) {
 		if (!p) return [];
 		const ids = [...p.exposedModels];
-		if (aModel && !ids.includes(aModel)) ids.unshift(aModel);
+		if (current && !ids.includes(current)) ids.unshift(current);
 		return ids.map((id) => {
 			const info = p.availableModels.find((m) => m.id === id);
 			const name = info?.displayName && info.displayName !== id ? info.displayName : null;
@@ -449,7 +456,21 @@
 				description: [name ? id : null, ctx].filter(Boolean).join(' · ') || undefined
 			};
 		});
-	});
+	}
+	/** After choosing provider `id`: keep `model` only if it is exposed there; pre-pick a sole model. */
+	function modelAfterProvider(id: string | null, model: string | null): string | null {
+		const p = id ? providerById.get(id) : undefined;
+		if (p && model && p.exposedModels.includes(model)) return model;
+		return p?.exposedModels.length === 1 ? p.exposedModels[0] : null;
+	}
+
+	const aProvider = $derived(aProviderId ? providerById.get(aProviderId) : undefined);
+	const assistantProviderOptions = $derived(providerOptionsWith(aProviderId));
+	const assistantModelOptions = $derived(modelOptionsOf(aProvider, aModel));
+
+	const rProvider = $derived(rProviderId ? providerById.get(rProviderId) : undefined);
+	const reportProviderOptions = $derived(providerOptionsWith(rProviderId));
+	const reportModelOptions = $derived(modelOptionsOf(rProvider, rModel));
 	const presetOptions = ASSISTANT_PROMPT_PRESETS.map((p) => ({
 		value: p.id,
 		label: p.name,
@@ -459,10 +480,11 @@
 	const promptCustomized = $derived(!basePreset || aPrompt !== basePreset.prompt);
 
 	function onAssistantProvider(id: string | null) {
-		const p = id ? providerById.get(id) : undefined;
-		// Keep the model only if the new provider exposes it; pre-pick a sole model.
-		if (!p || !aModel || !p.exposedModels.includes(aModel))
-			aModel = p?.exposedModels.length === 1 ? p.exposedModels[0] : null;
+		aModel = modelAfterProvider(id, aModel);
+	}
+
+	function onReportProvider(id: string | null) {
+		rModel = modelAfterProvider(id, rModel);
 	}
 
 	/** The preset Select's value; choosing one replaces the prompt (after confirming lost edits). */
@@ -526,7 +548,10 @@
 					grading: {
 						maxOutputTokens: Math.round(maxOutputTokens ?? 16000),
 						requestTimeoutMinutes: Math.round(requestTimeoutMinutes ?? 15)
-					}
+					},
+					report: rProviderId
+						? { providerId: rProviderId, model: rModel }
+						: { providerId: null, model: null }
 				}),
 				'grading'
 			);
@@ -1088,6 +1113,28 @@
 					hint="Longest a grading request may take, retries included, before it fails."
 				/>
 			</div>
+			<div class="row model-row">
+				<Select
+					label="Report model: provider"
+					placeholder="Choose a provider"
+					options={reportProviderOptions}
+					bind:value={rProviderId}
+					onchange={onReportProvider}
+					disabled={reportProviderOptions.length === 0}
+				/>
+				<Select
+					label="Report model"
+					placeholder={rProvider ? 'Choose a model' : 'Choose a provider first'}
+					options={reportModelOptions}
+					bind:value={rModel}
+					disabled={!rProvider}
+					searchable={reportModelOptions.length > 8}
+				/>
+			</div>
+			<Text size="sm" tone="muted">
+				The report model writes the summary report's one-page synthesis of the judges' views for
+				each submission and criterion. It reads the judges' grades, not the documents.
+			</Text>
 			<div>
 				<Button
 					variant="filled"

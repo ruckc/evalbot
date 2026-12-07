@@ -197,6 +197,7 @@ describe('migration v2 → v3 (judge personas, per-provider concurrency)', () =>
 			// rewind to the v2 schema (undo v13, v12, v11, v10, v9, v8, v7, v6, v5, then v3)
 			d.exec(`
 			DROP TABLE finding_reviews;
+			DROP TABLE report_summaries;
 			ALTER TABLE judges DROP COLUMN batch_criteria;
 			ALTER TABLE judges DROP COLUMN max_output_tokens;
 			DROP TABLE document_findings;

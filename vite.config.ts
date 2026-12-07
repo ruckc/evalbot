@@ -10,7 +10,9 @@ export default defineConfig({
 				runes: ({ filename }) =>
 					filename.split(/[/\\]/).includes('node_modules') ? undefined : true
 			},
-			adapter: adapter()
+			adapter: adapter(),
+			// New client↔server calls use remote functions (*.remote.ts) instead of /api routes.
+			experimental: { remoteFunctions: true }
 		})
 	],
 	optimizeDeps: {

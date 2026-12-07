@@ -8,6 +8,7 @@ import type { Cell, QueueBlocker } from './queue';
 import { queueCounts } from './queueEvents';
 import { interruptionsByKey, isQueuePaused } from './queueStore';
 import { screenJobs, type ScreenJob } from './screening';
+import { summaryJobs, type SummaryJob } from './reportSummary';
 
 export { gradeItemKey };
 
@@ -159,6 +160,33 @@ export function listQueueItems(): QueueItem[] {
 		...extra
 	});
 
+	const report = repo.getSettings().report;
+	const reportProvider = report.providerId ? L.provider(report.providerId) : undefined;
+	const summaryItem = (
+		j: SummaryJob,
+		extra: Pick<QueueItem, 'position' | 'waitingReason'>
+	): QueueItem => ({
+		key: j.key,
+		interruptions: interruptions.get(j.key) ?? 0,
+		kind: 'summary',
+		status: j.status,
+		rubricId: j.rubricId,
+		rubricName: L.rubric(j.rubricId),
+		documentId: j.documentId,
+		documentName: L.document(j.documentId),
+		criterionId: j.criterionId,
+		criterionTitle: L.criterion(j.criterionId),
+		judgeId: null,
+		judgeLabel: null,
+		providerId: reportProvider?.id ?? null,
+		providerLabel: reportProvider?.label ?? null,
+		model: report.model,
+		enqueuedAt: j.enqueuedAt,
+		startedAt: j.startedAt,
+		requestId: j.requestId,
+		...extra
+	});
+
 	const queued: QueueItem[] = [];
 	const jobs = compileJobs().list();
 	const waitingCompiles = jobs.filter((j) => j.status === 'queued');
@@ -207,6 +235,24 @@ export function listQueueItems(): QueueItem[] {
 					: 'waiting for a screening worker';
 		queued.push(screenItem(j, { position, waitingReason: reason }));
 	}
+	const summaries = summaryJobs().list();
+	const waitingSummaries = summaries.filter((j) => j.status === 'queued');
+	for (const j of [
+		...waitingSummaries.filter((x) => x.picked),
+		...waitingSummaries.filter((x) => !x.picked)
+	]) {
+		const position = queued.length + 1;
+		const pid = reportProvider?.id;
+		const reason =
+			paused && !j.picked
+				? 'paused'
+				: j.picked
+					? pid
+						? `waiting for a slot on ${reportProvider.label} (${slots.used(pid)} of ${reportProvider.maxConcurrency} in use)`
+						: 'starting'
+					: 'waiting for a summary worker';
+		queued.push(summaryItem(j, { position, waitingReason: reason }));
+	}
 	for (const p of q.pendingCells()) {
 		const position = queued.length + 1;
 		queued.push(
@@ -227,6 +273,9 @@ export function listQueueItems(): QueueItem[] {
 		...screens
 			.filter((j) => j.status === 'running')
 			.map((j) => screenItem(j, { position: null, waitingReason: null })),
+		...summaries
+			.filter((j) => j.status === 'running')
+			.map((j) => summaryItem(j, { position: null, waitingReason: null })),
 		...Map.groupBy(q.runningCells(), (r) => r.runId)
 			.values()
 			.map((run) => {
@@ -302,6 +351,15 @@ export function cancelQueueItems(f: QueueCancelFilter): number {
 				(!keys || keys.has(j.key)) &&
 				(!f.rubricId || j.rubricId === f.rubricId) &&
 				(!f.documentId || j.documentId === f.documentId)
+		);
+	}
+	if ((!f.kind || f.kind === 'summary') && !f.judgeId) {
+		n += summaryJobs().cancelWhere(
+			(j) =>
+				(!keys || keys.has(j.key)) &&
+				(!f.rubricId || j.rubricId === f.rubricId) &&
+				(!f.documentId || j.documentId === f.documentId) &&
+				(!f.criterionId || j.criterionId === f.criterionId)
 		);
 	}
 	return n;

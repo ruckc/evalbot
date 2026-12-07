@@ -54,6 +54,10 @@ const patchSchema = z.object({
 	diagnostics: diagnosticsSchema.optional(),
 	integrity: integritySchema.optional(),
 	grading: gradingSchema.optional(),
+	report: z
+		.object({ providerId: z.string().min(1).nullable(), model: z.string().min(1).nullable() })
+		.partial()
+		.optional(),
 	globalConcurrency: z.number().int().min(1).max(64).optional(),
 	disagreementThreshold: z.number().min(0).max(1).optional()
 });

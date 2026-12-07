@@ -743,7 +743,7 @@ const isoDate = z
 export const activityQuerySchema = z.object({
 	limit: z.coerce.number().int().min(1).max(1000).optional(),
 	before: z.string().min(1).max(200).optional(),
-	purpose: z.enum(['grade', 'compile', 'chat', 'provider-test', 'screen']).optional(),
+	purpose: z.enum(['grade', 'compile', 'chat', 'provider-test', 'screen', 'summary']).optional(),
 	providerId: z.string().min(1).optional(),
 	judgeId: z.string().min(1).optional(),
 	rubricId: z.string().min(1).optional(),

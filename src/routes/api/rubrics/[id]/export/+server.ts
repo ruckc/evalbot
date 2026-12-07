@@ -7,7 +7,7 @@ import { csvLine } from '#lib/server/csv';
 import { HttpError, respond } from '#lib/server/http';
 import { buildMatrix, leafCriteria } from '#lib/server/scoring';
 import { buildReport, criterionPath, integritySummary } from '#lib/server/report/model';
-import { renderReportPdf } from '#lib/server/report/pdf';
+import { renderReportPdf, renderSummaryReportPdf } from '#lib/server/report/pdf';
 
 const round = (n: number | null, d = 3) =>
 	n == null ? '' : String(Math.round(n * 10 ** d) / 10 ** d);
@@ -25,8 +25,10 @@ function slug(name: string) {
  * ?format=results → results as JSON: { exportedAt, rubric, criteria (leaves), settings: {hiddenTextPolicy},
  *               documents: [{ id, filename, total, complete, scores: {criterionId: meanScore}, integrity,
  *               screening, hiddenEvidence, flaggedEvidence, findings: DocumentFinding[] }] }.
- * ?format=pdf[&documentId=] → PDF report organized submission → criterion → judge (every submission, or
- *               only that one): scores, confidence, summaries, measures with rationales and evidence.
+ * ?format=pdf[&report=summary|detailed][&documentId=] → PDF report (every submission, or only that one).
+ *               summary (default): one page per submission × criterion with the judges' scores and the
+ *               report model's stored synthesis of their views. detailed: submission → criterion →
+ *               judge with every measure, rationale and evidence quote.
  */
 export const GET: RequestHandler = ({ params, url }) =>
 	respond(async () => {
@@ -46,11 +48,16 @@ export const GET: RequestHandler = ({ params, url }) =>
 
 		if (format === 'pdf') {
 			const documentId = url.searchParams.get('documentId') || undefined;
-			const report = buildReport(params.id, { documentId, matrix: m });
-			const pdf = await renderReportPdf(report);
+			const kind = url.searchParams.get('report') ?? 'summary';
+			if (kind !== 'summary' && kind !== 'detailed')
+				throw new HttpError(400, 'report must be summary or detailed');
+			const detailed = kind === 'detailed';
+			const report = buildReport(params.id, { documentId, matrix: m, withSummaries: !detailed });
+			const pdf = detailed ? await renderReportPdf(report) : await renderSummaryReportPdf(report);
+			const suffix = detailed ? 'detailed-report' : 'summary';
 			const name = documentId
-				? `${slug(m.rubric.name)}-${slug(report.submissions[0].filename)}-report.pdf`
-				: `${slug(m.rubric.name)}-report.pdf`;
+				? `${slug(m.rubric.name)}-${slug(report.submissions[0].filename)}-${suffix}.pdf`
+				: `${slug(m.rubric.name)}-${suffix}.pdf`;
 			return new Response(new Uint8Array(pdf), {
 				headers: {
 					'content-type': 'application/pdf',

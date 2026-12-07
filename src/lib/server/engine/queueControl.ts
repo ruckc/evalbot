@@ -8,6 +8,7 @@ import { queueItemCounts } from './pending';
 import { notifyQueueChanged } from './queueEvents';
 import * as store from './queueStore';
 import { restoreScreenJobs, screenJobs } from './screening';
+import { restoreSummaryJobs, summaryJobs } from './reportSummary';
 
 /** Pause: nothing new starts (grading, compiles, screening; chat is not affected); running items finish. */
 export function pauseQueue(): QueueCounts {
@@ -15,6 +16,7 @@ export function pauseQueue(): QueueCounts {
 	gradingQueue().kick();
 	compileJobs().kick();
 	screenJobs().kick();
+	summaryJobs().kick();
 	notifyQueueChanged();
 	return queueItemCounts();
 }
@@ -25,6 +27,7 @@ export function resumeQueue(): QueueCounts {
 	gradingQueue().kick();
 	compileJobs().kick();
 	screenJobs().kick();
+	summaryJobs().kick();
 	notifyQueueChanged();
 	return queueItemCounts();
 }
@@ -56,7 +59,8 @@ export function recoverQueue(): RecoveryResult {
 		return keys.length;
 	});
 	const orphans = repo.settleOrphanGrades();
-	const resumed = restoreCompileJobs() + restoreScreenJobs() + restoreGrading();
+	const resumed =
+		restoreCompileJobs() + restoreScreenJobs() + restoreSummaryJobs() + restoreGrading();
 	return { resumed, interrupted, orphans, paused: store.isQueuePaused() };
 }
 
@@ -92,5 +96,10 @@ export function initQueue(): RecoveryResult | null {
  * as cancelled or failed and the items stay persisted (recovery counts them as interrupted).
  */
 export function shutdownQueue(): number {
-	return gradingQueue().shutdown() + compileJobs().shutdown() + screenJobs().shutdown();
+	return (
+		gradingQueue().shutdown() +
+		compileJobs().shutdown() +
+		screenJobs().shutdown() +
+		summaryJobs().shutdown()
+	);
 }
